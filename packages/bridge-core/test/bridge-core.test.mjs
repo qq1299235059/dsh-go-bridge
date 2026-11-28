@@ -274,6 +274,20 @@ test("ConnectionSupervisor: USB 1-click pair -> auto switch to wireless 5555 -> 
     assert.equal(sup.serial, "192.168.1.66:43999");
     assert.ok(connectedEndpoints.includes("192.168.1.66:43999"));
 
+    // 3. Manual disconnect keeps pairing vault intact, pauses auto-reconnect, and manual connect restores ready
+    const afterDisconnect = await sup.disconnect();
+    assert.equal(afterDisconnect.state, "disconnected");
+    assert.equal(afterDisconnect.pairedDevices.length, 1);
+    assert.equal(await sup.probeAndConnectOnce(), false, "Paused supervisor must not auto-reconnect while manually disconnected");
+    await assert.rejects(
+      () => sup.waitUntilReady(200),
+      (err) => err instanceof BridgeHttpError && err.code === "manual_disconnected"
+    );
+
+    const reconnected = await sup.connect();
+    assert.equal(reconnected, true);
+    assert.equal(sup.state, "ready");
+
     await sup.stop();
   } finally {
     rmSync(dir, { recursive: true, force: true });

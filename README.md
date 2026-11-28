@@ -8,6 +8,26 @@ DeepSeek Harness (`dsh web`) 与 Android 手机端 `dsh-Go` 的统一桥接插�
   - 注：投屏与常规手机操控工具（点击、滑屏、打开应用、截屏等）均**无需 Shizuku**；仅手机端 `mcp__phone__android_shell` 工具按需在 `dsh-Go` 设置中开启 Shizuku 或自连 ADB。
 - **自动关闭手机控制悬浮条（不抢占前台）**：PC 端代理调用 `mcp__phone__*` 工具时自动注入 `phoneCaller`（解决 `diagnostics` 身份校验问题），并在整轮对话结束（`turn/end` / `agent/status: idle`）或断连时发送 `completion: "other"` 通知手机端 `dsh-Go` 主动关闭屏幕上的控制悬浮条，同时保持目标应用（如 QQ）在前台不被切走（同时提供 `dshgo_end_phone_control` 工具与面板菜单手动关闭入口）。
 - **专属手机端 Skills 与配套指南（仅在 DSH Go 模式启用）**：PC 侧 `DSH Go` 预设自动挂载 `@deepseek-ai/dsh-tool-skill`、内置 `dsh-go-phone-control-guide` 操作规范，并实时同步手机端 `dsh-Go` 自带及用户批准的所有 Skills（如 `dsh-go-guide`、`phone-*`），配套 `dshgo_read_phone_skill_doc` 工具可直接查阅手机技能目录内的参考文档（如 `zh-04-phone-control.md`），与普通标准模式完全隔离。
+- **支持手动断开连接与一键重连**：右侧手机屏幕面板菜单及插件设置页均提供「断开连接」与「连接手机」操作——主动断开会关闭手机悬浮条、停止投屏并暂停后台自动重连，同时**保留已配对授权**，随时点一下「连接手机」即可恢复，无需重新配对。
+
+## 手机端推荐设置与常见问题
+
+### 任务结束关闭悬浮窗后自动切回 `dsh-Go` 前台？
+
+这是手机端 **`dsh-Go` 官方默认开启的原生行为**（原本为单手机使用设计：任务做完把界面切回 `dsh-Go` 查看最终回复）。
+
+在 PC 桥接模式下，如果你希望任务结束后**保持当前目标应用（如 QQ、微信、浏览器等）停留在前台**，建议在手机端关闭该开关：
+
+1. 打开手机端 `dsh-Go`
+2. 进入 **`设置 → 手机操控 → 更多设置 → 悬浮条`**
+3. 关闭 **「完成后返回 DSH Go」**
+
+> 说明：根据 `dsh-Go` 官方机制，关闭「完成后返回 DSH Go」后，**每轮对话结束时屏幕上的控制悬浮条依然会自动退出**，同时手机前台会保持在当前操作的应用，不再跳回 `dsh-Go`。
+
+### 仅 `android_shell` 需要 Shizuku / 自连 ADB
+
+- 60fps 硬件投屏、截屏与常规手机操控工具（点击、输入、滑屏、打开应用等）均**无需 Shizuku**。
+- 仅在需要执行手机端 `dshgo__mcp__phone__android_shell` 命令时，才需按需在手机 `dsh-Go` 的 **`设置 → 手机操控 → 更多设置 → Android Shell`** 中开启 Shizuku 或自连 ADB。
 - **配对一次，无感重连（`ConnectionSupervisor`）**：
   - **插 USB 线一键配置**：自动建立隧道、一键交换持久令牌并可选开启 `adb tcpip 5555`，拔线无缝切无线。
   - **Android 11+ 纯无线一键配对**：只填一次 `IP:配对端口` + `6 位配对码`，自动通过 `adb mdns services` 发现动态连接端口并完成连接，无需手填第二端口。

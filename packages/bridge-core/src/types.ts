@@ -14,7 +14,7 @@ export type ToolScopeMode = "phone-only" | "collaborate";
 export type ScreenTransportKind = "adb-scrcpy" | "adb-snapshot";
 
 /** Exactly 4 user-visible connection states. */
-export type SupervisorState = "unpaired" | "connecting" | "ready" | "revoked";
+export type SupervisorState = "unpaired" | "disconnected" | "connecting" | "ready" | "revoked";
 
 export interface BridgeStructuredError {
   code: string;

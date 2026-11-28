@@ -60,6 +60,8 @@ export function BridgePanel(_props: BridgePanelProps) {
   const {
     state,
     registerFrameHandler,
+    connect,
+    disconnect,
     reconnect,
     retryScreen,
     endPhoneRun,
@@ -160,9 +162,11 @@ export function BridgePanel(_props: BridgePanelProps) {
       ? `${liveFps > 0 ? liveFps : state?.qualityProfile?.maxFps ?? 30}fps${state?.rttMs !== null && state?.rttMs !== undefined ? ` · ${state.rttMs}ms` : ""}`
       : supState === "connecting"
         ? "自动重连中…"
-        : supState === "revoked"
-          ? "需重新配对"
-          : "未配对";
+        : supState === "disconnected"
+          ? "已断开"
+          : supState === "revoked"
+            ? "需重新配对"
+            : "未配对";
 
   const statusTone = supState === "ready" ? "ready" : supState === "connecting" ? "connecting" : "idle";
 
@@ -263,50 +267,84 @@ export function BridgePanel(_props: BridgePanelProps) {
           </button>
 
           <div className="dshgb-menu-divider" />
-          <button
-            type="button"
-            className="dshgb-menu-item"
-            disabled={busy}
-            onClick={() => {
-              void runAction(async () => {
-                await retryScreen();
-                showNotice("已触发重新拉起投屏");
-              });
-              setMenuOpen(false);
-            }}
-          >
-            <span>重试投屏流</span>
-          </button>
-          {supState === "ready" && (
+          {supState === "disconnected" && (
             <button
               type="button"
               className="dshgb-menu-item"
               disabled={busy}
               onClick={() => {
                 void runAction(async () => {
-                  await endPhoneRun("other");
-                  showNotice("已通知手机端关闭控制悬浮条");
+                  await connect();
+                  showNotice("正在连接已配对手机…");
                 });
                 setMenuOpen(false);
               }}
             >
-              <span>关闭手机控制悬浮条</span>
+              <span>连接手机</span>
             </button>
           )}
-          <button
-            type="button"
-            className="dshgb-menu-item"
-            disabled={busy}
-            onClick={() => {
-              void runAction(async () => {
-                await reconnect();
-                showNotice("已触发重新连接");
-              });
-              setMenuOpen(false);
-            }}
-          >
-            <span>重新连接</span>
-          </button>
+          {(supState === "ready" || supState === "connecting") && (
+            <>
+              <button
+                type="button"
+                className="dshgb-menu-item"
+                disabled={busy}
+                onClick={() => {
+                  void runAction(async () => {
+                    await retryScreen();
+                    showNotice("已触发重新拉起投屏");
+                  });
+                  setMenuOpen(false);
+                }}
+              >
+                <span>重试投屏流</span>
+              </button>
+              {supState === "ready" && (
+                <button
+                  type="button"
+                  className="dshgb-menu-item"
+                  disabled={busy}
+                  onClick={() => {
+                    void runAction(async () => {
+                      await endPhoneRun("other");
+                      showNotice("已通知手机端关闭控制悬浮条");
+                    });
+                    setMenuOpen(false);
+                  }}
+                >
+                  <span>关闭手机控制悬浮条</span>
+                </button>
+              )}
+              <button
+                type="button"
+                className="dshgb-menu-item"
+                disabled={busy}
+                onClick={() => {
+                  void runAction(async () => {
+                    await reconnect();
+                    showNotice("已触发重新连接");
+                  });
+                  setMenuOpen(false);
+                }}
+              >
+                <span>重新连接</span>
+              </button>
+              <button
+                type="button"
+                className="dshgb-menu-item"
+                disabled={busy}
+                onClick={() => {
+                  void runAction(async () => {
+                    await disconnect();
+                    showNotice("已断开手机连接（配对授权已保留）");
+                  });
+                  setMenuOpen(false);
+                }}
+              >
+                <span>断开连接</span>
+              </button>
+            </>
+          )}
 
           {supState !== "unpaired" && (
             <button
@@ -354,6 +392,54 @@ export function BridgePanel(_props: BridgePanelProps) {
               });
             }}
           />
+        ) : supState === "disconnected" ? (
+          <div
+            style={{
+              flex: 1,
+              display: "flex",
+              flexDirection: "column",
+              alignItems: "center",
+              justifyContent: "center",
+              textAlign: "center",
+              padding: "28px 20px",
+              gap: 10,
+            }}
+          >
+            <div style={{ fontSize: 14, fontWeight: 600, color: "var(--dsw-alias-label-primary, #0f1115)" }}>
+              已断开与 {deviceTitle} 的连接
+            </div>
+            <div style={{ fontSize: 12, color: "var(--dsw-alias-label-tertiary, #61666b)", maxWidth: 260 }}>
+              配对授权已保留，后台自动重连已暂停。点击下方按钮可随时恢复投屏与手机工具。
+            </div>
+            <div style={{ display: "flex", gap: 8, marginTop: 6 }}>
+              <button
+                type="button"
+                className="dshgb-btn-primary"
+                disabled={busy}
+                onClick={() =>
+                  void runAction(async () => {
+                    await connect();
+                    showNotice("正在连接手机…");
+                  })
+                }
+              >
+                连接手机
+              </button>
+              <button
+                type="button"
+                className="dshgb-btn-outline"
+                disabled={busy}
+                onClick={() =>
+                  void runAction(async () => {
+                    await unpair({ revokeOnPhone: true });
+                    showNotice("已解除配对");
+                  })
+                }
+              >
+                解除配对
+              </button>
+            </div>
+          </div>
         ) : (
           <div style={{ position: "relative", flex: 1, minHeight: 0, display: "flex" }}>
             <ScreenCanvas

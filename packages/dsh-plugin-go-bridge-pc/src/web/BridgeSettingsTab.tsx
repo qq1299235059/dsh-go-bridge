@@ -5,13 +5,15 @@ import { useBridgeClient } from "./useBridgeClient.js";
 
 const STATE_LABELS: Record<string, string> = {
   unpaired: "未配对",
+  disconnected: "已手动断开",
   connecting: "自动重连中…",
   ready: "已连接就绪",
   revoked: "授权已撤销",
 };
 
 export function BridgeSettingsTab() {
-  const { state, reconnect, retryScreen, pairUsb, pairWireless, unpair, setToolScope, setQualityPreset } = useBridgeClient();
+  const { state, connect, disconnect, reconnect, retryScreen, pairUsb, pairWireless, unpair, setToolScope, setQualityPreset } =
+    useBridgeClient();
 
   const [pairAddress, setPairAddress] = useState("");
   const [pairingCode, setPairingCode] = useState("");
@@ -74,10 +76,40 @@ export function BridgeSettingsTab() {
                 : state?.statusDetail || "在右侧手机屏幕面板或下方完成首次配对"}
             </div>
           </div>
-          <div style={{ display: "flex", gap: 6 }}>
+          <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+            {state?.state === "disconnected" && (
+              <button
+                type="button"
+                className="dshgb-btn-primary"
+                disabled={busy}
+                onClick={() =>
+                  void runAction(async () => {
+                    await connect();
+                    setFeedback({ kind: "info", text: "正在连接已配对手机…" });
+                  })
+                }
+              >
+                连接手机
+              </button>
+            )}
+            {(state?.state === "ready" || state?.state === "connecting") && (
+              <button
+                type="button"
+                className="dshgb-btn-outline"
+                disabled={busy}
+                onClick={() =>
+                  void runAction(async () => {
+                    await disconnect();
+                    setFeedback({ kind: "info", text: "已手动断开连接（配对授权已保留）" });
+                  })
+                }
+              >
+                断开连接
+              </button>
+            )}
             <button
               type="button"
-              className="dshgb-btn-primary"
+              className={state?.state === "disconnected" ? "dshgb-btn-outline" : "dshgb-btn-primary"}
               disabled={busy}
               onClick={() =>
                 void runAction(async () => {
@@ -227,19 +259,50 @@ export function BridgeSettingsTab() {
                   {dev.lastWirelessEndpoint || dev.lastWlanIp || dev.lastSerial || dev.bridgeInstanceId}
                 </div>
               </div>
-              <button
-                type="button"
-                className="dshgb-btn-danger"
-                disabled={busy}
-                onClick={() =>
-                  void runAction(async () => {
-                    await unpair({ revokeOnPhone: true, bridgeInstanceId: dev.bridgeInstanceId });
-                    setFeedback({ kind: "info", text: `已解除 ${dev.deviceName} 的配对授权` });
-                  })
-                }
-              >
-                解除配对
-              </button>
+              <div style={{ display: "flex", gap: 6, flexShrink: 0 }}>
+                {state?.state === "disconnected" ? (
+                  <button
+                    type="button"
+                    className="dshgb-btn-primary"
+                    disabled={busy}
+                    onClick={() =>
+                      void runAction(async () => {
+                        await connect();
+                        setFeedback({ kind: "info", text: `正在连接 ${dev.deviceName}…` });
+                      })
+                    }
+                  >
+                    连接
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    className="dshgb-btn-outline"
+                    disabled={busy}
+                    onClick={() =>
+                      void runAction(async () => {
+                        await disconnect();
+                        setFeedback({ kind: "info", text: `已断开 ${dev.deviceName} 连接` });
+                      })
+                    }
+                  >
+                    断开
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="dshgb-btn-danger"
+                  disabled={busy}
+                  onClick={() =>
+                    void runAction(async () => {
+                      await unpair({ revokeOnPhone: true, bridgeInstanceId: dev.bridgeInstanceId });
+                      setFeedback({ kind: "info", text: `已解除 ${dev.deviceName} 的配对授权` });
+                    })
+                  }
+                >
+                  解除配对
+                </button>
+              </div>
             </div>
           ))
         )}

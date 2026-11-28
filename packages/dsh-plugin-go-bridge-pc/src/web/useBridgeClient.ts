@@ -258,6 +258,18 @@ export function useBridgeClient(options: UseBridgeClientOptions = {}) {
     return next;
   }, []);
 
+  const connect = useCallback(async () => {
+    const next = await apiPost<BridgeSnapshotState>("/connect");
+    setSharedBridgeState(next);
+    return next;
+  }, []);
+
+  const disconnect = useCallback(async () => {
+    const next = await apiPost<BridgeSnapshotState>("/disconnect");
+    setSharedBridgeState(next);
+    return next;
+  }, []);
+
   const reconnect = useCallback(async () => {
     const next = await apiPost<BridgeSnapshotState>("/reconnect");
     setSharedBridgeState(next);
@@ -356,6 +368,8 @@ export function useBridgeClient(options: UseBridgeClientOptions = {}) {
     wsConnected,
     registerFrameHandler: registerBridgeFrameHandler,
     refreshState,
+    connect,
+    disconnect,
     reconnect,
     retryScreen,
     endPhoneRun,

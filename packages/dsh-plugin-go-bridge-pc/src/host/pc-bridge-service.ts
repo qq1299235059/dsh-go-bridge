@@ -505,6 +505,23 @@ export class PcBridgeService extends EventEmitter implements BridgeToolHost, Pho
     return this.getState();
   }
 
+  async connect(): Promise<BridgeSnapshotState> {
+    await this.supervisor.refreshDiscovery();
+    await this.supervisor.connect();
+    if (this.supervisor.serial) {
+      await this.refreshDisplays();
+    }
+    return this.getState();
+  }
+
+  async disconnect(): Promise<BridgeSnapshotState> {
+    await this.endPhoneRun({ completion: "other" }).catch(() => undefined);
+    await this.stopScrcpy();
+    await this.supervisor.disconnect();
+    this.emitState();
+    return this.getState();
+  }
+
   async triggerReconnect(): Promise<BridgeSnapshotState> {
     await this.supervisor.refreshDiscovery();
     await this.supervisor.triggerReconnect();

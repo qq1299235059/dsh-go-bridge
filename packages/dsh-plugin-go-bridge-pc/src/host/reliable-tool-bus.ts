@@ -791,6 +791,8 @@ export class ReliableToolBus {
       );
     } else if (supState === "ready") {
       lines.push("- 手机已连接，正在同步手机端 dsh-Go 工具列表，可先调用 `dshgo_bridge_status` 或 `dshgo_screenshot`。");
+    } else if (supState === "disconnected") {
+      lines.push("- 当前已手动断开手机连接（配对授权已保留），请提示用户在右侧手机屏幕面板或设置页点击「连接手机」恢复连接。");
     } else if (supState === "connecting") {
       lines.push("- 正在自动重连手机，已挂载的手机工具在重连窗口内会自动等待并恢复。");
     } else {

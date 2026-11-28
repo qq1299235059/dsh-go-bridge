@@ -83,6 +83,7 @@ export class ConnectionSupervisor extends EventEmitter {
   private errorMessage: string | null = null;
 
   private started = false;
+  private manualDisconnected = false;
   private probeInFlight: Promise<boolean> | null = null;
   private reconnectTimer: NodeJS.Timeout | null = null;
   private healthTimer: NodeJS.Timeout | null = null;
@@ -171,6 +172,11 @@ export class ConnectionSupervisor extends EventEmitter {
     if (this._state === "revoked") {
       return Promise.reject(new BridgeHttpError(401, "token_revoked", "手机端已撤销授权，请重新配对", false));
     }
+    if (this._state === "disconnected" || this.manualDisconnected) {
+      return Promise.reject(
+        new BridgeHttpError(503, "manual_disconnected", "当前已手动断开手机连接，请先在右侧面板或设置页点击「连接手机」", false)
+      );
+    }
 
     // Trigger an immediate probe if we are connecting
     void this.probeAndConnectOnce();
@@ -220,6 +226,7 @@ export class ConnectionSupervisor extends EventEmitter {
     serial?: string,
     options: { enableWireless?: boolean; tcpipPort?: number; fallbackCode?: string } = {}
   ): Promise<SupervisorSnapshot> {
+    this.manualDisconnected = false;
     this.clearTimers();
     await this.refreshDiscovery();
 
@@ -296,6 +303,7 @@ export class ConnectionSupervisor extends EventEmitter {
       throw new Error("请填写无线调试配对地址 (IP:端口) 与 6 位配对码");
     }
 
+    this.manualDisconnected = false;
     this.clearTimers();
     this.errorMessage = null;
     this.setState("connecting", "正在执行 Android 无线调试配对…");
@@ -352,8 +360,42 @@ export class ConnectionSupervisor extends EventEmitter {
     }
   }
 
-  /** Trigger an immediate reconnect probe (e.g., user clicked Refresh or tunnel failed). */
+  /** Explicitly connect (resumes from manual disconnect and triggers immediate probe). */
+  async connect(): Promise<boolean> {
+    this.manualDisconnected = false;
+    this.reconnectAttempt = 0;
+    this.errorMessage = null;
+    if (this.vault.list().length === 0) {
+      await this.refreshDiscovery();
+      this.setState("unpaired", null);
+      return false;
+    }
+    this.setState("connecting", "正在连接已配对手机…");
+    return this.probeAndConnectOnce();
+  }
+
+  /** Explicitly disconnect while preserving saved pairing credentials and pausing auto-reconnect. */
+  async disconnect(): Promise<SupervisorSnapshot> {
+    this.manualDisconnected = true;
+    this.clearTimers();
+    this.rejectReadyWaiters(
+      new BridgeHttpError(503, "manual_disconnected", "已手动断开手机连接，请点击「连接手机」恢复", false)
+    );
+    await this.teardownActiveLink();
+    this.health = null;
+    this.lastRttMs = null;
+    this.errorMessage = null;
+    if (this.vault.list().length === 0) {
+      this.setState("unpaired", null);
+    } else {
+      this.setState("disconnected", "已手动断开连接（配对授权已保留）");
+    }
+    return this.getSnapshot();
+  }
+
+  /** Trigger an immediate reconnect probe (e.g., user clicked Refresh or Connect). */
   async triggerReconnect(): Promise<boolean> {
+    this.manualDisconnected = false;
     this.reconnectAttempt = 0;
     return this.probeAndConnectOnce();
   }
@@ -376,6 +418,7 @@ export class ConnectionSupervisor extends EventEmitter {
     }
 
     if (!targetId || targetId === activeId) {
+      this.manualDisconnected = false;
       await this.teardownActiveLink();
       this.health = null;
       this.errorMessage = null;
@@ -409,6 +452,9 @@ export class ConnectionSupervisor extends EventEmitter {
   }
 
   private async runProbe(): Promise<boolean> {
+    if (this.manualDisconnected) {
+      return false;
+    }
     const savedEntries = this.vault.list();
     if (savedEntries.length === 0) {
       if (this._state !== "revoked") {
@@ -716,7 +762,7 @@ export class ConnectionSupervisor extends EventEmitter {
   }
 
   private scheduleReconnect(): void {
-    if (!this.started || this._state === "revoked" || this._state === "unpaired") return;
+    if (!this.started || this.manualDisconnected || this._state === "revoked" || this._state === "unpaired" || this._state === "disconnected") return;
     const delay = Math.min(this.reconnectMaxMs, this.reconnectBaseMs * Math.pow(2, this.reconnectAttempt));
     this.reconnectAttempt = Math.min(this.reconnectAttempt + 1, 6);
     this.scheduleNextTick(delay);

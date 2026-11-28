@@ -203,6 +203,16 @@ export function mountPcBridgeWebRoutes(
         return sendJson(res, 200, state);
       }
 
+      if (path === `${PREFIX}/api/connect` && req.method === "POST") {
+        const state = await service.connect();
+        return sendJson(res, 200, state);
+      }
+
+      if (path === `${PREFIX}/api/disconnect` && req.method === "POST") {
+        const state = await service.disconnect();
+        return sendJson(res, 200, state);
+      }
+
       if (path === `${PREFIX}/api/reconnect` && req.method === "POST") {
         const state = await service.triggerReconnect();
         return sendJson(res, 200, state);

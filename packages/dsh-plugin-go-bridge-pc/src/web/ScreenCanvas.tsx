@@ -339,7 +339,7 @@ export function ScreenCanvas(props: ScreenCanvasProps) {
   useEffect(() => {
     if (state !== "ready") {
       onFpsChange?.(0);
-      if (state === "unpaired" || state === "revoked") {
+      if (state === "unpaired" || state === "revoked" || state === "disconnected") {
         destroyDecoder();
         clearSnapshotUrl();
         lastConfigBufRef.current = null;

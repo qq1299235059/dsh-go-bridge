@@ -321,6 +321,19 @@ test("PcBridgeService & mountPcBridgeWebRoutes: v2 4-state snapshot, quality/too
       await routes.handleHttp(qualRes.req, qualRes.res);
       assert.equal((await qualRes.done).json.qualityPreset, "low");
 
+      // Manual disconnect & connect routes respond cleanly
+      const discRes = createMockReqRes("POST", "/dsh-go-bridge/api/disconnect", {
+        headers: { cookie: "dsh-auth-ok=1" },
+      });
+      await routes.handleHttp(discRes.req, discRes.res);
+      assert.equal((await discRes.done).status, 200);
+
+      const connRes = createMockReqRes("POST", "/dsh-go-bridge/api/connect", {
+        headers: { cookie: "dsh-auth-ok=1" },
+      });
+      await routes.handleHttp(connRes.req, connRes.res);
+      assert.equal((await connRes.done).status, 200);
+
       // Legacy v1 Shizuku/direct routes return 404
       for (const p of ["/dsh-go-bridge/api/shizuku-tcpip", "/dsh-go-bridge/api/connect-direct"]) {
         const gone = createMockReqRes("POST", p, { headers: { cookie: "dsh-auth-ok=1" }, body: {} });

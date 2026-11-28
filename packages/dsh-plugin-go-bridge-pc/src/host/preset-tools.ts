@@ -139,8 +139,8 @@ export function mountPresetToolsForController(
       return;
     }
 
-    // Transient reconnect (`connecting`) -> retain already-mounted tool handles!
-    if (supState === "connecting") {
+    // Transient reconnect (`connecting`) or manual pause (`disconnected`) -> retain mounted tool handles!
+    if (supState === "connecting" || supState === "disconnected") {
       if (promptKey !== lastPromptKey) {
         lastPromptKey = promptKey;
         toolBus.refreshSystemPrompt();
