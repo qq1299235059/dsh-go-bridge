@@ -286,11 +286,61 @@ export class AdbManager extends EventEmitter {
     return { wlanIp, endpoint, output };
   }
 
+  /** List all active `adb forward` mappings currently held by the ADB server. */
+  async listForwards(serial?: string): Promise<ForwardMapping[]> {
+    await this.ensureServer();
+    try {
+      const args = serial ? ["-s", serial, "forward", "--list"] : ["forward", "--list"];
+      const out = await this.execAdb(args, 5000);
+      const list: ForwardMapping[] = [];
+      for (const line of out.split(/\r?\n/)) {
+        const parts = line.trim().split(/\s+/);
+        if (parts.length < 3) continue;
+        const [devSerial, localSpec, remoteSpec] = parts;
+        const localMatch = /^tcp:(\d+)$/.exec(localSpec);
+        const remoteMatch = /^tcp:(\d+)$/.exec(remoteSpec);
+        if (!localMatch || !remoteMatch) continue;
+        if (serial && devSerial !== serial) continue;
+        list.push({
+          serial: devSerial,
+          localPort: Number(localMatch[1]),
+          remotePort: Number(remoteMatch[1]),
+        });
+      }
+      return list;
+    } catch {
+      return [];
+    }
+  }
+
+  /** Remove all existing forwards for `(serial, remotePort)` except an optional `keepLocalPort`. */
+  async removeForwardsForRemotePort(serial: string, remotePort: number, keepLocalPort?: number): Promise<number> {
+    const active = await this.listForwards(serial);
+    let removed = 0;
+    for (const m of active) {
+      if (m.remotePort !== remotePort) continue;
+      if (keepLocalPort !== undefined && m.localPort === keepLocalPort) continue;
+      try {
+        await this.execAdb(["-s", serial, "forward", "--remove", `tcp:${m.localPort}`], 5000);
+        removed++;
+      } catch {
+        // Ignore stale entry.
+      }
+    }
+    return removed;
+  }
+
   async forwardPort(serial: string, remotePort: number, preferredLocalPort?: number): Promise<ForwardMapping> {
     await this.ensureServer();
     const key = `${serial}:${remotePort}`;
+
+    // Deduplicate any stale forwards left behind by prior restarts or reconnects for this (serial, remotePort)
+    const liveForwards = (await this.listForwards(serial)).filter((m) => m.remotePort === remotePort);
     const existing = this.forwards.get(key);
-    if (existing) {
+
+    if (existing && (!preferredLocalPort || existing.localPort === preferredLocalPort)) {
+      // Remove any duplicate forwards pointing to the same remotePort
+      await this.removeForwardsForRemotePort(serial, remotePort, existing.localPort);
       try {
         await this.execAdb(["-s", serial, "forward", `tcp:${existing.localPort}`, `tcp:${remotePort}`], 6000);
         return existing;
@@ -298,6 +348,18 @@ export class AdbManager extends EventEmitter {
         this.forwards.delete(key);
       }
     }
+
+    // Reuse a single pre-existing healthy forward if preferredLocalPort is not specified, removing all duplicates
+    if (!preferredLocalPort && liveForwards.length > 0) {
+      const reuse = liveForwards[0];
+      await this.removeForwardsForRemotePort(serial, remotePort, reuse.localPort);
+      this.forwards.set(key, reuse);
+      return reuse;
+    }
+
+    // Otherwise clean all stale forwards for this remotePort before creating one fresh forward
+    await this.removeForwardsForRemotePort(serial, remotePort);
+
     const localPort = preferredLocalPort ?? (await allocateLocalPort());
     await this.execAdb(["-s", serial, "forward", `tcp:${localPort}`, `tcp:${remotePort}`], 6000);
     const mapping: ForwardMapping = { serial, localPort, remotePort };
@@ -308,13 +370,15 @@ export class AdbManager extends EventEmitter {
   async removeForward(serial: string, remotePort: number): Promise<void> {
     const key = `${serial}:${remotePort}`;
     const existing = this.forwards.get(key);
-    if (!existing) return;
     this.forwards.delete(key);
-    try {
-      await this.execAdb(["-s", serial, "forward", "--remove", `tcp:${existing.localPort}`], 5000);
-    } catch {
-      // Ignore if device already disconnected.
+    if (existing) {
+      try {
+        await this.execAdb(["-s", serial, "forward", "--remove", `tcp:${existing.localPort}`], 5000);
+      } catch {
+        // Ignore if device already disconnected.
+      }
     }
+    await this.removeForwardsForRemotePort(serial, remotePort);
   }
 
   async cleanupAllTunnels(): Promise<void> {

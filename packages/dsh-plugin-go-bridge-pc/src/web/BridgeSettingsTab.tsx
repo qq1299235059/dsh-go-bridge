@@ -11,7 +11,7 @@ const STATE_LABELS: Record<string, string> = {
 };
 
 export function BridgeSettingsTab() {
-  const { state, reconnect, pairUsb, pairWireless, unpair, setToolScope, setQualityPreset } = useBridgeClient();
+  const { state, reconnect, retryScreen, pairUsb, pairWireless, unpair, setToolScope, setQualityPreset } = useBridgeClient();
 
   const [pairAddress, setPairAddress] = useState("");
   const [pairingCode, setPairingCode] = useState("");
@@ -259,9 +259,28 @@ export function BridgeSettingsTab() {
           <div className="dshgb-diag-box">
             <div>活动设备序列号：{state?.activeSerial || "无"}</div>
             <div>本地转发端口：{state?.localBridgePort ?? "未建立"}</div>
-            <div>投屏引擎：{state?.activeScreenTransport || "未启动"}（scrcpy 组件：{state?.scrcpyAvailable ? "已就绪" : "缺失"}）</div>
+            <div>
+              投屏引擎：{state?.activeScreenTransport || "未启动"}（scrcpy 组件：{state?.scrcpyAvailable ? "已就绪" : "缺失"}）
+            </div>
+            {state?.scrcpyServerPath && <div>scrcpy 路径：{state.scrcpyServerPath}</div>}
+            {state?.screenError && <div style={{ color: "var(--dsw-alias-state-error-primary, #ec1313)" }}>投屏状态：{state.screenError}</div>}
             <div>延迟 RTT：{state?.rttMs !== null && state?.rttMs !== undefined ? `${state.rttMs}ms` : "-"}</div>
             <div>已同步手机工具：{state?.syncedTools?.length ?? 0}</div>
+            <div style={{ marginTop: 6 }}>
+              <button
+                type="button"
+                className="dshgb-btn-outline"
+                disabled={busy}
+                onClick={() =>
+                  void runAction(async () => {
+                    await retryScreen();
+                    setFeedback({ kind: "info", text: "已重新拉起投屏引擎" });
+                  })
+                }
+              >
+                重试投屏
+              </button>
+            </div>
           </div>
         )}
       </section>

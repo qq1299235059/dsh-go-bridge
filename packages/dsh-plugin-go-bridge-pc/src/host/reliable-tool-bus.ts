@@ -45,22 +45,61 @@ export type PersistedOutputBlock =
   | { type: "text"; text: string }
   | { type: "image"; attachment: DshImageAttachmentRef };
 
+/**
+ * Recursively convert any value into strict lossless JSON:
+ * - Strips `undefined`, functions, and symbols from plain objects
+ * - Converts `NaN`/`Infinity` to `null` and `BigInt` to decimal string
+ * - Prevents DSH `value is not lossless JSON` tool-output validation crashes
+ */
+export function sanitizeLosslessJson<T = unknown>(value: T): T {
+  if (value === null || value === undefined) return null as T;
+  const t = typeof value;
+  if (t === "string" || t === "boolean") return value;
+  if (t === "number") return (Number.isFinite(value as number) ? value : null) as T;
+  if (t === "bigint") return (value as bigint).toString() as T;
+  if (t === "function" || t === "symbol") return null as T;
+  if (value instanceof Date) return value.toISOString() as T;
+  if (value instanceof Uint8Array) return Buffer.from(value).toString("base64") as T;
+  if (Array.isArray(value)) {
+    return value.map((item) =>
+      item === undefined || typeof item === "function" || typeof item === "symbol"
+        ? null
+        : sanitizeLosslessJson(item)
+    ) as T;
+  }
+  if (t === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      if (v === undefined || typeof v === "function" || typeof v === "symbol") continue;
+      out[k] = sanitizeLosslessJson(v);
+    }
+    return out as T;
+  }
+  return null as T;
+}
+
 export interface BridgeToolHost {
   getStateSummary(): Record<string, unknown>;
   getSupervisorState(): SupervisorState;
   getToolScope(): ToolScopeMode;
   getControlMode(): ControlMode;
+  getPhoneTools?: () => PhoneToolDefinition[];
   waitUntilReady(timeoutMs?: number): Promise<unknown>;
   executePhoneTool(
     name: string,
     args: Record<string, unknown>,
-    options?: { signal?: AbortSignal; idempotent?: boolean }
+    options?: { signal?: AbortSignal; idempotent?: boolean; sessionId?: string; runId?: string }
   ): Promise<{
     ok: boolean;
     value?: unknown;
     blocks?: Array<{ type: string; text?: string; mimeType?: string; data?: string }>;
     error?: BridgeStructuredError | { code: string; message: string };
   }>;
+  endPhoneRun?: (options?: {
+    sessionId?: string;
+    runId?: string;
+    completion?: string;
+  }) => Promise<{ ok: boolean; ended?: boolean; reason?: string }>;
   capturePhoneScreenshot(displayId?: number): Promise<{
     base64Png: string;
     base64Data?: string;
@@ -283,26 +322,43 @@ export class ReliableToolBus {
   private readonly ctx: {
     inject?: (deps: string[], cb: (scoped: Record<string, unknown>) => void) => void;
     get?: (name: string) => unknown;
+    on?: (event: string, listener: (...args: unknown[]) => void) => (() => void) | unknown;
+    root?: {
+      on?: (event: string, listener: (...args: unknown[]) => void) => (() => void) | unknown;
+    };
   };
   private readonly host: BridgeToolHost;
   private readonly prefix: string;
   private readonly include: string[] | null;
   private readonly exclude: Set<string>;
   private readonly waitReadyTimeoutMs: number;
+  private readonly phoneRunIdleEndMs: number;
 
   private toolsService: DshToolsLike | null = null;
   private attachmentsService: DshAttachmentsLike | null = null;
   private systemPromptService: DshSystemPromptLike | null = null;
   private staticDisposers: Array<() => void> = [];
   private dynamicDisposers: Array<() => void> = [];
+  private lifecycleDisposers: Array<() => void> = [];
   private promptDisposer: (() => void) | null = null;
   private synced: SyncedProxyToolInfo[] = [];
   private writeQueue: Promise<unknown> = Promise.resolve();
+  private phoneInFlight = 0;
+  private phoneControlActive = false;
+  private activePhoneRun: { sessionId: string; runId: string } | null = null;
+  private phoneRunIdleTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor(
-    ctx: { inject?: (deps: string[], cb: (scoped: Record<string, unknown>) => void) => void; get?: (name: string) => unknown },
+    ctx: {
+      inject?: (deps: string[], cb: (scoped: Record<string, unknown>) => void) => void;
+      get?: (name: string) => unknown;
+      on?: (event: string, listener: (...args: unknown[]) => void) => (() => void) | unknown;
+      root?: {
+        on?: (event: string, listener: (...args: unknown[]) => void) => (() => void) | unknown;
+      };
+    },
     host: BridgeToolHost,
-    options: { prefix?: string; include?: string[]; exclude?: string[]; waitReadyTimeoutMs?: number } = {}
+    options: { prefix?: string; include?: string[]; exclude?: string[]; waitReadyTimeoutMs?: number; phoneRunIdleEndMs?: number } = {}
   ) {
     this.ctx = ctx;
     this.host = host;
@@ -310,6 +366,89 @@ export class ReliableToolBus {
     this.include = Array.isArray(options.include) && options.include.length > 0 ? options.include : null;
     this.exclude = new Set(Array.isArray(options.exclude) ? options.exclude : []);
     this.waitReadyTimeoutMs = options.waitReadyTimeoutMs ?? 8000;
+    this.phoneRunIdleEndMs = typeof options.phoneRunIdleEndMs === "number" ? options.phoneRunIdleEndMs : 2200;
+  }
+
+  private clearPhoneRunIdleTimer(): void {
+    if (this.phoneRunIdleTimer) {
+      clearTimeout(this.phoneRunIdleTimer);
+      this.phoneRunIdleTimer = null;
+    }
+  }
+
+  private schedulePhoneRunIdleEnd(): void {
+    this.clearPhoneRunIdleTimer();
+    if (!this.phoneControlActive || this.phoneInFlight > 0 || this.phoneRunIdleEndMs <= 0) return;
+    this.phoneRunIdleTimer = setTimeout(() => {
+      this.phoneRunIdleTimer = null;
+      if (this.phoneControlActive && this.phoneInFlight === 0) {
+        void this.endActivePhoneControl("completed");
+      }
+    }, this.phoneRunIdleEndMs);
+    this.phoneRunIdleTimer.unref?.();
+  }
+
+  async endActivePhoneControl(completion = "completed"): Promise<{ ok: boolean; ended: boolean; reason?: string }> {
+    this.clearPhoneRunIdleTimer();
+    const target = this.activePhoneRun;
+    this.phoneControlActive = false;
+    this.activePhoneRun = null;
+    if (!this.host.endPhoneRun) {
+      return { ok: true, ended: false, reason: "unsupported" };
+    }
+    try {
+      const res = await this.host.endPhoneRun({
+        ...(target ? { sessionId: target.sessionId, runId: target.runId } : {}),
+        completion,
+      });
+      return { ok: Boolean(res?.ok), ended: Boolean(res?.ended), ...(res?.reason ? { reason: res.reason } : {}) };
+    } catch (err) {
+      return { ok: false, ended: false, reason: err instanceof Error ? err.message : String(err) };
+    }
+  }
+
+  private installTurnEndListeners(): void {
+    if (this.lifecycleDisposers.length > 0) return;
+    const onSessionEvent = (...args: unknown[]) => {
+      if (!this.phoneControlActive || this.phoneInFlight > 0) return;
+      const evt = (args.length > 1 ? args[1] : args[0]) as Record<string, unknown> | undefined;
+      if (!evt || typeof evt !== "object") return;
+      const type = typeof evt.type === "string" ? evt.type : "";
+      if (type === "turn/end" || type === "run/end" || type === "agent/idle" || type === "session/idle") {
+        void this.endActivePhoneControl("completed");
+        return;
+      }
+      if (type === "assistant/message" || type === "message/assistant") {
+        const blocks = Array.isArray(evt.blocks)
+          ? evt.blocks
+          : Array.isArray((evt.message as Record<string, unknown> | undefined)?.content)
+            ? ((evt.message as Record<string, unknown>).content as unknown[])
+            : [];
+        const hasToolCall = blocks.some(
+          (b) => b && typeof b === "object" && ((b as Record<string, unknown>).type === "tool-call" || (b as Record<string, unknown>).type === "tool_use")
+        );
+        if (!hasToolCall) {
+          void this.endActivePhoneControl("completed");
+        }
+      }
+    };
+
+    const register = (target: { on?: (event: string, listener: (...args: unknown[]) => void) => unknown } | undefined, ev: string) => {
+      if (!target || typeof target.on !== "function") return;
+      try {
+        const d = target.on(ev, onSessionEvent);
+        if (typeof d === "function") this.lifecycleDisposers.push(d as () => void);
+      } catch {
+        // Ignore unsupported host event names.
+      }
+    };
+
+    register(this.ctx, "session/event");
+    register(this.ctx, "agent/idle");
+    if (this.ctx.root && this.ctx.root !== this.ctx) {
+      register(this.ctx.root, "session/event");
+      register(this.ctx.root, "agent/idle");
+    }
   }
 
   getSyncedTools(): SyncedProxyToolInfo[] {
@@ -340,6 +479,7 @@ export class ReliableToolBus {
   }
 
   attach(onReady?: () => void): void {
+    this.installTurnEndListeners();
     const mountTools = (tools: DshToolsLike) => {
       if (this.toolsService === tools) return;
       this.toolsService = tools;
@@ -402,73 +542,99 @@ export class ReliableToolBus {
           ? def.parameters
           : { type: "object", properties: {} };
 
-      const runInvocation = async (args: Record<string, unknown>, signal?: AbortSignal) => {
+      const runInvocation = async (args: Record<string, unknown>, exec?: { signal?: AbortSignal; sessionId?: string; runId?: string }) => {
+        const isPhoneControl = def.name.startsWith("mcp__phone__");
+        if (isPhoneControl) {
+          this.clearPhoneRunIdleTimer();
+          this.phoneInFlight += 1;
+          this.phoneControlActive = true;
+          const sid = typeof exec?.sessionId === "string" && exec.sessionId.trim()
+            ? exec.sessionId.trim()
+            : this.activePhoneRun?.sessionId || `pc_bridge_${randomUUID().slice(0, 8)}`;
+          const rid = typeof exec?.runId === "string" && exec.runId.trim()
+            ? exec.runId.trim()
+            : this.activePhoneRun?.runId || `run_${randomUUID().slice(0, 8)}`;
+          this.activePhoneRun = { sessionId: sid, runId: rid };
+        }
+
         try {
-          await this.host.waitUntilReady(this.waitReadyTimeoutMs);
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : String(err);
-          return {
-            ok: false,
-            error: {
-              code: "phone_reconnecting",
-              message: msg,
-              retryable: true,
-            },
-            renderedBlocks: [{ type: "text", text: `手机工具 ${def.name} 暂不可用：${msg}` }] satisfies PersistedOutputBlock[],
-          };
-        }
-
-        const res = await this.host.executePhoneTool(def.name, args || {}, {
-          signal,
-          idempotent: info.readOnly,
-        });
-
-        if (res?.ok === false) {
-          const errMsg = res.error?.message || "unknown error";
-          const hint = (res.error as BridgeStructuredError | undefined)?.hint;
-          return {
-            ok: false,
-            error: res.error,
-            renderedBlocks: [
-              {
-                type: "text",
-                text: `手机工具 ${def.name} 执行失败：${errMsg}${hint ? `（提示：${hint}）` : ""}`,
+          try {
+            await this.host.waitUntilReady(this.waitReadyTimeoutMs);
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            return sanitizeLosslessJson({
+              ok: false,
+              error: {
+                code: "phone_reconnecting",
+                message: msg,
+                retryable: true,
               },
-            ] satisfies PersistedOutputBlock[],
-          };
-        }
+              renderedBlocks: [{ type: "text", text: `手机工具 ${def.name} 暂不可用：${msg}` }] satisfies PersistedOutputBlock[],
+            });
+          }
 
-        const persistedBlocks: PersistedOutputBlock[] = [];
-        if (Array.isArray(res?.blocks) && res.blocks.length > 0) {
-          let imgIdx = 0;
-          for (const b of res.blocks) {
-            if (b.type === "image" && typeof b.data === "string" && b.data.length > 0) {
-              imgIdx += 1;
-              const block = await persistImageToBlock(
-                this.resolveAttachments(),
-                b.data,
-                b.mimeType,
-                `${def.name}-${imgIdx}`
-              );
-              persistedBlocks.push(block);
-            } else if (b.type === "text" && typeof b.text === "string") {
-              persistedBlocks.push({ type: "text", text: b.text });
-            } else {
-              persistedBlocks.push({ type: "text", text: JSON.stringify(b) });
+          const res = await this.host.executePhoneTool(def.name, args || {}, {
+            signal: exec?.signal,
+            idempotent: info.readOnly,
+            ...(this.activePhoneRun && isPhoneControl
+              ? { sessionId: this.activePhoneRun.sessionId, runId: this.activePhoneRun.runId }
+              : {}),
+          });
+
+          if (res?.ok === false) {
+            const errMsg = res.error?.message || "unknown error";
+            const hint = (res.error as BridgeStructuredError | undefined)?.hint;
+            return sanitizeLosslessJson({
+              ok: false,
+              error: res.error ?? { code: "execution_failed", message: errMsg },
+              renderedBlocks: [
+                {
+                  type: "text",
+                  text: `手机工具 ${def.name} 执行失败：${errMsg}${hint ? `（提示：${hint}）` : ""}`,
+                },
+              ] satisfies PersistedOutputBlock[],
+            });
+          }
+
+          const persistedBlocks: PersistedOutputBlock[] = [];
+          if (Array.isArray(res?.blocks) && res.blocks.length > 0) {
+            let imgIdx = 0;
+            for (const b of res.blocks) {
+              if (b.type === "image" && typeof b.data === "string" && b.data.length > 0) {
+                imgIdx += 1;
+                const block = await persistImageToBlock(
+                  this.resolveAttachments(),
+                  b.data,
+                  b.mimeType,
+                  `${def.name}-${imgIdx}`
+                );
+                persistedBlocks.push(block);
+              } else if (b.type === "text" && typeof b.text === "string") {
+                persistedBlocks.push({ type: "text", text: b.text });
+              } else {
+                persistedBlocks.push({ type: "text", text: JSON.stringify(b) });
+              }
+            }
+          } else {
+            persistedBlocks.push({
+              type: "text",
+              text: JSON.stringify(res?.value ?? res ?? null, null, 2),
+            });
+          }
+
+          return sanitizeLosslessJson({
+            ok: true,
+            value: res?.value ?? null,
+            renderedBlocks: persistedBlocks,
+          });
+        } finally {
+          if (isPhoneControl) {
+            this.phoneInFlight = Math.max(0, this.phoneInFlight - 1);
+            if (this.phoneInFlight === 0) {
+              this.schedulePhoneRunIdleEnd();
             }
           }
-        } else {
-          persistedBlocks.push({
-            type: "text",
-            text: JSON.stringify(res?.value ?? res ?? null, null, 2),
-          });
         }
-
-        return {
-          ok: true,
-          value: res?.value,
-          renderedBlocks: persistedBlocks,
-        };
       };
 
       try {
@@ -484,11 +650,11 @@ export class ReliableToolBus {
             },
           },
           isConcurrencySafe: () => info.readOnly,
-          execute: async (args: Record<string, unknown>, exec?: { signal?: AbortSignal }) => {
+          execute: async (args: Record<string, unknown>, exec?: { signal?: AbortSignal; sessionId?: string; runId?: string }) => {
             if (info.readOnly) {
-              return runInvocation(args, exec?.signal);
+              return runInvocation(args, exec);
             }
-            return this.enqueueWrite(() => runInvocation(args, exec?.signal));
+            return this.enqueueWrite(() => runInvocation(args, exec));
           },
         });
         this.dynamicDisposers.push(dispose);
@@ -529,20 +695,40 @@ export class ReliableToolBus {
     const toolScope = this.host.getToolScope();
     const ctrl = this.host.getControlMode();
     const supState = this.host.getSupervisorState();
+    const summary = sanitizeLosslessJson(this.host.getStateSummary());
+    const deviceName = typeof summary?.deviceName === "string" && summary.deviceName ? summary.deviceName : null;
+
+    const effectiveSynced =
+      this.synced.length > 0
+        ? this.synced
+        : supState === "ready" && typeof this.host.getPhoneTools === "function"
+          ? filterAndProjectPhoneTools(this.host.getPhoneTools(), {
+              prefix: this.prefix,
+              include: this.include ?? undefined,
+              exclude: [...this.exclude],
+            }).map((item) => item.info)
+          : [];
+
     const lines = [
       "## DSH Go 手机桥接能力 (v2)",
-      `- 当前连接状态：**${supState}**（统一 ADB 隧道承载 60fps 投屏与工具调用）。`,
+      `- 当前连接状态：**${supState}**${deviceName ? `（设备：${deviceName}）` : ""}（统一 ADB 隧道承载 60fps 投屏与工具调用）。`,
       `- 当前工具协作范围：**${toolScope === "collaborate" ? "跨端协作 (collaborate：同时开放手机工具与 PC 本地工具)" : "仅控制手机 (phone-only：仅挂载手机端工具，隔离 PC 本地工具)"}**。`,
       `- 人工面板接管状态：${ctrl === "takeover" ? "用户正在接管操控面板" : "面板处于仅查看模式"}（注意：仅查看模式只限制用户在右侧面板的鼠标点击，不影响你正常调用手机工具）。`,
     ];
-    if (this.synced.length > 0) {
-      const sample = this.synced
+    if (effectiveSynced.length > 0) {
+      const sample = effectiveSynced
         .slice(0, 12)
         .map((t) => `\`${t.proxyName}\``)
         .join("、");
       lines.push(
-        `- 已同步 ${this.synced.length} 个手机 dsh-Go 工具（前缀 \`${this.prefix}\`）：${sample}${this.synced.length > 12 ? " 等" : ""}。截屏可使用 \`dshgo_screenshot\` 或 \`${this.prefix}mcp__phone__screen\`。`
+        `- 已同步 ${effectiveSynced.length} 个手机 dsh-Go 工具（前缀 \`${this.prefix}\`）：${sample}${effectiveSynced.length > 12 ? " 等" : ""}。截屏可使用 \`dshgo_screenshot\` 或 \`${this.prefix}mcp__phone__screen\`。`,
+        `- 常用操作提示：打开 DSH Go 或系统应用可直接调用 \`${this.prefix}mcp__phone__open({ app: "DSH Go" })\`（无需先在 apps 列表中查到）；若 \`tap\` 返回界面文本未变化，请调用 \`dshgo_screenshot\` 核实是否有浮层/弹窗遮挡；仅 \`android_shell\` 需手机端开启 Shizuku 或自连 ADB。`,
+        `- 手机控制悬浮条自动管理：手机操控工具结束后会自动通知手机端 \`dsh-Go\` 关闭控制悬浮条，也可调用 \`dshgo_end_phone_control\` 立即关闭。`
       );
+    } else if (supState === "ready") {
+      lines.push("- 手机已连接，正在同步手机端 dsh-Go 工具列表，可先调用 `dshgo_bridge_status` 或 `dshgo_screenshot`。");
+    } else if (supState === "connecting") {
+      lines.push("- 正在自动重连手机，已挂载的手机工具在重连窗口内会自动等待并恢复。");
     } else {
       lines.push("- 手机端尚未配对，请提示用户在右侧手机屏幕面板完成首次一键配对。");
     }
@@ -587,7 +773,25 @@ export class ReliableToolBus {
         render: (_a: unknown, v: unknown) => [{ type: "text", text: JSON.stringify(v, null, 2) }],
       },
       isConcurrencySafe: () => true,
-      execute: async () => this.host.getStateSummary(),
+      execute: async () => sanitizeLosslessJson(this.host.getStateSummary()),
+    });
+
+    reg({
+      name: "dshgo_end_phone_control",
+      description: "主动结束手机端 dsh-Go 当前操控状态并关闭手机屏幕上的控制悬浮条（通常在手机工具调用结束后会自动关闭，也可调用此工具立即关闭）。",
+      parameters: {
+        type: "object",
+        properties: {
+          completion: { type: "string", description: "可选：结束原因，默认 completed" },
+        },
+      },
+      output: {
+        schema: { type: "object", additionalProperties: true },
+        render: (_a: unknown, v: unknown) => [{ type: "text", text: JSON.stringify(v, null, 2) }],
+      },
+      isConcurrencySafe: () => true,
+      execute: async (args: { completion?: string }) =>
+        sanitizeLosslessJson(await this.endActivePhoneControl(typeof args?.completion === "string" && args.completion.trim() ? args.completion.trim() : "completed")),
     });
 
     reg({
@@ -625,14 +829,14 @@ export class ReliableToolBus {
           },
           imageBlock,
         ];
-        return {
+        return sanitizeLosslessJson({
           ok: true,
           displayId: shot.displayId,
           width: shot.width,
           height: shot.height,
           ...(imageBlock.type === "image" ? { attachment: imageBlock.attachment } : {}),
           renderedBlocks,
-        };
+        });
       },
     });
 
@@ -658,12 +862,24 @@ export class ReliableToolBus {
       execute: async (args: { action: "tap" | "swipe" | "text" | "keyevent" | "launch"; params?: Record<string, unknown> }) =>
         this.enqueueWrite(async () => {
           await this.host.waitUntilReady(this.waitReadyTimeoutMs);
-          return this.host.runAdbAction(args.action, args.params || {});
+          return sanitizeLosslessJson(await this.host.runAdbAction(args.action, args.params || {}));
         }),
     });
   }
 
   dispose(): void {
+    this.clearPhoneRunIdleTimer();
+    if (this.phoneControlActive) {
+      void this.endActivePhoneControl("disposed");
+    }
+    for (const d of this.lifecycleDisposers) {
+      try {
+        d();
+      } catch {
+        // Ignore.
+      }
+    }
+    this.lifecycleDisposers = [];
     this.clearDynamicTools();
     for (const d of this.staticDisposers) {
       try {

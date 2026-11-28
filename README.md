@@ -4,7 +4,9 @@ DeepSeek Harness (`dsh web`) 与 Android 手机端 `dsh-Go` 的统一桥接插�
 
 ## 核心特性
 
-- **单一传输底座（统一 ADB）**：画面与触控全部基于官方 `scrcpy-server v3.2` over ADB（零 `rish` / Shizuku 推流依赖、永不静默降级为静帧）；控制面、工具代理与手机 LLM 全部通过 `adb forward tcp:<local> tcp:3089` 访问手机本机 `127.0.0.1:3089`。
+- **单一传输底座（统一 ADB）**：画面与触控默认基于随包内置的官方 `scrcpy-server v3.2` over ADB（支持缺失时自动联网缓存至 `~/.dsh-go-bridge/`，并在异常时显式提示与可控降级）；控制面、工具代理与手机 LLM 全部通过自动去重的 `adb forward tcp:<local> tcp:3089` 访问手机本机 `127.0.0.1:3089`。
+  - 注：投屏与常规手机操控工具（点击、滑屏、打开应用、截屏等）均**无需 Shizuku**；仅手机端 `mcp__phone__android_shell` 工具按需在 `dsh-Go` 设置中开启 Shizuku 或自连 ADB。
+- **自动关闭手机控制悬浮条**：PC 端代理调用 `mcp__phone__*` 工具时自动注入 `phoneCaller`（解决 `diagnostics` 身份校验问题），并在工具调用结束 / 对话回合结束 / 断开连接时自动通知手机端 `dsh-Go` 主动关闭屏幕上的控制悬浮条（同时提供 `dshgo_end_phone_control` 工具与面板菜单手动关闭入口）。
 - **配对一次，无感重连（`ConnectionSupervisor`）**：
   - **插 USB 线一键配置**：自动建立隧道、一键交换持久令牌并可选开启 `adb tcpip 5555`，拔线无缝切无线。
   - **Android 11+ 纯无线一键配对**：只填一次 `IP:配对端口` + `6 位配对码`，自动通过 `adb mdns services` 发现动态连接端口并完成连接，无需手填第二端口。

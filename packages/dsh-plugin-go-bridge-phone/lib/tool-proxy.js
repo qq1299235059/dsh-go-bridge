@@ -1,10 +1,57 @@
 import { randomUUID } from "node:crypto";
+import { PhoneRunController } from "./phone-run-controller.js";
 
 const SELF_PREFIX = "dshgo_bridge_";
 const IMAGE_COMPRESS_THRESHOLD_BYTES = 3 * 1024 * 1024;
 
 function isPlainObject(v) {
   return typeof v === "object" && v !== null && !Array.isArray(v);
+}
+
+function enrichToolHints(name, args, value, blocks) {
+  const combinedText = [
+    ...blocks.filter((b) => b.type === "text" && typeof b.text === "string").map((b) => b.text),
+    typeof value === "string" ? value : "",
+  ].join("\n");
+
+  const hints = [];
+
+  if (name === "mcp__phone__diagnostics" && /diagnostics_caller_required/i.test(combinedText)) {
+    hints.push(
+      "提示：手机端 diagnostics 工具需要有效的 phoneCaller 上下文。请确认手机端 dsh-go-bridge 插件已更新至最新版本并重启 dsh-Go。"
+    );
+  }
+
+  if (
+    name === "mcp__phone__android_shell" &&
+    ((isPlainObject(value) && value.errorCode === "disabled") || /"errorCode"\s*:\s*"disabled"|\bdisabled\b/i.test(combinedText))
+  ) {
+    hints.push(
+      "提示：Android Shell 当前处于关闭状态。如需使用 shell 命令，请在手机端 dsh-Go「手机操控 → 更多设置 → Android Shell」中开启 Shizuku 或自连 ADB 权限（注意：投屏与常规点击/滑屏/截屏工具无需 Shizuku）。"
+    );
+  }
+
+  if (name === "mcp__phone__apps") {
+    const query = typeof args?.query === "string" ? args.query : "";
+    const emptyLike = /"\s*apps\s*"\s*:\s*\[\s*\]|^\s*\[\s*\]\s*$|未找到|0\s*个/i.test(combinedText);
+    if (emptyLike || /dsh/i.test(query)) {
+      hints.push(
+        "提示：部分系统或自身应用（如 DSH Go）可能不出现在 apps 搜索结果中，但可直接调用 open({ app: \"DSH Go\" }) 打开。"
+      );
+    }
+  }
+
+  if (
+    (name === "mcp__phone__tap" || name === "mcp__phone__tap_xy") &&
+    /文本没变|界面没变|屏幕没变|未变化|unchanged|no change/i.test(combinedText)
+  ) {
+    hints.push(
+      "提示：点击后界面文本未变化，目标位置可能被引导浮层、系统弹窗或悬浮控制条遮挡，建议调用 dshgo_screenshot 截屏核实实际画面。"
+    );
+  }
+
+  if (hints.length === 0) return blocks;
+  return [...blocks, { type: "text", text: hints.join("\n") }];
 }
 
 export function normalizeSchema(def) {
@@ -145,6 +192,20 @@ export class PhoneToolProxy {
     this.rev = 1;
     this.onToolsChanged = typeof options.onToolsChanged === "function" ? options.onToolsChanged : null;
     this.onHandoff = typeof options.onHandoff === "function" ? options.onHandoff : null;
+    this.phoneRunController =
+      options.phoneRunController ||
+      new PhoneRunController(ctx, {
+        idleEndMs: options.phoneRunIdleEndMs,
+        relayDispatcher: options.relayDispatcher,
+      });
+  }
+
+  async endPhoneRun(options = {}) {
+    return this.phoneRunController.endRun(options);
+  }
+
+  dispose() {
+    this.phoneRunController?.dispose?.();
   }
 
   bumpRevision() {
@@ -241,11 +302,17 @@ export class PhoneToolProxy {
       else options.signal.addEventListener("abort", () => controller.abort(options.signal.reason), { once: true });
     }
 
+    const phoneCaller = this.phoneRunController.beginCall(name, {
+      sessionId: options.sessionId,
+      runId: options.runId,
+    });
+
     const execContext = {
       callId: options.callId || `pc_call_${randomUUID()}`,
       caller: options.caller || "dsh-go-bridge",
       signal: controller.signal,
       ctx: this.ctx,
+      ...(phoneCaller ? { phoneCaller } : {}),
     };
 
     try {
@@ -306,6 +373,7 @@ export class PhoneToolProxy {
       }
 
       blocks = await Promise.all(blocks.map((b) => maybeCompressImageBlock(b)));
+      blocks = enrichToolHints(name, args, value, blocks);
 
       return { ok: true, value, blocks };
     } catch (err) {
@@ -321,6 +389,8 @@ export class PhoneToolProxy {
           ...(isTransient ? { hint: "手机端工具暂时繁忙或超时，可重试" } : {}),
         },
       };
+    } finally {
+      this.phoneRunController.finishCall(name);
     }
   }
 }

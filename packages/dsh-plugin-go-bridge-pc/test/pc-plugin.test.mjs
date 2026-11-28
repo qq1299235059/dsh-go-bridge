@@ -14,6 +14,7 @@ import {
   mountPcBridgeWebRoutes,
   mountPhoneLlmAdapter,
   mountPresetToolsForController,
+  sanitizeLosslessJson,
 } from "../lib/index.js";
 
 function createMockReqRes(method, url, { body, headers = {}, remoteAddress = "127.0.0.1" } = {}) {
@@ -396,4 +397,139 @@ test("wrapped lib/client.js loads in window.__ModuleLoader__ and filters dsh-go-
   });
   assert.equal(modExports.name, "dsh-go-bridge");
   assert.equal(typeof modExports.apply, "function");
+});
+
+test("Regressions (P0 missing jar diagnostics, P1 lossless JSON status, P3 live system prompt & overlay auto-dismiss)", async () => {
+  // P1: sanitizeLosslessJson strips undefined/NaN/Infinity cleanly
+  const dirty = {
+    a: 1,
+    b: undefined,
+    c: Number.NaN,
+    d: Number.POSITIVE_INFINITY,
+    nested: [{ ok: true, dropMe: undefined }],
+  };
+  const clean = sanitizeLosslessJson(dirty);
+  assert.equal("b" in clean, false);
+  assert.equal(clean.c, null);
+  assert.equal(clean.d, null);
+  assert.deepEqual(clean, JSON.parse(JSON.stringify(clean)));
+
+  // P0: PcBridgeService never silently hides missing scrcpy-server.jar
+  const dir = mkdtempSync(join(tmpdir(), "dshgb-p0-"));
+  try {
+    const missingJar = join(dir, "nonexistent-scrcpy-server.jar");
+    const svc = new PcBridgeService(
+      {},
+      {
+        prefsPath: join(dir, "prefs.json"),
+        vaultPath: join(dir, "vault.json"),
+        scrcpyServerPath: missingJar,
+        autoConnect: false,
+        autoDownloadScrcpy: false,
+      }
+    );
+    const st = svc.getState();
+    assert.equal(st.scrcpyAvailable, false);
+    assert.equal(st.scrcpyServerPath, missingJar);
+    assert.ok(typeof st.scrcpyAvailableReason === "string" && st.scrcpyAvailableReason.length > 0);
+    const summary = svc.getStateSummary();
+    assert.deepEqual(summary, JSON.parse(JSON.stringify(summary)), "getStateSummary must be strict lossless JSON");
+    await svc.stop();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+
+  // P3 + Overlay Auto-Dismiss: live prompt updates and PC turn-end triggers endPhoneRun()
+  const scopedTools = new Map();
+  let latestPrompt = "";
+  const endRunCalls = [];
+  const ctxEmitter = new EventEmitter();
+
+  let supState = "unpaired";
+  let phoneTools = [];
+  const mockHost = Object.assign(new EventEmitter(), {
+    isAuthorized: () => supState === "ready",
+    getSupervisorState: () => supState,
+    getPhoneTools: () => phoneTools,
+    getToolOptions: () => ({ prefix: "dshgo__" }),
+    getStateSummary: () => ({
+      state: supState,
+      deviceName: supState === "ready" ? "vivo V2338A" : null,
+      transientUndefinedField: undefined,
+      badFloat: Number.NaN,
+    }),
+    getToolScope: () => "phone-only",
+    getControlMode: () => "view-only",
+    async waitUntilReady() {
+      return {};
+    },
+    async executePhoneTool() {
+      return { ok: true, value: { tapped: true, extra: undefined } };
+    },
+    async endPhoneRun(opts) {
+      endRunCalls.push(opts);
+      return { ok: true, ended: true };
+    },
+    async capturePhoneScreenshot() {
+      return { base64Png: VALID_PNG_BASE64, width: 1, height: 1, displayId: 0 };
+    },
+    async runAdbAction() {
+      return { ok: true, output: "ok" };
+    },
+  });
+
+  const ctx = {
+    get: (k) => {
+      if (k === "tools") return { register: (d) => (scopedTools.set(d.name, d), () => scopedTools.delete(d.name)) };
+      if (k === "systemPrompt") return { section: ({ text }) => ((latestPrompt = text), () => {}) };
+      return undefined;
+    },
+    on: (ev, fn) => {
+      ctxEmitter.on(ev, fn);
+      return () => ctxEmitter.off(ev, fn);
+    },
+  };
+
+  const handle = mountPresetToolsForController(ctx, mockHost);
+  try {
+    await handle.syncNow();
+    assert.ok(latestPrompt.includes("尚未配对"));
+
+    // Transition to ready with tools -> prompt must update immediately & NEVER say "尚未配对"
+    supState = "ready";
+    phoneTools = [
+      {
+        name: "mcp__phone__tap",
+        description: "Tap screen",
+        parameters: { type: "object", properties: {} },
+        source: "phone-control",
+      },
+    ];
+    mockHost.emit("tools-updated", phoneTools);
+    mockHost.emit("state");
+    await handle.syncNow();
+    assert.equal(latestPrompt.includes("尚未配对"), false, "Ready prompt must never say unpaired");
+    assert.ok(latestPrompt.includes("vivo V2338A"));
+    assert.ok(latestPrompt.includes("已同步 1 个手机"));
+
+    // P1: dshgo_bridge_status output is strict lossless JSON
+    const statusOut = await scopedTools.get("dshgo_bridge_status").execute({});
+    assert.deepEqual(statusOut, JSON.parse(JSON.stringify(statusOut)));
+    assert.equal("transientUndefinedField" in statusOut, false);
+    assert.equal(statusOut.badFloat, null);
+
+    // Overlay auto-dismiss on PC turn-end event after calling mcp__phone__tap
+    await scopedTools.get("dshgo__mcp__phone__tap").execute({});
+    ctxEmitter.emit("session/event", { type: "assistant/message", blocks: [{ type: "text", text: "完成！" }] });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(endRunCalls.length, 1);
+    assert.equal(endRunCalls[0].completion, "completed");
+
+    // Static tool dshgo_end_phone_control works explicitly
+    const manualEnd = await scopedTools.get("dshgo_end_phone_control").execute({});
+    assert.equal(manualEnd.ok, true);
+    assert.equal(endRunCalls.length, 2);
+  } finally {
+    handle.dispose();
+  }
 });

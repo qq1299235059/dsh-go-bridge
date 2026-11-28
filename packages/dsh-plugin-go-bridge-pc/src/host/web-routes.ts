@@ -86,6 +86,7 @@ export function mountPcBridgeWebRoutes(
   const clients = new Set<WebSocket>();
   let lastConfigFrame: Buffer | null = null;
   let lastKeyframeFrame: Buffer | null = null;
+  let lastSnapshotFrame: Buffer | null = null;
   let injectedConnection: ConnectionLike | undefined;
   const disposers: Array<() => void> = [];
 
@@ -107,8 +108,12 @@ export function mountPcBridgeWebRoutes(
     if (pkt.kind === "scrcpy-config") {
       lastConfigFrame = bin;
       lastKeyframeFrame = null;
+      lastSnapshotFrame = null;
     } else if (pkt.kind === "scrcpy-frame" && pkt.keyframe) {
       lastKeyframeFrame = bin;
+      lastSnapshotFrame = null;
+    } else if (pkt.kind === "snapshot") {
+      lastSnapshotFrame = bin;
     }
     for (const ws of clients) {
       if (ws.readyState === WebSocket.OPEN) {
@@ -125,14 +130,18 @@ export function mountPcBridgeWebRoutes(
     clients.add(ws);
     ws.send(JSON.stringify({ type: "state", state: service.getState() }));
 
-    // Replay cached SPS/PPS config + latest keyframe immediately so new/reconnected tabs render with zero delay
+    // Replay cached SPS/PPS config + latest keyframe (or fallback snapshot) immediately
     const cached = service.getCachedScrcpyFrames?.();
     if (cached?.config) {
       ws.send(encodeBinaryVideoFrame(cached.config));
       if (cached.keyframe) ws.send(encodeBinaryVideoFrame(cached.keyframe));
+    } else if (cached?.snapshot) {
+      ws.send(encodeBinaryVideoFrame(cached.snapshot));
     } else if (lastConfigFrame) {
       ws.send(lastConfigFrame);
       if (lastKeyframeFrame) ws.send(lastKeyframeFrame);
+    } else if (lastSnapshotFrame) {
+      ws.send(lastSnapshotFrame);
     }
 
     ws.on("message", async (raw, isBinary) => {
@@ -197,6 +206,21 @@ export function mountPcBridgeWebRoutes(
       if (path === `${PREFIX}/api/reconnect` && req.method === "POST") {
         const state = await service.triggerReconnect();
         return sendJson(res, 200, state);
+      }
+
+      if (path === `${PREFIX}/api/screen/retry` && req.method === "POST") {
+        const state = await service.retryScreenStream();
+        return sendJson(res, 200, state);
+      }
+
+      if (path === `${PREFIX}/api/phone-run-end` && req.method === "POST") {
+        const body = await readJsonBody(req);
+        const result = await service.endPhoneRun({
+          sessionId: typeof body.sessionId === "string" ? body.sessionId : undefined,
+          runId: typeof body.runId === "string" ? body.runId : undefined,
+          completion: typeof body.completion === "string" ? body.completion : "completed",
+        });
+        return sendJson(res, 200, result);
       }
 
       if (path === `${PREFIX}/api/unpair` && req.method === "POST") {

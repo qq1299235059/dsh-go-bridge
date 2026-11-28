@@ -10,8 +10,8 @@ export type QualityPreset = "high" | "balanced" | "low";
 
 export type ToolScopeMode = "phone-only" | "collaborate";
 
-/** Unified v2 screen transport: exclusively scrcpy-server over ADB. */
-export type ScreenTransportKind = "adb-scrcpy";
+/** Unified v2 screen transport: scrcpy-server over ADB, or explicit visible ADB snapshot fallback when scrcpy is unavailable. */
+export type ScreenTransportKind = "adb-scrcpy" | "adb-snapshot";
 
 /** Exactly 4 user-visible connection states. */
 export type SupervisorState = "unpaired" | "connecting" | "ready" | "revoked";
@@ -269,6 +269,14 @@ export type VideoFramePacket =
       codec: "h264";
       keyframe: boolean;
       pts: bigint;
+      displayId: number;
+      data: Uint8Array;
+    }
+  | {
+      kind: "snapshot";
+      mimeType: "image/png" | "image/jpeg" | "image/webp";
+      width: number;
+      height: number;
       displayId: number;
       data: Uint8Array;
     }

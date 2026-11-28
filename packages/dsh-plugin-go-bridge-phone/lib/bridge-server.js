@@ -271,6 +271,9 @@ export class PhoneBridgeServer {
       }
       this.clientSockets.delete(cid);
     }
+    if (this.clientSockets.size === 0) {
+      void this.toolProxy.endPhoneRun?.({ completion: "revoked" });
+    }
     this.onStateChange?.();
   }
 
@@ -318,6 +321,7 @@ export class PhoneBridgeServer {
   }
 
   async stop() {
+    void this.toolProxy.endPhoneRun?.({ completion: "stopped" });
     for (const socks of this.clientSockets.values()) {
       for (const sock of socks) closeWsWithCode(sock, 1001, "Bridge stopping");
     }
@@ -471,9 +475,21 @@ export class PhoneBridgeServer {
         });
         const result = await this.toolProxy.executeTool(body.name, body.args, {
           callId: body.callId,
+          sessionId: typeof body.sessionId === "string" ? body.sessionId : undefined,
+          runId: typeof body.runId === "string" ? body.runId : undefined,
           signal: abortCtrl.signal,
         });
         return sendJson(res, 200, result);
+      }
+
+      if (path === "/bridge/v1/phone-run-end" && req.method === "POST") {
+        const body = await readJsonBody(req);
+        const outcome = await this.toolProxy.endPhoneRun?.({
+          sessionId: typeof body.sessionId === "string" ? body.sessionId : undefined,
+          runId: typeof body.runId === "string" ? body.runId : undefined,
+          completion: typeof body.completion === "string" ? body.completion : "completed",
+        });
+        return sendJson(res, 200, { ok: true, ...(outcome || { ended: false }) });
       }
 
       if (path === "/bridge/v1/clients" && req.method === "GET") {
@@ -570,6 +586,9 @@ export class PhoneBridgeServer {
         if (s) {
           s.delete(socket);
           if (s.size === 0) this.clientSockets.delete(client.clientId);
+        }
+        if (this.clientSockets.size === 0) {
+          void this.toolProxy.endPhoneRun?.({ completion: "disconnected" });
         }
         this.onStateChange?.();
       };

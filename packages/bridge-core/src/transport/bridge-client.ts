@@ -166,12 +166,18 @@ export class BridgeClient extends EventEmitter {
   async executeTool(
     name: string,
     args: Record<string, unknown>,
-    options: { callId?: string; signal?: AbortSignal; timeoutMs?: number; idempotent?: boolean } = {}
+    options: { callId?: string; signal?: AbortSignal; timeoutMs?: number; idempotent?: boolean; sessionId?: string; runId?: string } = {}
   ): Promise<PhoneToolExecuteResult> {
     return this.requestWithRetry(
       () =>
         this.requestJson<PhoneToolExecuteResult>("POST", "/bridge/v1/tools/execute", {
-          body: { name, args, callId: options.callId },
+          body: {
+            name,
+            args,
+            callId: options.callId,
+            ...(options.sessionId ? { sessionId: options.sessionId } : {}),
+            ...(options.runId ? { runId: options.runId } : {}),
+          },
           auth: true,
           signal: options.signal,
           timeoutMs: options.timeoutMs ?? 120_000,
@@ -179,6 +185,19 @@ export class BridgeClient extends EventEmitter {
       Boolean(options.idempotent),
       options.signal
     );
+  }
+
+  /** Proactively notify phone `dsh-Go` that a control turn ended so its floating HUD overlay dismisses immediately. */
+  async endPhoneRun(options: { sessionId?: string; runId?: string; completion?: string } = {}): Promise<{ ok: boolean }> {
+    return this.requestJson<{ ok: boolean }>("POST", "/bridge/v1/phone-run-end", {
+      body: {
+        completion: options.completion ?? "completed",
+        ...(options.sessionId ? { sessionId: options.sessionId } : {}),
+        ...(options.runId ? { runId: options.runId } : {}),
+      },
+      auth: true,
+      timeoutMs: 5000,
+    });
   }
 
   async listClients(): Promise<{ clients: AuthorizedClientSummary[] }> {

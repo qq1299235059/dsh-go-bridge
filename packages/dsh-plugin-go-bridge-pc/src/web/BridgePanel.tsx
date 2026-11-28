@@ -61,6 +61,8 @@ export function BridgePanel(_props: BridgePanelProps) {
     state,
     registerFrameHandler,
     reconnect,
+    retryScreen,
+    endPhoneRun,
     pairUsb,
     pairWireless,
     unpair,
@@ -267,6 +269,36 @@ export function BridgePanel(_props: BridgePanelProps) {
             disabled={busy}
             onClick={() => {
               void runAction(async () => {
+                await retryScreen();
+                showNotice("已触发重新拉起投屏");
+              });
+              setMenuOpen(false);
+            }}
+          >
+            <span>重试投屏流</span>
+          </button>
+          {supState === "ready" && (
+            <button
+              type="button"
+              className="dshgb-menu-item"
+              disabled={busy}
+              onClick={() => {
+                void runAction(async () => {
+                  await endPhoneRun("completed");
+                  showNotice("已通知手机端关闭控制悬浮条");
+                });
+                setMenuOpen(false);
+              }}
+            >
+              <span>关闭手机控制悬浮条</span>
+            </button>
+          )}
+          <button
+            type="button"
+            className="dshgb-menu-item"
+            disabled={busy}
+            onClick={() => {
+              void runAction(async () => {
                 await reconnect();
                 showNotice("已触发重新连接");
               });
@@ -331,9 +363,19 @@ export function BridgePanel(_props: BridgePanelProps) {
               onRequestTakeover={() => void switchControlMode("takeover")}
               onRequestKeyframe={requestKeyframe}
               onSoftReconnect={softReconnectWs}
+              onRetryScreen={() => {
+                void runAction(async () => {
+                  await retryScreen();
+                });
+              }}
               onFpsChange={setLiveFps}
               state={supState}
               activeDisplayId={activeDisplayId}
+              activeScreenTransport={state?.activeScreenTransport ?? null}
+              scrcpyAvailable={state?.scrcpyAvailable ?? true}
+              scrcpyServerPath={state?.scrcpyServerPath}
+              scrcpyAvailableReason={state?.scrcpyAvailableReason ?? null}
+              screenError={state?.screenError ?? null}
               statusDetail={state?.statusDetail ?? null}
             />
 

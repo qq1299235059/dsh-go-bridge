@@ -1,6 +1,12 @@
+import { createHash } from "node:crypto";
 import { EventEmitter } from "node:events";
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { createWriteStream, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import http from "node:http";
+import https from "node:https";
+import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { pipeline } from "node:stream/promises";
+import tls from "node:tls";
 import {
   AdbManager,
   AuthVault,
@@ -28,9 +34,108 @@ import {
 import { DEFAULT_PHONE_LLM_MODEL, type PhoneLlmHost } from "./phone-llm-adapter.js";
 import {
   filterAndProjectPhoneTools,
+  sanitizeLosslessJson,
   type BridgeToolHost,
   type SyncedProxyToolInfo,
 } from "./reliable-tool-bus.js";
+
+const SCRCPY_VERSION = "3.2";
+const SCRCPY_DOWNLOAD_URL = `https://github.com/Genymobile/scrcpy/releases/download/v${SCRCPY_VERSION}/scrcpy-server-v${SCRCPY_VERSION}`;
+const SCRCPY_EXPECTED_SHA256 = "627804f320545668fb9f4074887e857517a5e8f814536f333a22e354516607d2";
+const SCRCPY_FIRST_FRAME_TIMEOUT_MS = 8000;
+const SNAPSHOT_FALLBACK_INTERVAL_MS = 850;
+
+function getProxyUrlFromEnv(): string {
+  return process.env.HTTPS_PROXY || process.env.https_proxy || process.env.HTTP_PROXY || process.env.http_proxy || "";
+}
+
+async function downloadFileWithOptionalProxy(urlStr: string, destPath: string, timeoutMs = 12_000, redirects = 5): Promise<void> {
+  const proxyRaw = getProxyUrlFromEnv();
+  if (!proxyRaw) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(new Error("下载超时")), timeoutMs);
+    timer.unref?.();
+    try {
+      const res = await fetch(urlStr, { redirect: "follow", signal: controller.signal });
+      if (!res.ok || !res.body) {
+        throw new Error(`HTTP ${res.status}`);
+      }
+      await pipeline(res.body as unknown as NodeJS.ReadableStream, createWriteStream(destPath));
+    } finally {
+      clearTimeout(timer);
+    }
+    return;
+  }
+
+  const target = new URL(urlStr);
+  const proxy = new URL(proxyRaw);
+
+  await new Promise<void>((resolveDone, rejectDone) => {
+    const timer = setTimeout(() => {
+      rejectDone(new Error("代理下载超时"));
+    }, timeoutMs);
+    timer.unref?.();
+
+    const finishOk = () => {
+      clearTimeout(timer);
+      resolveDone();
+    };
+    const finishErr = (err: Error) => {
+      clearTimeout(timer);
+      rejectDone(err);
+    };
+
+    const connectReq = http.request({
+      host: proxy.hostname,
+      port: Number(proxy.port) || 8080,
+      method: "CONNECT",
+      path: `${target.hostname}:${target.port || 443}`,
+      headers: { Host: `${target.hostname}:${target.port || 443}` },
+    });
+
+    connectReq.on("connect", (res, socket) => {
+      if (res.statusCode !== 200) {
+        socket.destroy();
+        finishErr(new Error(`Proxy CONNECT HTTP ${res.statusCode}`));
+        return;
+      }
+      const req = https.request(
+        {
+          host: target.hostname,
+          port: Number(target.port) || 443,
+          path: target.pathname + target.search,
+          method: "GET",
+          agent: false,
+          createConnection: () => tls.connect({ socket, servername: target.hostname }),
+          headers: {
+            Host: target.host,
+            "User-Agent": "dsh-go-bridge/2.0",
+          },
+        },
+        (incoming) => {
+          const status = incoming.statusCode || 0;
+          if (status >= 300 && status < 400 && incoming.headers.location && redirects > 0) {
+            incoming.resume();
+            const nextUrl = new URL(incoming.headers.location, urlStr).toString();
+            clearTimeout(timer);
+            downloadFileWithOptionalProxy(nextUrl, destPath, timeoutMs, redirects - 1).then(resolveDone, rejectDone);
+            return;
+          }
+          if (status < 200 || status >= 300) {
+            incoming.resume();
+            finishErr(new Error(`HTTP ${status}`));
+            return;
+          }
+          pipeline(incoming, createWriteStream(destPath)).then(finishOk, finishErr);
+        }
+      );
+      req.on("error", finishErr);
+      req.end();
+    });
+    connectReq.on("error", finishErr);
+    connectReq.end();
+  });
+}
 
 export interface PcBridgeConfig {
   adbPath?: string;
@@ -44,6 +149,7 @@ export interface PcBridgeConfig {
   toolInclude?: string[];
   toolExclude?: string[];
   autoConnect?: boolean;
+  autoDownloadScrcpy?: boolean;
   vaultPath?: string;
   prefsPath?: string;
   scrcpyServerPath?: string;
@@ -80,6 +186,10 @@ export interface BridgeSnapshotState {
   handoffAlert: { reason: string; at: number } | null;
   displayFallbackAlert: { reason: string; at: number } | null;
   scrcpyAvailable: boolean;
+  scrcpyServerPath: string;
+  scrcpyAvailableReason: string | null;
+  screenStarted: boolean;
+  screenError: string | null;
   pairedDevices: PairedDeviceSummary[];
 }
 
@@ -101,10 +211,19 @@ export class PcBridgeService extends EventEmitter implements BridgeToolHost, Pho
   readonly supervisor: ConnectionSupervisor;
 
   private readonly config: PcBridgeConfig;
-  private readonly scrcpyServerPath: string;
+  private scrcpyServerPath: string;
   private readonly prefsPath: string;
 
   private scrcpyEngine: ScrcpyEngine | null = null;
+  private scrcpyAvailableReason: string | null = null;
+  private screenStarted = false;
+  private screenError: string | null = null;
+  private firstFrameTimer: ReturnType<typeof setTimeout> | null = null;
+  private snapshotFallbackTimer: ReturnType<typeof setTimeout> | null = null;
+  private snapshotFallbackActive = false;
+  private snapshotFallbackSeq = 0;
+  private lastSnapshotFrame: Extract<VideoFramePacket, { kind: "snapshot" }> | null = null;
+  private scrcpyDownloadPromise: Promise<boolean> | null = null;
   private displays: DisplayInfo[] = [];
   private activeDisplayId = 0;
   private toolScope: ToolScopeMode;
@@ -125,13 +244,19 @@ export class PcBridgeService extends EventEmitter implements BridgeToolHost, Pho
     const pkgRoot = existsSync(join(import.meta.dirname, "..", "package.json"))
       ? resolve(import.meta.dirname, "..")
       : resolve(import.meta.dirname, "../..");
-    const candidates = [
-      config.scrcpyServerPath,
-      join(pkgRoot, "resources", "scrcpy", "scrcpy-server.jar"),
-      resolve(import.meta.dirname, "..", "resources", "scrcpy", "scrcpy-server.jar"),
-      resolve(import.meta.dirname, "..", "..", "resources", "scrcpy", "scrcpy-server.jar"),
-    ].filter((p): p is string => Boolean(p));
+    const userCacheJar = join(homedir(), ".dsh-go-bridge", `scrcpy-server-v${SCRCPY_VERSION}.jar`);
+    const candidates = config.scrcpyServerPath
+      ? [config.scrcpyServerPath]
+      : [
+          join(pkgRoot, "resources", "scrcpy", "scrcpy-server.jar"),
+          resolve(import.meta.dirname, "..", "resources", "scrcpy", "scrcpy-server.jar"),
+          resolve(import.meta.dirname, "..", "..", "resources", "scrcpy", "scrcpy-server.jar"),
+          userCacheJar,
+        ];
     this.scrcpyServerPath = candidates.find((p) => existsSync(p)) ?? candidates[0];
+    if (!existsSync(this.scrcpyServerPath)) {
+      this.scrcpyAvailableReason = `缺少 scrcpy-server.jar（预期路径：${this.scrcpyServerPath}）`;
+    }
 
     this.adb = new AdbManager({ adbPath: config.adbPath });
     this.vault = new AuthVault({ filePath: config.vaultPath });
@@ -301,11 +426,38 @@ export class PcBridgeService extends EventEmitter implements BridgeToolHost, Pho
   getCachedScrcpyFrames(): {
     config: Extract<VideoFramePacket, { kind: "scrcpy-config" }> | null;
     keyframe: Extract<VideoFramePacket, { kind: "scrcpy-frame" }> | null;
+    snapshot: Extract<VideoFramePacket, { kind: "snapshot" }> | null;
   } {
     return {
       config: this.scrcpyEngine?.getCachedConfig() ?? null,
       keyframe: this.scrcpyEngine?.getCachedKeyframe() ?? null,
+      snapshot: this.snapshotFallbackActive ? this.lastSnapshotFrame : null,
     };
+  }
+
+  async retryScreenStream(): Promise<BridgeSnapshotState> {
+    const serial = this.supervisor.serial;
+    if (!serial) {
+      return this.triggerReconnect();
+    }
+    await this.startScrcpy(serial);
+    return this.getState();
+  }
+
+  async endPhoneRun(options: { sessionId?: string; runId?: string; completion?: string } = {}): Promise<{
+    ok: boolean;
+    ended?: boolean;
+    reason?: string;
+  }> {
+    const client = this.supervisor.client;
+    if (!client) {
+      return { ok: true, ended: false, reason: "not_connected" };
+    }
+    try {
+      return await client.endPhoneRun(options);
+    } catch (err) {
+      return { ok: false, ended: false, reason: err instanceof Error ? err.message : String(err) };
+    }
   }
 
   async pairUsbDevice(serial?: string, enableWireless = true): Promise<BridgeSnapshotState> {
@@ -358,10 +510,32 @@ export class PcBridgeService extends EventEmitter implements BridgeToolHost, Pho
   }
 
   async sendScreenControl(command: ScreenControlCommand): Promise<{ ok: boolean; code?: string; message?: string }> {
-    if (!this.scrcpyEngine) {
-      return { ok: false, code: "no_screen_session", message: "当前没有活跃的手机投屏会话" };
+    if (this.scrcpyEngine) {
+      return this.scrcpyEngine.sendHumanControl(command);
     }
-    return this.scrcpyEngine.sendHumanControl(command);
+    if (this.snapshotFallbackActive) {
+      if (this.controlMode !== "takeover") {
+        return { ok: false, code: "view_only", message: "当前为仅查看模式，请先开启「接管」(Ctrl+Shift+T)" };
+      }
+      const serial = this.supervisor.serial;
+      if (!serial) {
+        return { ok: false, code: "not_connected", message: "当前未连接手机设备" };
+      }
+      if (command.type === "touch-up") {
+        await this.adb.runInputCommand(serial, "tap", { x: command.x, y: command.y }, this.activeDisplayId);
+        return { ok: true };
+      }
+      if (command.type === "key") {
+        await this.adb.runInputCommand(serial, "keyevent", { keyCode: command.keyCode }, this.activeDisplayId);
+        return { ok: true };
+      }
+      if (command.type === "text") {
+        await this.adb.runInputCommand(serial, "text", { text: command.text }, this.activeDisplayId);
+        return { ok: true };
+      }
+      return { ok: true };
+    }
+    return { ok: false, code: "no_screen_session", message: "当前没有活跃的手机投屏会话" };
   }
 
   /** Agent ADB action: NEVER gated by human `view-only` panel mode. */
@@ -380,12 +554,14 @@ export class PcBridgeService extends EventEmitter implements BridgeToolHost, Pho
   async executePhoneTool(
     name: string,
     args: Record<string, unknown>,
-    options: { signal?: AbortSignal; idempotent?: boolean } = {}
+    options: { signal?: AbortSignal; idempotent?: boolean; sessionId?: string; runId?: string } = {}
   ) {
     const client = await this.waitUntilReady(8000);
     return client.executeTool(name, args, {
       signal: options.signal,
       idempotent: options.idempotent,
+      sessionId: options.sessionId,
+      runId: options.runId,
     });
   }
 
@@ -447,13 +623,20 @@ export class PcBridgeService extends EventEmitter implements BridgeToolHost, Pho
       ...(entry.lastWirelessEndpoint ? { lastWirelessEndpoint: entry.lastWirelessEndpoint } : {}),
     }));
 
-    return {
+    const scrcpyAvailable = existsSync(this.scrcpyServerPath);
+    const activeScreenTransport: ScreenTransportKind | null = this.scrcpyEngine
+      ? "adb-scrcpy"
+      : this.snapshotFallbackActive
+        ? "adb-snapshot"
+        : null;
+
+    return sanitizeLosslessJson<BridgeSnapshotState>({
       state: snap.state,
       errorMessage: snap.errorMessage,
-      statusDetail: snap.statusDetail,
+      statusDetail: this.screenError && snap.state === "ready" ? this.screenError : snap.statusDetail,
       activeSerial: snap.activeSerial,
       activeLinkTransport: snap.activeTransport,
-      activeScreenTransport: this.scrcpyEngine ? "adb-scrcpy" : null,
+      activeScreenTransport,
       localBridgePort: snap.localBridgePort,
       devices: snap.devices,
       health: snap.health,
@@ -468,14 +651,18 @@ export class PcBridgeService extends EventEmitter implements BridgeToolHost, Pho
       phoneLlmModels: this.isAuthorized() ? this.getPhoneLlmModels() : [],
       handoffAlert: this.handoffAlert,
       displayFallbackAlert: this.displayFallbackAlert,
-      scrcpyAvailable: existsSync(this.scrcpyServerPath),
+      scrcpyAvailable,
+      scrcpyServerPath: this.scrcpyServerPath,
+      scrcpyAvailableReason: scrcpyAvailable ? null : this.scrcpyAvailableReason || `缺少 scrcpy-server.jar（${this.scrcpyServerPath}）`,
+      screenStarted: this.screenStarted,
+      screenError: this.screenError,
       pairedDevices,
-    };
+    });
   }
 
   getStateSummary(): Record<string, unknown> {
     const s = this.getState();
-    return {
+    return sanitizeLosslessJson({
       state: s.state,
       activeSerial: s.activeSerial,
       activeLinkTransport: s.activeLinkTransport,
@@ -487,10 +674,15 @@ export class PcBridgeService extends EventEmitter implements BridgeToolHost, Pho
       rttMs: s.rttMs,
       activeDisplayId: s.activeDisplayId,
       displays: s.displays,
+      scrcpyAvailable: s.scrcpyAvailable,
+      scrcpyServerPath: s.scrcpyServerPath,
+      scrcpyAvailableReason: s.scrcpyAvailableReason,
+      screenStarted: s.screenStarted,
+      screenError: s.screenError,
       syncedPhoneToolsCount: s.syncedTools.length,
       syncedPhoneTools: s.syncedTools.map((t) => t.proxyName),
       phoneLlmModelsCount: s.phoneLlmModels.length,
-    };
+    });
   }
 
   private async onSupervisorReady(serial: string, transport: "usb" | "wireless" | "remote", client: BridgeClient): Promise<void> {
@@ -529,10 +721,127 @@ export class PcBridgeService extends EventEmitter implements BridgeToolHost, Pho
     this.emitState();
   }
 
+  private async ensureScrcpyServerJar(): Promise<boolean> {
+    if (existsSync(this.scrcpyServerPath)) {
+      this.scrcpyAvailableReason = null;
+      return true;
+    }
+
+    const userCacheJar = join(homedir(), ".dsh-go-bridge", `scrcpy-server-v${SCRCPY_VERSION}.jar`);
+    if (!this.config.scrcpyServerPath && existsSync(userCacheJar)) {
+      this.scrcpyServerPath = userCacheJar;
+      this.scrcpyAvailableReason = null;
+      return true;
+    }
+
+    if (this.config.autoDownloadScrcpy === false) {
+      this.scrcpyAvailableReason = `缺少内置 scrcpy-server.jar（预期路径：${this.scrcpyServerPath}），且已禁用自动下载`;
+      return false;
+    }
+
+    if (this.scrcpyDownloadPromise) {
+      return this.scrcpyDownloadPromise;
+    }
+
+    this.scrcpyDownloadPromise = (async () => {
+      const targetPath = userCacheJar;
+      const tmpPath = `${targetPath}.${process.pid}.tmp`;
+      try {
+        mkdirSync(dirname(targetPath), { recursive: true });
+        await downloadFileWithOptionalProxy(SCRCPY_DOWNLOAD_URL, tmpPath, 12_000);
+        const hash = createHash("sha256").update(readFileSync(tmpPath)).digest("hex");
+        if (hash !== SCRCPY_EXPECTED_SHA256) {
+          throw new Error(`SHA-256 校验不匹配（${hash.slice(0, 12)}）`);
+        }
+        renameSync(tmpPath, targetPath);
+        this.scrcpyServerPath = targetPath;
+        this.scrcpyAvailableReason = null;
+        return true;
+      } catch (err) {
+        rmSync(tmpPath, { force: true });
+        const detail = err instanceof Error ? err.message : String(err);
+        this.scrcpyAvailableReason = `缺少 scrcpy-server.jar（${this.scrcpyServerPath}），自动下载失败：${detail}`;
+        return false;
+      } finally {
+        this.scrcpyDownloadPromise = null;
+      }
+    })();
+
+    return this.scrcpyDownloadPromise;
+  }
+
+  private clearFirstFrameTimer(): void {
+    if (this.firstFrameTimer) {
+      clearTimeout(this.firstFrameTimer);
+      this.firstFrameTimer = null;
+    }
+  }
+
+  private stopSnapshotFallback(): void {
+    this.snapshotFallbackActive = false;
+    this.snapshotFallbackSeq += 1;
+    this.lastSnapshotFrame = null;
+    if (this.snapshotFallbackTimer) {
+      clearTimeout(this.snapshotFallbackTimer);
+      this.snapshotFallbackTimer = null;
+    }
+  }
+
+  private startSnapshotFallback(serial: string, reason: string): void {
+    this.stopSnapshotFallback();
+    this.snapshotFallbackActive = true;
+    this.screenError = reason;
+    const seq = ++this.snapshotFallbackSeq;
+
+    const tick = async () => {
+      if (!this.snapshotFallbackActive || seq !== this.snapshotFallbackSeq) return;
+      if (this.supervisor.serial !== serial) {
+        this.stopSnapshotFallback();
+        return;
+      }
+      try {
+        const imgBuf = await this.adb.captureScreenshotPng(serial, this.activeDisplayId);
+        if (!this.snapshotFallbackActive || seq !== this.snapshotFallbackSeq) return;
+        const info = detectImageMimeAndSize(imgBuf);
+        const pkt: Extract<VideoFramePacket, { kind: "snapshot" }> = {
+          kind: "snapshot",
+          mimeType: (info.mimeType === "image/jpeg" || info.mimeType === "image/webp" ? info.mimeType : "image/png"),
+          width: info.width,
+          height: info.height,
+          displayId: this.activeDisplayId,
+          data: new Uint8Array(imgBuf.buffer, imgBuf.byteOffset, imgBuf.byteLength),
+        };
+        this.lastSnapshotFrame = pkt;
+        if (!this.screenStarted) {
+          this.screenStarted = true;
+          this.emitState();
+        }
+        this.emit("frame", pkt);
+      } catch {
+        // Keep trying while fallback is active.
+      } finally {
+        if (this.snapshotFallbackActive && seq === this.snapshotFallbackSeq) {
+          this.snapshotFallbackTimer = setTimeout(() => void tick(), SNAPSHOT_FALLBACK_INTERVAL_MS);
+          this.snapshotFallbackTimer.unref?.();
+        }
+      }
+    };
+
+    this.emitState();
+    void tick();
+  }
+
   private async startScrcpy(serial: string): Promise<void> {
     await this.stopScrcpy();
-    if (!existsSync(this.scrcpyServerPath)) {
-      this.emitState();
+    this.screenStarted = false;
+    this.screenError = null;
+
+    const jarReady = await this.ensureScrcpyServerJar();
+    if (!jarReady) {
+      const reason =
+        this.scrcpyAvailableReason ||
+        `缺少 scrcpy-server.jar（预期路径：${this.scrcpyServerPath}），已降级为 ADB 静帧模式`;
+      this.startSnapshotFallback(serial, reason);
       return;
     }
 
@@ -547,6 +856,17 @@ export class PcBridgeService extends EventEmitter implements BridgeToolHost, Pho
     this.scrcpyEngine = engine;
 
     engine.on("frame", (pkt: VideoFramePacket) => {
+      if (pkt.kind === "scrcpy-config" || pkt.kind === "scrcpy-frame") {
+        this.clearFirstFrameTimer();
+        if (this.snapshotFallbackActive) {
+          this.stopSnapshotFallback();
+        }
+        if (!this.screenStarted || this.screenError !== null) {
+          this.screenStarted = true;
+          this.screenError = null;
+          this.emitState();
+        }
+      }
       this.emit("frame", pkt);
     });
     engine.on("display-change", (id: number) => {
@@ -561,12 +881,45 @@ export class PcBridgeService extends EventEmitter implements BridgeToolHost, Pho
       this.controlMode = mode;
       this.emitState();
     });
+    engine.on("error", (err: unknown) => {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.screenError = `硬件投屏异常：${msg}`;
+      this.emitState();
+    });
 
-    await engine.start();
-    this.emitState();
+    this.clearFirstFrameTimer();
+    this.firstFrameTimer = setTimeout(() => {
+      this.firstFrameTimer = null;
+      if (this.scrcpyEngine === engine && !this.screenStarted) {
+        const reason = "硬件投屏启动超时（8 秒内未收到 H.264 视频帧），已切换为显式 ADB 静帧模式，可随时点击「重试硬件投屏」";
+        void this.stopScrcpy().then(() => {
+          if (this.supervisor.serial === serial) {
+            this.startSnapshotFallback(serial, reason);
+          }
+        });
+      }
+    }, SCRCPY_FIRST_FRAME_TIMEOUT_MS);
+    this.firstFrameTimer.unref?.();
+
+    try {
+      await engine.start();
+      this.emitState();
+    } catch (err) {
+      this.clearFirstFrameTimer();
+      const msg = err instanceof Error ? err.message : String(err);
+      if (this.scrcpyEngine === engine) {
+        this.scrcpyEngine = null;
+      }
+      engine.removeAllListeners();
+      await engine.stop().catch(() => undefined);
+      this.startSnapshotFallback(serial, `硬件投屏启动失败：${msg}（已切换为显式 ADB 静帧模式）`);
+    }
   }
 
   private async stopScrcpy(): Promise<void> {
+    this.clearFirstFrameTimer();
+    this.stopSnapshotFallback();
+    this.screenStarted = false;
     const cur = this.scrcpyEngine;
     this.scrcpyEngine = null;
     if (cur) {

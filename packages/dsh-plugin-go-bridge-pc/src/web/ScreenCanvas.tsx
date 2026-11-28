@@ -5,7 +5,7 @@ import {
   WebCodecsVideoDecoder,
   WebGLVideoFrameRenderer,
 } from "@yume-chan/scrcpy-decoder-webcodecs";
-import type { ControlMode, ScreenControlCommand, SupervisorState } from "@dsh-go-bridge/core";
+import type { ControlMode, ScreenControlCommand, ScreenTransportKind, SupervisorState } from "@dsh-go-bridge/core";
 
 export interface ScreenCanvasProps {
   registerFrameHandler: (fn: (buf: ArrayBuffer) => void) => () => void;
@@ -14,9 +14,15 @@ export interface ScreenCanvasProps {
   onRequestTakeover?: () => void;
   onRequestKeyframe: () => void;
   onSoftReconnect?: () => void;
+  onRetryScreen?: () => void;
   onFpsChange?: (fps: number) => void;
   state: SupervisorState;
   activeDisplayId: number;
+  activeScreenTransport?: ScreenTransportKind | null;
+  scrcpyAvailable?: boolean;
+  scrcpyServerPath?: string;
+  scrcpyAvailableReason?: string | null;
+  screenError?: string | null;
   statusDetail?: string | null;
 }
 
@@ -31,6 +37,13 @@ interface DecoderHandle {
 const HEARTBEAT_KIND = 4;
 const WATCHDOG_INTERVAL_MS = 1000;
 const WATCHDOG_STALL_MS = 4000;
+const INITIAL_WAIT_TIMEOUT_MS = 8000;
+
+function mimeFromSnapshotFlags(flags: number): string {
+  if (flags === 2) return "image/jpeg";
+  if (flags === 3) return "image/webp";
+  return "image/png";
+}
 
 /**
  * Pure WebCodecs H.264 screen renderer with zero-black-screen resilience:
@@ -49,9 +62,15 @@ export function ScreenCanvas(props: ScreenCanvasProps) {
     onRequestTakeover,
     onRequestKeyframe,
     onSoftReconnect,
+    onRetryScreen,
     onFpsChange,
     state,
     activeDisplayId,
+    activeScreenTransport,
+    scrcpyAvailable = true,
+    scrcpyServerPath,
+    scrcpyAvailableReason,
+    screenError,
     statusDetail,
   } = props;
 
@@ -59,6 +78,7 @@ export function ScreenCanvas(props: ScreenCanvasProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const decoderRef = useRef<DecoderHandle | null>(null);
   const lastConfigBufRef = useRef<Uint8Array | null>(null);
+  const snapshotUrlRef = useRef<string | null>(null);
   const videoSizeRef = useRef<{ width: number; height: number }>({ width: 1080, height: 2400 });
   const activePointerRef = useRef<number | null>(null);
   const lastMoveAtRef = useRef<number>(0);
@@ -68,9 +88,21 @@ export function ScreenCanvas(props: ScreenCanvasProps) {
   const recoveringRef = useRef<boolean>(false);
 
   const [hasVideo, setHasVideo] = useState<boolean>(false);
+  const [snapshotUrl, setSnapshotUrl] = useState<string | null>(null);
+  const [waitTimedOut, setWaitTimedOut] = useState<boolean>(false);
   const [viewOnlyHint, setViewOnlyHint] = useState<boolean>(false);
   const [showSecureHelp, setShowSecureHelp] = useState<boolean>(false);
   const [videoDims, setVideoDims] = useState<{ width: number; height: number }>({ width: 1080, height: 2400 });
+
+  const hasVisualFrame = hasVideo || snapshotUrl !== null;
+
+  const clearSnapshotUrl = useCallback(() => {
+    if (snapshotUrlRef.current) {
+      URL.revokeObjectURL(snapshotUrlRef.current);
+      snapshotUrlRef.current = null;
+    }
+    setSnapshotUrl(null);
+  }, []);
 
   const destroyDecoder = useCallback(() => {
     const cur = decoderRef.current;
@@ -188,10 +220,36 @@ export function ScreenCanvas(props: ScreenCanvasProps) {
         if (!handle) return;
         handle.configured = true;
         handle.waitingForKeyframe = true;
+        clearSnapshotUrl();
+        setWaitTimedOut(false);
         setHasVideo(true);
         void handle.writer.write({ type: "configuration", data: configCopy }).catch(() => {
           recoverDecoder();
         });
+        return;
+      }
+
+      if (kind === 3) {
+        if (width > 0 && height > 0) {
+          videoSizeRef.current = { width, height };
+          setVideoDims({ width, height });
+        }
+        const mime = mimeFromSnapshotFlags(flags);
+        const blob = new Blob([payload.slice()], { type: mime });
+        const nextUrl = URL.createObjectURL(blob);
+        if (snapshotUrlRef.current) {
+          URL.revokeObjectURL(snapshotUrlRef.current);
+        }
+        snapshotUrlRef.current = nextUrl;
+        setSnapshotUrl(nextUrl);
+        setWaitTimedOut(false);
+        setHasVideo(false);
+        fpsCounterRef.current.count += 1;
+        if (now - fpsCounterRef.current.lastMark >= 1000) {
+          const measured = Math.max(1, Math.round((fpsCounterRef.current.count * 1000) / (now - fpsCounterRef.current.lastMark)));
+          onFpsChange?.(measured);
+          fpsCounterRef.current = { count: 0, lastMark: now };
+        }
         return;
       }
 
@@ -234,6 +292,10 @@ export function ScreenCanvas(props: ScreenCanvasProps) {
         }
 
         setHasVideo(true);
+        setWaitTimedOut(false);
+        if (snapshotUrlRef.current) {
+          clearSnapshotUrl();
+        }
         const pts = BigInt(Math.round(now)) * 1000n;
         void handle.writer.write({ type: "data", keyframe, pts, data: payload.slice() }).catch(() => {
           recoverDecoder();
@@ -251,9 +313,22 @@ export function ScreenCanvas(props: ScreenCanvasProps) {
     return () => {
       unsubscribe();
       destroyDecoder();
+      clearSnapshotUrl();
       if (hintTimerRef.current !== null) window.clearTimeout(hintTimerRef.current);
     };
-  }, [createDecoder, destroyDecoder, onFpsChange, onRequestKeyframe, recoverDecoder, registerFrameHandler]);
+  }, [clearSnapshotUrl, createDecoder, destroyDecoder, onFpsChange, onRequestKeyframe, recoverDecoder, registerFrameHandler]);
+
+  // Initial wait timeout (8s): never hang silently on "正在等待硬件视频流…" forever
+  useEffect(() => {
+    if (state !== "ready" || hasVisualFrame) {
+      setWaitTimedOut(false);
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      setWaitTimedOut(true);
+    }, INITIAL_WAIT_TIMEOUT_MS);
+    return () => window.clearTimeout(timer);
+  }, [hasVisualFrame, state]);
 
   // 4-second frontend watchdog: while ready, detect stalled stream (no frames & no 1-byte heartbeats)
   useEffect(() => {
@@ -261,6 +336,7 @@ export function ScreenCanvas(props: ScreenCanvasProps) {
       onFpsChange?.(0);
       if (state === "unpaired" || state === "revoked") {
         destroyDecoder();
+        clearSnapshotUrl();
         lastConfigBufRef.current = null;
         setHasVideo(false);
       }
@@ -279,7 +355,7 @@ export function ScreenCanvas(props: ScreenCanvasProps) {
     }, WATCHDOG_INTERVAL_MS);
 
     return () => window.clearInterval(timer);
-  }, [destroyDecoder, onFpsChange, onRequestKeyframe, onSoftReconnect, state]);
+  }, [clearSnapshotUrl, destroyDecoder, onFpsChange, onRequestKeyframe, onSoftReconnect, state]);
 
   useEffect(() => {
     if (controlMode === "view-only") {
@@ -315,7 +391,7 @@ export function ScreenCanvas(props: ScreenCanvasProps) {
   };
 
   const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (!hasVideo) return;
+    if (!hasVisualFrame) return;
     stageRef.current?.focus();
     if (e.button === 2) {
       // Right-click = Android Back when in takeover mode
@@ -364,7 +440,7 @@ export function ScreenCanvas(props: ScreenCanvasProps) {
   };
 
   const handleWheel = (e: React.WheelEvent<HTMLDivElement>) => {
-    if (!hasVideo || controlMode !== "takeover") return;
+    if (!hasVisualFrame || controlMode !== "takeover") return;
     const mapped = mapPointer(e.clientX, e.clientY);
     if (!mapped) return;
     e.preventDefault();
@@ -377,7 +453,7 @@ export function ScreenCanvas(props: ScreenCanvasProps) {
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
-    if (!hasVideo || controlMode !== "takeover") return;
+    if (!hasVisualFrame || controlMode !== "takeover") return;
     if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === "t") return;
     if (e.nativeEvent.isComposing) return;
 
@@ -409,7 +485,7 @@ export function ScreenCanvas(props: ScreenCanvasProps) {
   };
 
   const handlePaste = (e: React.ClipboardEvent<HTMLDivElement>) => {
-    if (!hasVideo || controlMode !== "takeover") return;
+    if (!hasVisualFrame || controlMode !== "takeover") return;
     const text = e.clipboardData.getData("text");
     if (text) {
       e.preventDefault();
@@ -426,7 +502,7 @@ export function ScreenCanvas(props: ScreenCanvasProps) {
       data-video-width={videoDims.width}
       data-video-height={videoDims.height}
       style={{
-        cursor: !hasVideo ? "default" : controlMode === "takeover" ? "pointer" : "default",
+        cursor: !hasVisualFrame ? "default" : controlMode === "takeover" ? "pointer" : "default",
         userSelect: "none",
         touchAction: "none",
         outline: "none",
@@ -454,7 +530,53 @@ export function ScreenCanvas(props: ScreenCanvasProps) {
         }}
       />
 
-      {!hasVideo && (
+      {snapshotUrl && !hasVideo && (
+        <img
+          src={snapshotUrl}
+          alt="手机画面（降级静帧）"
+          draggable={false}
+          data-testid="dshgb-screen-snapshot"
+          style={{
+            display: "block",
+            width: "100%",
+            height: "100%",
+            objectFit: "contain",
+            pointerEvents: "none",
+          }}
+        />
+      )}
+
+      {snapshotUrl && !hasVideo && (
+        <div
+          className="dshgb-stage-overlay"
+          style={{
+            top: 10,
+            bottom: "auto",
+            left: 10,
+            right: 40,
+            padding: "6px 10px",
+            gap: 8,
+            justifyContent: "space-between",
+          }}
+          onClick={(e) => e.stopPropagation()}
+        >
+          <span style={{ fontSize: 11.5, color: "var(--dsw-alias-label-secondary, #4f5562)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+            降级静帧模式{screenError ? ` · ${screenError}` : ""}
+          </span>
+          {onRetryScreen && (
+            <button
+              type="button"
+              className="dshgb-btn-outline"
+              style={{ height: 22, padding: "0 8px", fontSize: 11, flexShrink: 0 }}
+              onClick={() => onRetryScreen()}
+            >
+              重试硬件投屏
+            </button>
+          )}
+        </div>
+      )}
+
+      {!hasVisualFrame && (
         <div
           style={{
             display: "flex",
@@ -463,20 +585,57 @@ export function ScreenCanvas(props: ScreenCanvasProps) {
             textAlign: "center",
             gap: 8,
             padding: "24px 20px",
-            maxWidth: 280,
+            maxWidth: 300,
             color: "var(--dsw-alias-label-secondary, #4f5562)",
           }}
         >
-          <div style={{ fontSize: 13.5, fontWeight: 500, color: "var(--dsw-alias-label-primary, #0f1115)" }}>
-            {state === "connecting" ? "正在自动重连手机…" : "正在等待硬件视频流…"}
-          </div>
-          <div style={{ fontSize: 12, color: "var(--dsw-alias-label-tertiary, #61666b)" }}>
-            {statusDetail || (activeDisplayId === 0 ? "连接主屏硬件编码器" : `连接虚拟屏 #${activeDisplayId}`)}
-          </div>
+          {state === "ready" && (!scrcpyAvailable || Boolean(screenError) || waitTimedOut) ? (
+            <>
+              <div style={{ fontSize: 13.5, fontWeight: 500, color: "var(--dsw-alias-state-error-primary, #ec1313)" }}>
+                {!scrcpyAvailable ? "缺少硬件投屏组件 (scrcpy-server.jar)" : "投屏视频流启动异常"}
+              </div>
+              <div style={{ fontSize: 12, color: "var(--dsw-alias-label-secondary, #4f5562)", wordBreak: "break-word" }}>
+                {screenError || scrcpyAvailableReason || "8 秒内未收到手机 H.264 视频帧，请检查 ADB 连接或重试。"}
+              </div>
+              {!scrcpyAvailable && scrcpyServerPath && (
+                <div style={{ fontSize: 11, color: "var(--dsw-alias-label-tertiary, #61666b)", wordBreak: "break-all" }}>
+                  预期路径：{scrcpyServerPath}
+                </div>
+              )}
+              {onRetryScreen && (
+                <button
+                  type="button"
+                  className="dshgb-btn-primary"
+                  style={{ marginTop: 4, height: 28, padding: "0 12px", fontSize: 12 }}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setWaitTimedOut(false);
+                    onRetryScreen();
+                  }}
+                >
+                  重试投屏
+                </button>
+              )}
+            </>
+          ) : (
+            <>
+              <div style={{ fontSize: 13.5, fontWeight: 500, color: "var(--dsw-alias-label-primary, #0f1115)" }}>
+                {state === "connecting" ? "正在自动重连手机…" : "正在等待硬件视频流…"}
+              </div>
+              <div style={{ fontSize: 12, color: "var(--dsw-alias-label-tertiary, #61666b)" }}>
+                {statusDetail ||
+                  (activeScreenTransport === "adb-snapshot"
+                    ? "正在获取 ADB 降级静帧"
+                    : activeDisplayId === 0
+                      ? "连接主屏硬件编码器"
+                      : `连接虚拟屏 #${activeDisplayId}`)}
+              </div>
+            </>
+          )}
         </div>
       )}
 
-      {hasVideo && (
+      {hasVisualFrame && (
         <button
           type="button"
           className="dshgb-help-dot"
@@ -513,7 +672,7 @@ export function ScreenCanvas(props: ScreenCanvasProps) {
         </div>
       )}
 
-      {viewOnlyHint && controlMode === "view-only" && hasVideo && (
+      {viewOnlyHint && controlMode === "view-only" && hasVisualFrame && (
         <div
           className="dshgb-stage-overlay"
           style={{

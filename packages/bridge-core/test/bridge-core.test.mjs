@@ -6,6 +6,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { ReadableStream } from "@yume-chan/stream-extra";
 import {
+  AdbManager,
   AuthVault,
   BridgeClient,
   BridgeHttpError,
@@ -399,6 +400,16 @@ test("Binary video frame codec round-trips config, keyframe, delta, and 1-byte h
   };
   assert.deepEqual(decodeBinaryVideoFrame(encodeBinaryVideoFrame(kf)), kf);
 
+  const snap = {
+    kind: "snapshot",
+    mimeType: "image/png",
+    width: 1080,
+    height: 2400,
+    displayId: 0,
+    data: new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a]),
+  };
+  assert.deepEqual(decodeBinaryVideoFrame(encodeBinaryVideoFrame(snap)), snap);
+
   assert.equal(align16(1080), 1072);
   assert.equal(align16(720), 720);
   assert.equal(align16(120), 160);
@@ -443,5 +454,60 @@ test("BridgeClient guards missing token in-process", async () => {
       }
     },
     (err) => err instanceof BridgeHttpError && err.status === 401 && err.code === "missing_token"
+  );
+});
+
+test("AdbManager.forwardPort deduplicates stale duplicate adb forwards for the same (serial, remotePort)", async () => {
+  const adb = new AdbManager({ adbPath: "mock-adb" });
+  adb.ensureServer = async () => {};
+  const removed = [];
+  const added = [];
+  let forwardTable = [
+    { serial: "192.168.0.103:5555", localSpec: "tcp:56815", remoteSpec: "tcp:3089" },
+    { serial: "192.168.0.103:5555", localSpec: "tcp:50487", remoteSpec: "tcp:3089" },
+    { serial: "OTHER-DEV", localSpec: "tcp:40001", remoteSpec: "tcp:3089" },
+  ];
+
+  adb.execAdb = async (args) => {
+    if (args.includes("forward") && args.includes("--list")) {
+      return forwardTable.map((f) => `${f.serial} ${f.localSpec} ${f.remoteSpec}`).join("\n");
+    }
+    if (args[0] === "-s" && args[2] === "forward" && args[3] === "--remove") {
+      const serial = args[1];
+      const localSpec = args[4];
+      removed.push({ serial, localSpec });
+      forwardTable = forwardTable.filter((f) => !(f.serial === serial && f.localSpec === localSpec));
+      return "";
+    }
+    if (args[0] === "-s" && args[2] === "forward" && args[3]?.startsWith("tcp:")) {
+      const serial = args[1];
+      const localSpec = args[3];
+      const remoteSpec = args[4];
+      added.push({ serial, localSpec, remoteSpec });
+      if (!forwardTable.some((f) => f.serial === serial && f.localSpec === localSpec && f.remoteSpec === remoteSpec)) {
+        forwardTable.push({ serial, localSpec, remoteSpec });
+      }
+      return "";
+    }
+    return "";
+  };
+
+  // First call: had 2 stale entries (56815, 50487) -> reuses 56815 and removes duplicate 50487
+  const t1 = await adb.forwardPort("192.168.0.103:5555", 3089);
+  assert.equal(t1.localPort, 56815);
+  assert.deepEqual(removed, [{ serial: "192.168.0.103:5555", localSpec: "tcp:50487" }]);
+  assert.equal(
+    forwardTable.filter((f) => f.serial === "192.168.0.103:5555" && f.remoteSpec === "tcp:3089").length,
+    1
+  );
+  // Unrelated device forward untouched
+  assert.equal(forwardTable.filter((f) => f.serial === "OTHER-DEV").length, 1);
+
+  // Second call: keeps single forward without duplicating
+  const t2 = await adb.forwardPort("192.168.0.103:5555", 3089);
+  assert.equal(t2.localPort, 56815);
+  assert.equal(
+    forwardTable.filter((f) => f.serial === "192.168.0.103:5555" && f.remoteSpec === "tcp:3089").length,
+    1
   );
 });

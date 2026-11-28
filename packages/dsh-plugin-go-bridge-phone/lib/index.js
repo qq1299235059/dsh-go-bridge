@@ -94,6 +94,7 @@ export function apply(ctx, config = {}) {
 
   ctx.effect?.(() => () => {
     proxyHook?.dispose();
+    toolProxy.dispose();
     void bridgeServer.stop();
   }, "dsh-plugin-go-bridge-phone: lifecycle");
 

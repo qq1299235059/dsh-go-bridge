@@ -9,7 +9,8 @@ import { runDeviceSelfCheck } from "../lib/adb-shizuku-check.js";
 import { MAX_BODY_BYTES } from "../lib/bridge-server.js";
 import { dshCookieName, installLoopbackProxyGuardHook, signDshSessionCookie } from "../lib/dsh-cookie.js";
 import { apply } from "../lib/index.js";
-import { coerceArgsBySchema } from "../lib/tool-proxy.js";
+import { PhoneRunController } from "../lib/phone-run-controller.js";
+import { PhoneToolProxy, coerceArgsBySchema } from "../lib/tool-proxy.js";
 
 function dispatchInProcessHttp(bridgeServer, method, path, { body, headers = {}, remoteAddress = "127.0.0.1" } = {}) {
   const req = new EventEmitter();
@@ -340,4 +341,87 @@ test("runDeviceSelfCheck & loopback proxy guard work cleanly without rish", asyn
     undefined
   );
   hook.dispose();
+});
+
+test("PhoneRunController & PhoneToolProxy: injects phoneCaller, auto-dismisses dsh-Go overlay, handles /phone-run-end, and enriches tool hints", async () => {
+  const emitted = [];
+  const relayBatches = [];
+  let capturedDiagCaller = null;
+
+  const mockTools = [
+    {
+      name: "mcp__phone__diagnostics",
+      description: "Phone diagnostics",
+      parameters: {},
+      execute: async (_args, execCtx) => {
+        capturedDiagCaller = execCtx.phoneCaller;
+        return { ok: true, caller: execCtx.phoneCaller };
+      },
+    },
+    {
+      name: "mcp__phone__android_shell",
+      description: "Run shell command",
+      parameters: { command: { type: "string" } },
+      execute: async () => ({ ok: false, errorCode: "disabled", message: "Android shell is disabled" }),
+    },
+    {
+      name: "mcp__phone__apps",
+      description: "List apps",
+      parameters: { query: { type: "string" } },
+      execute: async () => ({ apps: [] }),
+    },
+    {
+      name: "mcp__phone__tap",
+      description: "Tap element",
+      parameters: { text: { type: "string" } },
+      execute: async () => "点击完成，但屏幕文本没变",
+    },
+  ];
+
+  const ctx = {
+    get: (k) => (k === "tools" ? { definitions: () => mockTools } : undefined),
+    emit: (ev, payload) => emitted.push({ ev, payload }),
+  };
+
+  const runCtrl = new PhoneRunController(ctx, {
+    idleEndMs: 60,
+    relayDispatcher: async (requests) => {
+      relayBatches.push(requests);
+    },
+  });
+  const proxy = new PhoneToolProxy(ctx, { phoneRunController: runCtrl });
+
+  try {
+    // 1. Diagnostics receives valid phoneCaller { sessionId, runId, runLifecycle: 1 }
+    const diagRes = await proxy.executeTool("mcp__phone__diagnostics", {}, { sessionId: "sess-1", runId: "run-1" });
+    assert.equal(diagRes.ok, true);
+    assert.deepEqual(capturedDiagCaller, { sessionId: "sess-1", runId: "run-1", runLifecycle: 1 });
+
+    // 2. Idle timer automatically closes overlay after 60ms
+    await new Promise((r) => setTimeout(r, 110));
+    assert.equal(emitted.length, 1);
+    assert.equal(emitted[0].ev, "dsh-go/phone-run-end");
+    assert.equal(emitted[0].payload.sessionId, "sess-1");
+    assert.equal(relayBatches.length, 1);
+    assert.equal(relayBatches[0][0].method, "dsh-go/phone-run-end");
+    assert.equal(relayBatches[0][1].method, "dsh-go/phone-skills");
+    assert.equal(relayBatches[0][1].params.op, "finish");
+
+    // 3. Tool hint enrichments (android_shell disabled, apps empty/DSH, tap unchanged)
+    const shellRes = await proxy.executeTool("mcp__phone__android_shell", { command: "id" });
+    assert.ok(shellRes.blocks.some((b) => b.type === "text" && b.text.includes("Shizuku")));
+
+    const appsRes = await proxy.executeTool("mcp__phone__apps", { query: "DSH" });
+    assert.ok(appsRes.blocks.some((b) => b.type === "text" && b.text.includes('open({ app: "DSH Go" })')));
+
+    const tapRes = await proxy.executeTool("mcp__phone__tap", { text: "确定" });
+    assert.ok(tapRes.blocks.some((b) => b.type === "text" && b.text.includes("dshgo_screenshot")));
+
+    // 4. Explicit endPhoneRun closes immediately without waiting for idle timer
+    const endRes = await proxy.endPhoneRun({ completion: "completed" });
+    assert.equal(endRes.ended, true);
+    assert.equal(emitted.length, 2);
+  } finally {
+    proxy.dispose();
+  }
 });

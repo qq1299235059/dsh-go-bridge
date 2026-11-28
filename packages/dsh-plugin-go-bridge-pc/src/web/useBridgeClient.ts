@@ -61,6 +61,10 @@ export interface BridgeSnapshotState {
   handoffAlert: { reason: string; at: number } | null;
   displayFallbackAlert: { reason: string; at: number } | null;
   scrcpyAvailable: boolean;
+  scrcpyServerPath?: string;
+  scrcpyAvailableReason?: string | null;
+  screenStarted?: boolean;
+  screenError?: string | null;
   pairedDevices: PairedDeviceSummary[];
 }
 
@@ -260,6 +264,16 @@ export function useBridgeClient(options: UseBridgeClientOptions = {}) {
     return next;
   }, []);
 
+  const retryScreen = useCallback(async () => {
+    const next = await apiPost<BridgeSnapshotState>("/screen/retry");
+    setSharedBridgeState(next);
+    return next;
+  }, []);
+
+  const endPhoneRun = useCallback(async (completion = "completed") => {
+    return apiPost<{ ok: boolean; ended?: boolean; reason?: string }>("/phone-run-end", { completion });
+  }, []);
+
   const pairUsb = useCallback(async (serial?: string, enableWireless = true) => {
     const next = await apiPost<BridgeSnapshotState>("/pair/usb", {
       ...(serial ? { serial } : {}),
@@ -343,6 +357,8 @@ export function useBridgeClient(options: UseBridgeClientOptions = {}) {
     registerFrameHandler: registerBridgeFrameHandler,
     refreshState,
     reconnect,
+    retryScreen,
+    endPhoneRun,
     pairUsb,
     pairWireless,
     unpair,

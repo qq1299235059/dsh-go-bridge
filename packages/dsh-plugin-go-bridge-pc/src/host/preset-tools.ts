@@ -18,7 +18,11 @@ export interface PresetPluginContext {
   plugin?: (plugin: unknown, config?: Record<string, unknown>) => { dispose?: () => void } | (() => void);
   loader?: { import?: (name: string) => Promise<unknown> };
   emit?: (event: string, ...args: unknown[]) => void;
-  root?: { emit?: (event: string, ...args: unknown[]) => void };
+  on?: (event: string, listener: (...args: unknown[]) => void) => unknown;
+  root?: {
+    emit?: (event: string, ...args: unknown[]) => void;
+    on?: (event: string, listener: (...args: unknown[]) => void) => unknown;
+  };
   logger?: { warn?: (...args: unknown[]) => void };
 }
 
@@ -98,7 +102,10 @@ export function mountPresetToolsForController(
   const syncPhoneTools = () => {
     if (disposed) return;
     const supState = controller.getSupervisorState();
-    const promptKey = `${supState}:${controller.getToolScope()}:${controller.getControlMode()}`;
+    const tools = supState === "ready" ? controller.getPhoneTools() : [];
+    const summary = controller.getStateSummary();
+    const deviceName = typeof summary?.deviceName === "string" ? summary.deviceName : "";
+    const promptKey = `${supState}:${controller.getToolScope()}:${controller.getControlMode()}:${tools.length}:${deviceName}`;
 
     // Explicit unpair or revocation -> uninstall dynamic tools
     if (supState === "unpaired" || supState === "revoked") {
@@ -124,7 +131,6 @@ export function mountPresetToolsForController(
     }
 
     // `ready` -> sync when tool catalog changes
-    const tools = controller.getPhoneTools();
     const sig = `READY:${tools.map((t) => `${t.name}:${t.description}`).join("|")}`;
     if (sig !== lastToolSig) {
       lastToolSig = sig;

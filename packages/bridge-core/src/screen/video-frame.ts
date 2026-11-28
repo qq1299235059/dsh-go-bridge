@@ -130,12 +130,18 @@ export function encodeBinaryVideoFrame(pkt: VideoFramePacket): Buffer {
     header.writeUInt32BE(pkt.height >>> 0, 5);
     header.writeUInt32BE(pkt.displayId >>> 0, 9);
     header[13] = 0;
-  } else {
+  } else if (pkt.kind === "scrcpy-frame") {
     header[0] = 2;
     header.writeUInt32BE(0, 1);
     header.writeUInt32BE(0, 5);
     header.writeUInt32BE(pkt.displayId >>> 0, 9);
     header[13] = pkt.keyframe ? 1 : 0;
+  } else {
+    header[0] = 3;
+    header.writeUInt32BE(pkt.width >>> 0, 1);
+    header.writeUInt32BE(pkt.height >>> 0, 5);
+    header.writeUInt32BE(pkt.displayId >>> 0, 9);
+    header[13] = pkt.mimeType === "image/jpeg" ? 1 : pkt.mimeType === "image/webp" ? 2 : 0;
   }
   const payload = Buffer.from(pkt.data.buffer, pkt.data.byteOffset, pkt.data.byteLength);
   return Buffer.concat([header, payload]);
@@ -173,6 +179,25 @@ export function decodeBinaryVideoFrame(buf: Buffer | Uint8Array): VideoFramePack
       codec: "h264",
       keyframe: (flags & 1) !== 0,
       pts: 0n,
+      displayId,
+      data,
+    };
+  }
+  if (kindByte === 3) {
+    const detected = detectImageMimeAndSize(data);
+    const mimeType =
+      detected.mimeType === "image/jpeg" || detected.mimeType === "image/webp" || detected.mimeType === "image/png"
+        ? detected.mimeType
+        : flags === 1
+          ? "image/jpeg"
+          : flags === 2
+            ? "image/webp"
+            : "image/png";
+    return {
+      kind: "snapshot",
+      mimeType,
+      width: width > 0 ? width : detected.width,
+      height: height > 0 ? height : detected.height,
       displayId,
       data,
     };
