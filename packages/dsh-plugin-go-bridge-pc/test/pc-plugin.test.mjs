@@ -406,18 +406,31 @@ test("wrapped lib/client.js loads via window.__ModuleLoader__ and registers dsh 
     throw new Error(`Unexpected external require: ${id}`);
   });
 
-  assert.equal(modExports.name, "dsh-plugin-go-bridge-pc");
+  assert.equal(modExports.name, "dsh-go-bridge");
   assert.equal(typeof modExports.apply, "function");
 
   const registeredTabs = [];
   const injectedSlots = [];
+  const registeredSlotSpecs = [];
   modExports.apply({
     sidebarRightTabs: { register: (t) => (registeredTabs.push(t), () => {}) },
-    slots: { inject: (slot, spec) => (injectedSlots.push({ slot, spec }), () => {}) },
+    slots: {
+      register: (opts, Comp) => {
+        const spec = { opts, Comp };
+        registeredSlotSpecs.push(spec);
+        return spec;
+      },
+      inject: (slot, factory) => {
+        const spec = typeof factory === "function" ? factory() : factory;
+        injectedSlots.push({ slot, spec });
+        return () => {};
+      },
+    },
   });
 
   assert.equal(registeredTabs.length, 1);
   assert.equal(registeredTabs[0].kind, "dsh-go-bridge");
+  assert.equal(registeredSlotSpecs.length, 4);
   assert.ok(injectedSlots.some((s) => s.slot === "sidebar.right.pane.tab"));
   assert.ok(injectedSlots.some((s) => s.slot === "sidebar.footer.action"));
   assert.ok(injectedSlots.some((s) => s.slot === "settings.plugins.tab"));

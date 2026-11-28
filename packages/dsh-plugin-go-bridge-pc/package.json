@@ -31,7 +31,7 @@
   ],
   "scripts": {
     "build:host": "esbuild src/host/index.ts --bundle --format=esm --platform=node --target=node22 --external:@yume-chan/* --external:ws --outfile=lib/index.js",
-    "build:client": "esbuild src/web/client-entry.tsx --bundle --format=iife --global-name=__DshGoBridgeClientBundle --platform=browser --target=es2022 --external:react --external:react/jsx-runtime --outfile=lib/client.raw.js && node scripts/wrap-dsh-client.mjs && esbuild src/web/studio-entry.tsx --bundle --format=iife --platform=browser --target=es2022 --outfile=lib/studio-bundle.js",
+    "build:client": "esbuild src/web/client-entry.tsx --bundle --minify --format=iife --global-name=__DshGoBridgeClientBundle --platform=browser --target=es2022 --external:react --external:react/jsx-runtime --outfile=lib/client.raw.js && node scripts/wrap-dsh-client.mjs && esbuild src/web/studio-entry.tsx --bundle --minify --format=iife --platform=browser --target=es2022 --outfile=lib/studio-bundle.js",
     "build": "pnpm run build:host && pnpm run build:client",
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.web.json --noEmit",
     "test": "node --test test/*.test.mjs"

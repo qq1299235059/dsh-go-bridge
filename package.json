@@ -1,17 +1,52 @@
 {
-  "name": "dsh-go-bridge-monorepo",
+  "name": "dsh-go-bridge",
   "version": "0.1.0",
-  "private": true,
-  "description": "Bidirectional DSH Go bridge plugins: phone-side dsh-Go bridge + PC-side dsh/dsh web controller with adaptive ADB/scrcpy screen streaming and dual API endpoint modes.",
+  "description": "Bidirectional DSH Go bridge plugin bundle: install directly from GitHub on PC (dsh/dsh web) or Android (dsh-Go) for one-time pairing, dual PC/Phone API endpoint switching, full phone tool proxying, Mist Glass UI, and adaptive ADB/scrcpy screen streaming.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/qq1299235059/dsh-go-bridge.git"
+  },
   "type": "module",
+  "main": "./lib/index.js",
+  "engines": {
+    "node": ">=22.0.0",
+    "dsh": ">=0.2.1-rc.2 <0.3.0-0"
+  },
+  "dsh": {
+    "manifestVersion": 1,
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web"
+    }
+  },
+  "exports": {
+    ".": "./lib/index.js",
+    "./client": "./lib/client.js",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "lib",
+    "resources",
+    "cordis.patch.yml",
+    "README.md"
+  ],
   "scripts": {
-    "build": "pnpm --filter @dsh-go-bridge/core build && pnpm --filter dsh-plugin-go-bridge-pc build",
+    "build": "pnpm --filter @dsh-go-bridge/core build && pnpm --filter dsh-plugin-go-bridge-pc build && node scripts/build-root-bundle.mjs",
     "typecheck": "pnpm --filter @dsh-go-bridge/core typecheck && pnpm --filter dsh-plugin-go-bridge-pc typecheck",
     "test": "pnpm --filter @dsh-go-bridge/core test && pnpm --filter dsh-plugin-go-bridge-phone test && pnpm --filter dsh-plugin-go-bridge-pc test",
     "pack:plugins": "node scripts/pack-plugins.mjs",
     "fetch:scrcpy": "node scripts/fetch-scrcpy-server.mjs"
   },
-  "engines": {
-    "node": ">=22.0.0"
+  "dependencies": {
+    "@yume-chan/adb": "^2.3.0",
+    "@yume-chan/adb-scrcpy": "^2.3.0",
+    "@yume-chan/adb-server-node-tcp": "^2.3.0",
+    "@yume-chan/scrcpy": "^2.3.0",
+    "@yume-chan/stream-extra": "^2.3.0",
+    "ws": "^8.18.3"
   }
 }

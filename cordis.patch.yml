@@ -1,0 +1,17 @@
+- insert:
+    - id: dsh-go-bridge
+      name: dsh-go-bridge
+      config:
+        role: auto
+        port: 3089
+        enabled: true
+        allowProxyFallback: true
+        lanDiscovery: true
+        tokenTtlDays: 0
+        exposeAllTools: true
+        defaultEndpointMode: 'pc'
+        defaultControlMode: 'view-only'
+        defaultQualityMode: 'auto'
+        toolPrefix: 'dshgo__'
+        enableReverseApiRelay: false
+        autoConnect: true

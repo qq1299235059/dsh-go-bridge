@@ -6,7 +6,26 @@ settings:
 
 importers:
 
-  .: {}
+  .:
+    dependencies:
+      '@yume-chan/adb':
+        specifier: ^2.3.0
+        version: 2.6.4
+      '@yume-chan/adb-scrcpy':
+        specifier: ^2.3.0
+        version: 2.3.2
+      '@yume-chan/adb-server-node-tcp':
+        specifier: ^2.3.0
+        version: 2.5.2
+      '@yume-chan/scrcpy':
+        specifier: ^2.3.0
+        version: 2.3.0
+      '@yume-chan/stream-extra':
+        specifier: ^2.3.0
+        version: 2.6.1
+      ws:
+        specifier: ^8.18.3
+        version: 8.23.0
 
   packages/bridge-core:
     dependencies:

@@ -40,16 +40,31 @@ pnpm pack:plugins
 
 ## 安装与使用
 
+### 方式一：直接在 `dsh web` 插件管理器填入 GitHub 仓库一键安装（推荐）
+
+本仓库根目录即为双平台通用 DSH 插件组合包（`dsh-go-bridge`），会自动按运行系统在电脑端启用 PC 桥接模式、在 Android 端启用手机桥接模式，无需本地编译：
+
+- **PC 端 `dsh web` 插件管理器**：点击安装插件 -> 输入 Git 仓库地址：
+  ```text
+  https://github.com/qq1299235059/dsh-go-bridge
+  ```
+  或命令行执行：
+  ```powershell
+  dsh plugin add https://github.com/qq1299235059/dsh-go-bridge
+  dsh web
+  ```
+- **手机端 `dsh-Go`**：同样可直接安装上述 GitHub 仓库，或在 PC 端侧边栏点击 **配对 / 无线 -> 推送手机端插件** 将内置的零依赖手机端插件推送到 `/sdcard/Download/dsh-plugin-go-bridge-phone.tgz` 后在手机端执行：
+  ```bash
+  dsh plugin add /sdcard/Download/dsh-plugin-go-bridge-phone.tgz
+  ```
+
+### 方式二：离线安装打包好的 `.tgz`
+
 1. **在电脑端安装 PC 插件**：
    ```powershell
    dsh plugin add .\dist-plugins\dsh-plugin-go-bridge-pc-0.1.0.tgz
    dsh web
    ```
-2. **安装手机端插件**：
-   - 插入 USB（或开启无线 ADB），在 PC `dsh web` 右侧栏打开 **DSH Go 手机** 面板（或访问 `/dsh-go-bridge/studio`），点击 **推送手机端插件**，然后在手机 `dsh-Go` 终端执行提示命令：
-     ```bash
-     dsh plugin add /sdcard/Download/dsh-plugin-go-bridge-phone.tgz
-     ```
-3. **一次性配对**：
-   - 在手机 `dsh-Go` 的 **DSH Go Bridge** 面板点击「生成一次性配对码」，复制 8 位配对码或 `dshbridge://pair?...` 口令。
-   - 在 PC 侧边栏输入配对码并点击「连接/配对」，后续所有重连自动免密复用，直至在手机端点击「撤销授权」。
+2. **一次性配对**：
+   - 在手机 `dsh-Go` 的 **PC 桥接** 面板点击「生成配对码」，复制 8 位配对码或 `dshbridge://pair?...` 口令。
+   - 在 PC 侧边栏打开 **DSH Go 手机**（或访问 `/dsh-go-bridge/studio`），输入配对码并点击「连接/配对」，后续重连自动免密复用，直至在手机端点击「撤销授权」。

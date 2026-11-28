@@ -6,6 +6,7 @@ import { join, resolve } from "node:path";
 const root = resolve(import.meta.dirname, "..");
 const outDir = join(root, "dist-plugins");
 const pcResDir = join(root, "packages", "dsh-plugin-go-bridge-pc", "resources", "phone-plugin");
+const rootResDir = join(root, "resources", "phone-plugin");
 const npmCacheDir = mkdtempSync(join(tmpdir(), "dshgb-npm-cache-"));
 
 // Safety check: ensure neither packaged plugin declares workspace:* in runtime dependencies
@@ -20,6 +21,7 @@ for (const pkgName of ["dsh-plugin-go-bridge-phone", "dsh-plugin-go-bridge-pc"])
 
 mkdirSync(outDir, { recursive: true });
 mkdirSync(pcResDir, { recursive: true });
+mkdirSync(rootResDir, { recursive: true });
 
 function packPackage(pkgDir) {
   const npmBin = process.platform === "win32" ? "npm.cmd" : "npm";
@@ -48,8 +50,9 @@ try {
 
   const phoneTgz = packPackage(join(root, "packages", "dsh-plugin-go-bridge-phone"));
   copyFileSync(phoneTgz, join(pcResDir, "dsh-plugin-go-bridge-phone.tgz"));
+  copyFileSync(phoneTgz, join(rootResDir, "dsh-plugin-go-bridge-phone.tgz"));
   console.log("Packed phone plugin:", phoneTgz);
-  console.log("Copied phone plugin bundle for adb push:", join(pcResDir, "dsh-plugin-go-bridge-phone.tgz"));
+  console.log("Copied phone plugin bundle for adb push:", join(rootResDir, "dsh-plugin-go-bridge-phone.tgz"));
 
   const pcTgz = packPackage(join(root, "packages", "dsh-plugin-go-bridge-pc"));
   console.log("Packed PC plugin:", pcTgz);

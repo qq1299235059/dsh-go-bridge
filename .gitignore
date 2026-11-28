@@ -1,13 +1,14 @@
 # Dependencies
 node_modules/
 
-# Build outputs (note: phone plugin source lives in packages/dsh-plugin-go-bridge-phone/lib/)
+# Workspace subpackage build outputs (root lib/ and resources/phone-plugin/dsh-plugin-go-bridge-phone.tgz
+# ARE committed so `pnpm add https://github.com/qq1299235059/dsh-go-bridge` works directly with zero build scripts!)
 packages/bridge-core/dist/
 packages/dsh-plugin-go-bridge-pc/lib/
 packages/dsh-plugin-go-bridge-pc/resources/phone-plugin/*.tgz
 packages/dsh-plugin-go-bridge-pc/resources/scrcpy/*.jar
+resources/scrcpy/*.jar
 dist-plugins/
-*.tgz
 *.tsbuildinfo
 
 # Logs & OS artifacts
