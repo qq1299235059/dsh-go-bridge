@@ -1,0 +1,60 @@
+{
+  "name": "dsh-plugin-go-bridge-pc",
+  "version": "0.1.0",
+  "description": "PC-side DSH / dsh web bridge plugin for dsh-Go: dual PC/Phone API endpoint switching, full phone tool proxying, Mist Glass sidebar panel, adaptive ADB/scrcpy streaming, and zero-flicker View-Only/Takeover modes.",
+  "type": "module",
+  "main": "lib/index.js",
+  "engines": {
+    "node": ">=22.0.0",
+    "dsh": ">=0.2.1-rc.2 <0.3.0-0"
+  },
+  "dsh": {
+    "manifestVersion": 1,
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web"
+    }
+  },
+  "exports": {
+    ".": "./lib/index.js",
+    "./client": "./lib/client.js",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "lib",
+    "resources",
+    "cordis.patch.yml",
+    "README.md"
+  ],
+  "scripts": {
+    "build:host": "esbuild src/host/index.ts --bundle --format=esm --platform=node --target=node22 --external:@yume-chan/* --external:ws --outfile=lib/index.js",
+    "build:client": "esbuild src/web/client-entry.tsx --bundle --format=iife --global-name=__DshGoBridgeClientBundle --platform=browser --target=es2022 --external:react --external:react/jsx-runtime --outfile=lib/client.raw.js && node scripts/wrap-dsh-client.mjs && esbuild src/web/studio-entry.tsx --bundle --format=iife --platform=browser --target=es2022 --outfile=lib/studio-bundle.js",
+    "build": "pnpm run build:host && pnpm run build:client",
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.web.json --noEmit",
+    "test": "node --test test/*.test.mjs"
+  },
+  "dependencies": {
+    "@yume-chan/adb": "^2.3.0",
+    "@yume-chan/adb-scrcpy": "^2.3.0",
+    "@yume-chan/adb-server-node-tcp": "^2.3.0",
+    "@yume-chan/scrcpy": "^2.3.0",
+    "@yume-chan/stream-extra": "^2.3.0",
+    "ws": "^8.18.3"
+  },
+  "devDependencies": {
+    "@dsh-go-bridge/core": "workspace:*",
+    "@types/node": "^22.15.0",
+    "@types/react": "^19.1.0",
+    "@types/react-dom": "^19.1.0",
+    "@types/ws": "^8.18.1",
+    "@yume-chan/scrcpy-decoder-webcodecs": "^2.3.0",
+    "esbuild": "^0.25.4",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0",
+    "typescript": "^5.8.3"
+  },
+  "license": "MIT"
+}

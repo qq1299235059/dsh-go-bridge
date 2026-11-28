@@ -1,0 +1,10 @@
+- insert:
+    - id: dsh-go-bridge-pc
+      name: 'dsh-plugin-go-bridge-pc'
+      config:
+        defaultEndpointMode: 'pc'
+        defaultControlMode: 'view-only'
+        defaultQualityMode: 'auto'
+        toolPrefix: 'dshgo__'
+        enableReverseApiRelay: false
+        autoConnect: true

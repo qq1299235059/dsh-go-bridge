@@ -1,0 +1,60 @@
+{
+  "name": "dsh-plugin-go-bridge-phone",
+  "version": "0.1.0",
+  "description": "Phone-side DSH Go bridge plugin: one-time pairing code & revocable device authorization, ADB/Shizuku self-check, full phone agent tool proxy, and native dshGo panel.",
+  "type": "module",
+  "main": "lib/index.js",
+  "engines": {
+    "node": ">=20.0.0",
+    "dsh": ">=0.2.1-rc.2 <0.3.0-0"
+  },
+  "dsh": {
+    "manifestVersion": 1,
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "dshGo": {
+    "v": 1,
+    "title": {
+      "zh": "PC 桥接",
+      "en": "PC Bridge"
+    },
+    "icon": "link",
+    "contributes": {
+      "composer.strip": [
+        {
+          "id": "bridge-status",
+          "icon": "link",
+          "panel": "pc-bridge"
+        }
+      ],
+      "panels": [
+        {
+          "id": "pc-bridge",
+          "title": {
+            "zh": "PC 桥接",
+            "en": "PC Bridge"
+          },
+          "icon": "link",
+          "placement": ["session.tab", "features"]
+        }
+      ]
+    }
+  },
+  "exports": {
+    ".": "./lib/index.js",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "lib",
+    "cordis.patch.yml",
+    "README.md"
+  ],
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "check": "node --check lib/index.js"
+  },
+  "license": "MIT"
+}

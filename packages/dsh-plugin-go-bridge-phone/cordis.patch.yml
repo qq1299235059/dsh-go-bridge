@@ -1,0 +1,10 @@
+- insert:
+    - id: dsh-go-bridge-phone
+      name: 'dsh-plugin-go-bridge-phone'
+      config:
+        port: 3089
+        enabled: true
+        allowProxyFallback: true
+        lanDiscovery: true
+        tokenTtlDays: 0
+        exposeAllTools: true

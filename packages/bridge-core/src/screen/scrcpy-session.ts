@@ -1,0 +1,468 @@
+import { EventEmitter } from "node:events";
+import { createReadStream, existsSync } from "node:fs";
+import type { Adb } from "@yume-chan/adb";
+import { AdbScrcpyClient, AdbScrcpyOptions3_2 } from "@yume-chan/adb-scrcpy";
+import {
+  AndroidKeyCode,
+  AndroidKeyEventAction,
+  AndroidKeyEventMeta,
+  AndroidMotionEventAction,
+  AndroidMotionEventButton,
+  AndroidScreenPowerMode,
+  ScrcpyPointerId,
+} from "@yume-chan/scrcpy";
+import { ReadableStream } from "@yume-chan/stream-extra";
+import type { AdbManager } from "../adb/adb-manager.js";
+import type {
+  AdaptiveStreamState,
+  ControlMode,
+  QualityMode,
+  ScreenControlCommand,
+  VideoFramePacket,
+} from "../types.js";
+import { AdaptiveStreamController, QUALITY_PROFILES } from "./adaptive-stream.js";
+import { InputGate } from "./input-gate.js";
+
+const REMOTE_SERVER_PATH = "/data/local/tmp/dsh-bridge-scrcpy-server.jar";
+
+export interface ScreenSessionOptions {
+  adbManager: AdbManager;
+  serial: string;
+  scrcpyServerPath?: string;
+  displayId?: number;
+  initialControlMode?: ControlMode;
+  initialQualityMode?: QualityMode;
+}
+
+/**
+ * Manages live Android screen streaming (Scrcpy H.264 OR ADB Snapshot fallback)
+ * paired with a zero-flicker `InputGate` so toggling `view-only` <-> `takeover`
+ * NEVER restarts scrcpy-server or causes black screen flicker.
+ */
+export class ScreenStreamSession extends EventEmitter {
+  readonly serial: string;
+  readonly inputGate: InputGate;
+  readonly adaptive: AdaptiveStreamController;
+
+  private readonly adbManager: AdbManager;
+  private readonly scrcpyServerPath?: string;
+  private displayId: number;
+  private adbClient: Adb | null = null;
+  private scrcpyClient: AdbScrcpyClient<AdbScrcpyOptions3_2<true>> | null = null;
+  private snapshotTimer: NodeJS.Timeout | null = null;
+  private running = false;
+  private restarting = false;
+  private videoWidth = 1080;
+  private videoHeight = 2400;
+  private firstFrameTimer: NodeJS.Timeout | null = null;
+  private gotVideoFrame = false;
+
+  constructor(options: ScreenSessionOptions) {
+    super();
+    this.adbManager = options.adbManager;
+    this.serial = options.serial;
+    this.scrcpyServerPath = options.scrcpyServerPath;
+    this.displayId = options.displayId ?? 0;
+    this.inputGate = new InputGate(options.initialControlMode ?? "view-only");
+    this.adaptive = new AdaptiveStreamController(options.initialQualityMode ?? "auto", "balanced");
+
+    this.adaptive.on("change", (state: AdaptiveStreamState) => {
+      this.emit("quality-change", state);
+      if (this.running) {
+        void this.restartTransport();
+      }
+    });
+    this.inputGate.on("mode-changed", (mode: ControlMode) => {
+      this.emit("control-mode-change", mode);
+    });
+  }
+
+  get currentDisplayId(): number {
+    return this.displayId;
+  }
+
+  get dimensions(): { width: number; height: number } {
+    return { width: this.videoWidth, height: this.videoHeight };
+  }
+
+  /**
+   * Silky 0ms mode toggle (`view-only` <-> `takeover`): never restarts scrcpy-server;
+   * automatically flushes `touch-up` for any active pointers when leaving `takeover`.
+   */
+  setControlMode(mode: ControlMode): ControlMode {
+    this.inputGate.setMode(mode, (upCmd) => {
+      void this.dispatchControlToTransport(upCmd);
+    });
+    return this.inputGate.mode;
+  }
+
+  setQualityMode(mode: QualityMode): AdaptiveStreamState {
+    this.adaptive.setMode(mode);
+    return this.adaptive.getState();
+  }
+
+  async setDisplayId(displayId: number): Promise<void> {
+    if (displayId === this.displayId && this.running) return;
+    this.displayId = displayId;
+    this.emit("display-change", displayId);
+    if (this.running) {
+      await this.restartTransport();
+    }
+  }
+
+  async start(): Promise<void> {
+    if (this.running) return;
+    this.running = true;
+    await this.startActiveTransport();
+  }
+
+  async stop(): Promise<void> {
+    this.running = false;
+    this.inputGate.resetPointers();
+    await this.stopActiveTransport();
+    if (this.adbClient) {
+      try {
+        await this.adbClient.close();
+      } catch {
+        // Ignore.
+      }
+      this.adbClient = null;
+    }
+  }
+
+  /** Send a user or agent control command through `InputGate`. */
+  async sendControl(command: ScreenControlCommand): Promise<{ ok: boolean; code?: string; message?: string }> {
+    const verdict = this.inputGate.admit(command);
+    if (!verdict.allowed) {
+      return { ok: false, code: verdict.code, message: verdict.message };
+    }
+    await this.dispatchControlToTransport(command);
+    // In snapshot mode, trigger an immediate fresh frame right after input.
+    if (this.adaptive.getState().profile.transport === "snapshot" && this.running) {
+      setTimeout(() => {
+        if (this.running) void this.captureAndEmitSnapshot();
+      }, 180);
+    }
+    return { ok: true };
+  }
+
+  private async restartTransport(): Promise<void> {
+    if (this.restarting || !this.running) return;
+    this.restarting = true;
+    try {
+      await this.stopActiveTransport();
+      if (this.running) {
+        await this.startActiveTransport();
+      }
+    } finally {
+      this.restarting = false;
+    }
+  }
+
+  private async startActiveTransport(): Promise<void> {
+    const state = this.adaptive.getState();
+    const hasServer = Boolean(this.scrcpyServerPath && existsSync(this.scrcpyServerPath));
+    if (state.profile.transport === "scrcpy" && hasServer) {
+      try {
+        await this.startScrcpy(state.profile);
+        return;
+      } catch (err) {
+        this.emit("status", {
+          level: "warn",
+          message: `Scrcpy 启动失败，自动切换为静态帧兜底：${err instanceof Error ? err.message : String(err)}`,
+        });
+        this.adaptive.recordTelemetry({ rttMs: state.lastRttMs ?? 999, scrcpyFailed: true });
+      }
+    } else if (state.profile.transport === "scrcpy" && !hasServer) {
+      this.emit("status", {
+        level: "info",
+        message: "未检测到 scrcpy-server.jar，已自动启用静态帧模式（可运行 pnpm fetch:scrcpy 获取 60fps 投屏组件）",
+      });
+    }
+    this.startSnapshotLoop(QUALITY_PROFILES.snapshot.snapshotIntervalMs ?? 800);
+  }
+
+  private async stopActiveTransport(): Promise<void> {
+    if (this.firstFrameTimer) {
+      clearTimeout(this.firstFrameTimer);
+      this.firstFrameTimer = null;
+    }
+    if (this.snapshotTimer) {
+      clearInterval(this.snapshotTimer);
+      this.snapshotTimer = null;
+    }
+    if (this.scrcpyClient) {
+      const client = this.scrcpyClient;
+      this.scrcpyClient = null;
+      try {
+        await client.close();
+      } catch {
+        // Ignore.
+      }
+    }
+  }
+
+  private async startScrcpy(profile: (typeof QUALITY_PROFILES)[keyof typeof QUALITY_PROFILES]): Promise<void> {
+    if (!this.scrcpyServerPath) throw new Error("Missing scrcpy-server.jar");
+    if (!this.adbClient) {
+      this.adbClient = await this.adbManager.createAdbClient(this.serial);
+    }
+
+    // Push server JAR over ADB sync
+    const nodeStream = createReadStream(this.scrcpyServerPath);
+    const webStream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        nodeStream.on("data", (chunk) => {
+          controller.enqueue(chunk instanceof Uint8Array ? chunk : new Uint8Array(Buffer.from(chunk)));
+        });
+        nodeStream.on("end", () => controller.close());
+        nodeStream.on("error", (err) => controller.error(err));
+      },
+      cancel() {
+        nodeStream.destroy();
+      },
+    });
+    await AdbScrcpyClient.pushServer(this.adbClient, webStream, REMOTE_SERVER_PATH);
+
+    const options = new AdbScrcpyOptions3_2({
+      video: true,
+      audio: false,
+      control: true,
+      maxSize: profile.maxSize,
+      videoBitRate: profile.bitRate,
+      maxFps: profile.maxFps,
+      displayId: this.displayId,
+      videoCodec: "h264",
+      tunnelForward: true,
+      sendDeviceMeta: false,
+      sendFrameMeta: true,
+      sendCodecMeta: true,
+      cleanup: true,
+    });
+
+    const client = await AdbScrcpyClient.start(this.adbClient, REMOTE_SERVER_PATH, options);
+    this.scrcpyClient = client;
+    this.gotVideoFrame = false;
+
+    // Virtual displays on some OEM ROMs refuse H.264 capture; auto-fallback after 3.5s without first frame.
+    this.firstFrameTimer = setTimeout(() => {
+      if (this.running && this.scrcpyClient === client && !this.gotVideoFrame) {
+        this.emit("status", {
+          level: "warn",
+          message: `显示屏 ${this.displayId} 在 3.5 秒内未返回视频帧，自动降级为静态帧预览`,
+        });
+        this.adaptive.recordTelemetry({ rttMs: this.adaptive.getState().lastRttMs ?? 150, scrcpyFailed: true });
+      }
+    }, 3500);
+    this.firstFrameTimer.unref?.();
+
+    const videoPromise = client.videoStream;
+    if (!videoPromise) throw new Error("Scrcpy video stream unavailable");
+
+    const video = await videoPromise;
+    this.videoWidth = video.width || this.videoWidth;
+    this.videoHeight = video.height || this.videoHeight;
+
+    void (async () => {
+      const reader = video.stream.getReader();
+      try {
+        while (this.running && this.scrcpyClient === client) {
+          const { done, value } = await reader.read();
+          if (done || !value) break;
+          this.gotVideoFrame = true;
+          if (this.firstFrameTimer) {
+            clearTimeout(this.firstFrameTimer);
+            this.firstFrameTimer = null;
+          }
+          if (value.type === "configuration") {
+            const pkt: VideoFramePacket = {
+              kind: "scrcpy-config",
+              codec: "h264",
+              width: this.videoWidth,
+              height: this.videoHeight,
+              displayId: this.displayId,
+              data: value.data,
+            };
+            this.emit("frame", pkt);
+          } else {
+            const pkt: VideoFramePacket = {
+              kind: "scrcpy-frame",
+              codec: "h264",
+              keyframe: Boolean(value.keyframe),
+              pts: value.pts ?? 0n,
+              displayId: this.displayId,
+              data: value.data,
+            };
+            this.emit("frame", pkt);
+          }
+        }
+      } catch (err) {
+        if (this.running && this.scrcpyClient === client) {
+          this.emit("status", {
+            level: "warn",
+            message: `Scrcpy 视频流中断：${err instanceof Error ? err.message : String(err)}`,
+          });
+          this.adaptive.recordTelemetry({ rttMs: this.adaptive.getState().lastRttMs ?? 300, scrcpyFailed: true });
+        }
+      } finally {
+        reader.releaseLock();
+      }
+    })();
+  }
+
+  private startSnapshotLoop(intervalMs: number): void {
+    void this.captureAndEmitSnapshot();
+    this.snapshotTimer = setInterval(() => {
+      if (this.running) void this.captureAndEmitSnapshot();
+    }, intervalMs);
+    this.snapshotTimer.unref?.();
+  }
+
+  private snapshotBusy = false;
+  private async captureAndEmitSnapshot(): Promise<void> {
+    if (this.snapshotBusy || !this.running) return;
+    this.snapshotBusy = true;
+    try {
+      const png = await this.adbManager.captureScreenshotPng(this.serial, this.displayId);
+      // Read PNG IHDR width/height from bytes 16..24
+      if (png.byteLength >= 24) {
+        const w = png.readUInt32BE(16);
+        const h = png.readUInt32BE(20);
+        if (w > 0 && h > 0) {
+          this.videoWidth = w;
+          this.videoHeight = h;
+        }
+      }
+      const pkt: VideoFramePacket = {
+        kind: "snapshot",
+        mimeType: "image/png",
+        width: this.videoWidth,
+        height: this.videoHeight,
+        displayId: this.displayId,
+        data: new Uint8Array(png.buffer, png.byteOffset, png.byteLength),
+      };
+      this.emit("frame", pkt);
+    } catch (err) {
+      this.emit("status", {
+        level: "warn",
+        message: `ADB 截屏失败 (display=${this.displayId})：${err instanceof Error ? err.message : String(err)}`,
+      });
+    } finally {
+      this.snapshotBusy = false;
+    }
+  }
+
+  private async dispatchControlToTransport(command: ScreenControlCommand): Promise<void> {
+    const controller = this.scrcpyClient?.controller;
+    if (command.type === "adb-action") {
+      await this.adbManager.runInputCommand(this.serial, command.action, command.params, this.displayId);
+      return;
+    }
+
+    if (controller) {
+      if (command.type === "touch-down" || command.type === "touch-move" || command.type === "touch-up") {
+        const action =
+          command.type === "touch-down"
+            ? AndroidMotionEventAction.Down
+            : command.type === "touch-move"
+              ? AndroidMotionEventAction.Move
+              : AndroidMotionEventAction.Up;
+        await controller.injectTouch({
+          action,
+          pointerId: BigInt(command.pointerId) || ScrcpyPointerId.Finger,
+          pointerX: Math.max(0, Math.round(command.x)),
+          pointerY: Math.max(0, Math.round(command.y)),
+          videoWidth: command.width || this.videoWidth,
+          videoHeight: command.height || this.videoHeight,
+          pressure: command.type === "touch-up" ? 0 : 1,
+          actionButton: AndroidMotionEventButton.Primary,
+          buttons: command.type === "touch-up" ? 0 : AndroidMotionEventButton.Primary,
+        });
+        return;
+      }
+      if (command.type === "scroll") {
+        await controller.injectScroll({
+          pointerX: Math.max(0, Math.round(command.x)),
+          pointerY: Math.max(0, Math.round(command.y)),
+          videoWidth: command.width || this.videoWidth,
+          videoHeight: command.height || this.videoHeight,
+          scrollX: Math.max(-1, Math.min(1, command.deltaX)),
+          scrollY: Math.max(-1, Math.min(1, command.deltaY)),
+          buttons: 0,
+        });
+        return;
+      }
+      if (command.type === "key") {
+        const keyCode = command.keyCode as AndroidKeyCode;
+        const metaState = (command.metaState ?? 0) as AndroidKeyEventMeta;
+        if (command.action === "down") {
+          await controller.injectKeyCode({
+            action: AndroidKeyEventAction.Down,
+            keyCode,
+            repeat: 0,
+            metaState,
+          });
+        } else if (command.action === "up") {
+          await controller.injectKeyCode({
+            action: AndroidKeyEventAction.Up,
+            keyCode,
+            repeat: 0,
+            metaState,
+          });
+        } else {
+          await controller.injectKeyCode({
+            action: AndroidKeyEventAction.Down,
+            keyCode,
+            repeat: 0,
+            metaState,
+          });
+          await controller.injectKeyCode({
+            action: AndroidKeyEventAction.Up,
+            keyCode,
+            repeat: 0,
+            metaState,
+          });
+        }
+        return;
+      }
+      if (command.type === "text") {
+        // Use clipboard+paste for non-ASCII (Chinese IME) since scrcpy injectText only supports ASCII.
+        if (/[^\x20-\x7e]/.test(command.text)) {
+          await controller.setClipboard({
+            sequence: BigInt(Date.now()),
+            paste: true,
+            content: command.text,
+          });
+        } else {
+          await controller.injectText(command.text);
+        }
+        return;
+      }
+      if (command.type === "clipboard-set") {
+        await controller.setClipboard({
+          sequence: BigInt(Date.now()),
+          paste: Boolean(command.paste),
+          content: command.text,
+        });
+        return;
+      }
+      if (command.type === "screen-power") {
+        await controller.setScreenPowerMode(
+          command.on ? AndroidScreenPowerMode.Normal : AndroidScreenPowerMode.Off
+        );
+        return;
+      }
+    }
+
+    // Snapshot / ADB fallback control path
+    if (command.type === "touch-up") {
+      await this.adbManager.runInputCommand(this.serial, "tap", { x: command.x, y: command.y }, this.displayId);
+    } else if (command.type === "key") {
+      await this.adbManager.runInputCommand(this.serial, "keyevent", { keyCode: command.keyCode }, this.displayId);
+    } else if (command.type === "text") {
+      await this.adbManager.runInputCommand(this.serial, "text", { text: command.text }, this.displayId);
+    } else if (command.type === "screen-power") {
+      await this.adbManager.runInputCommand(this.serial, "keyevent", { keyCode: "KEYCODE_POWER" }, this.displayId);
+    }
+  }
+}

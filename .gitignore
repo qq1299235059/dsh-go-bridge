@@ -1,0 +1,22 @@
+# Dependencies
+node_modules/
+
+# Build outputs (note: phone plugin source lives in packages/dsh-plugin-go-bridge-phone/lib/)
+packages/bridge-core/dist/
+packages/dsh-plugin-go-bridge-pc/lib/
+packages/dsh-plugin-go-bridge-pc/resources/phone-plugin/*.tgz
+packages/dsh-plugin-go-bridge-pc/resources/scrcpy/*.jar
+dist-plugins/
+*.tgz
+*.tsbuildinfo
+
+# Logs & OS artifacts
+*.log
+npm-debug.log*
+pnpm-debug.log*
+.DS_Store
+Thumbs.db
+
+# Local env / secrets
+.env
+.env.*

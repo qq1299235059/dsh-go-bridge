@@ -1,0 +1,33 @@
+{
+  "name": "@dsh-go-bridge/core",
+  "version": "0.1.0",
+  "description": "Shared ADB, token vault, adaptive scrcpy/snapshot streaming, and zero-flicker InputGate core for DSH Go Bridge.",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "node --test test/*.test.mjs"
+  },
+  "dependencies": {
+    "@yume-chan/adb": "^2.3.0",
+    "@yume-chan/adb-scrcpy": "^2.3.0",
+    "@yume-chan/adb-server-node-tcp": "^2.3.0",
+    "@yume-chan/scrcpy": "^2.3.0",
+    "@yume-chan/stream-extra": "^2.3.0",
+    "ws": "^8.18.3"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "@types/ws": "^8.18.1",
+    "typescript": "^5.8.3"
+  },
+  "license": "MIT"
+}

@@ -1,0 +1,17 @@
+{
+  "name": "dsh-go-bridge-monorepo",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Bidirectional DSH Go bridge plugins: phone-side dsh-Go bridge + PC-side dsh/dsh web controller with adaptive ADB/scrcpy screen streaming and dual API endpoint modes.",
+  "type": "module",
+  "scripts": {
+    "build": "pnpm --filter @dsh-go-bridge/core build && pnpm --filter dsh-plugin-go-bridge-pc build",
+    "typecheck": "pnpm --filter @dsh-go-bridge/core typecheck && pnpm --filter dsh-plugin-go-bridge-pc typecheck",
+    "test": "pnpm --filter @dsh-go-bridge/core test && pnpm --filter dsh-plugin-go-bridge-phone test && pnpm --filter dsh-plugin-go-bridge-pc test",
+    "pack:plugins": "node scripts/pack-plugins.mjs",
+    "fetch:scrcpy": "node scripts/fetch-scrcpy-server.mjs"
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  }
+}
