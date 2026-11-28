@@ -1,5 +1,5 @@
 import type { PhoneToolDefinition, ToolScopeMode } from "@dsh-go-bridge/core";
-import { RemoteToolRegistrar, type BridgeToolHost } from "./remote-tool-registrar.js";
+import { ReliableToolBus, type BridgeToolHost } from "./reliable-tool-bus.js";
 
 export const name = "dsh-go-preset-tools";
 
@@ -49,15 +49,18 @@ function disposeHandle(handle: unknown): void {
 }
 
 /**
- * Mounts DSH Go phone tools and dynamic `phone-only` <-> `collaborate` PC tool
- * overlays STRICTLY inside the `preset-dsh-go` Cordis scope.
+ * Mounts DSH Go phone tools (`ReliableToolBus`) and dynamic `phone-only` <-> `collaborate`
+ * PC tool overlays STRICTLY inside the `preset-dsh-go` Cordis scope.
+ *
+ * Crucially: NEVER clears dynamic tools during transient `connecting` / reconnect windows
+ * so the Agent never hits `tool_not_found`. Tools are only cleared on `unpaired` / `revoked`.
  */
 export function mountPresetToolsForController(
   ctx: PresetPluginContext,
   controller: PresetBridgeControllerLike
-): { registrar: RemoteToolRegistrar; syncNow: () => Promise<void>; dispose: () => void } {
+): { registrar: ReliableToolBus; toolBus: ReliableToolBus; syncNow: () => Promise<void>; dispose: () => void } {
   const toolOpts = controller.getToolOptions?.() ?? { prefix: "dshgo__" };
-  const registrar = new RemoteToolRegistrar(ctx, controller, toolOpts);
+  const toolBus = new ReliableToolBus(ctx, controller, toolOpts);
 
   let disposed = false;
   let lastToolSig = "";
@@ -94,17 +97,43 @@ export function mountPresetToolsForController(
 
   const syncPhoneTools = () => {
     if (disposed) return;
-    const authorized = controller.isAuthorized();
-    const tools = authorized ? controller.getPhoneTools() : [];
-    const sig = `${authorized ? "1" : "0"}:${tools.map((t) => `${t.name}:${t.description}`).join("|")}`;
-    const promptKey = `${controller.getToolScope()}:${controller.getControlMode()}`;
+    const supState = controller.getSupervisorState();
+    const promptKey = `${supState}:${controller.getToolScope()}:${controller.getControlMode()}`;
+
+    // Explicit unpair or revocation -> uninstall dynamic tools
+    if (supState === "unpaired" || supState === "revoked") {
+      if (lastToolSig !== "CLEARED") {
+        lastToolSig = "CLEARED";
+        toolBus.clearDynamicTools();
+        emitToolsChange();
+      }
+      if (promptKey !== lastPromptKey) {
+        lastPromptKey = promptKey;
+        toolBus.refreshSystemPrompt();
+      }
+      return;
+    }
+
+    // Transient reconnect (`connecting`) -> retain already-mounted tool handles!
+    if (supState === "connecting") {
+      if (promptKey !== lastPromptKey) {
+        lastPromptKey = promptKey;
+        toolBus.refreshSystemPrompt();
+      }
+      return;
+    }
+
+    // `ready` -> sync when tool catalog changes
+    const tools = controller.getPhoneTools();
+    const sig = `READY:${tools.map((t) => `${t.name}:${t.description}`).join("|")}`;
     if (sig !== lastToolSig) {
       lastToolSig = sig;
       lastPromptKey = promptKey;
-      registrar.syncPhoneTools(tools, authorized);
+      toolBus.syncPhoneTools(tools);
+      emitToolsChange();
     } else if (promptKey !== lastPromptKey) {
       lastPromptKey = promptKey;
-      registrar.refreshSystemPrompt();
+      toolBus.refreshSystemPrompt();
     }
   };
 
@@ -120,7 +149,6 @@ export function mountPresetToolsForController(
       return;
     }
 
-    // desired === "collaborate"
     mountedScope = "collaborate";
     const loader = (ctx.loader ?? ctx.get?.("loader")) as { import?: (name: string) => Promise<unknown> } | undefined;
     if (!loader || typeof loader.import !== "function" || typeof ctx.plugin !== "function") {
@@ -170,7 +198,7 @@ export function mountPresetToolsForController(
     void enqueueSync();
   };
 
-  registrar.attach(() => {
+  toolBus.attach(() => {
     lastToolSig = "";
     void enqueueSync();
   });
@@ -187,11 +215,11 @@ export function mountPresetToolsForController(
     controller.off("tools-updated", onSyncEvent);
     controller.off("state", onSyncEvent);
     disposeCollaboration();
-    registrar.dispose();
+    toolBus.dispose();
   };
 
-  ctx.effect?.(() => dispose, "dsh-go-preset-tools: scoped registrar");
-  return { registrar, syncNow: enqueueSync, dispose };
+  ctx.effect?.(() => dispose, "dsh-go-preset-tools: scoped tool bus");
+  return { registrar: toolBus, toolBus, syncNow: enqueueSync, dispose };
 }
 
 export function apply(ctx: PresetPluginContext) {

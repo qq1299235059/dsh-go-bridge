@@ -34,8 +34,8 @@ export function defaultAuthStorePath() {
 }
 
 /**
- * Manages the phone's stable `bridgeInstanceId`, strict single-use one-time pairing codes,
- * and revocable persistent client auth tokens (stored as SHA-256 hashes only, mode 0600).
+ * Manages the phone's stable `bridgeInstanceId`, trusted loopback ADB pairing,
+ * optional one-time pairing codes, and revocable persistent client tokens (SHA-256 hashed, mode 0600).
  */
 export class PhoneAuthStore {
   constructor(options = {}) {
@@ -46,7 +46,6 @@ export class PhoneAuthStore {
     this.onRevoke = typeof options.onRevoke === "function" ? options.onRevoke : null;
 
     this.state = this.loadOrInit();
-    /** Ephemeral in-memory one-time pairing code (never written to disk or stdout). */
     this.activePairing = null;
     this.failedAttempts = 0;
     this.lockedUntil = 0;
@@ -102,7 +101,6 @@ export class PhoneAuthStore {
     }
   }
 
-  /** Generate a fresh strict single-use 8-char pairing code. */
   generatePairingCode(now = Date.now(), ttlMs = CODE_TTL_MS) {
     let chars = "";
     for (let i = 0; i < 8; i++) {
@@ -129,10 +127,35 @@ export class PhoneAuthStore {
     return { ...this.activePairing };
   }
 
-  /**
-   * Atomically validate and consume the one-time pairing code.
-   * On success, destroys the code immediately and persists a hashed reusable auth token.
-   */
+  issueClientToken(meta = {}, now = Date.now()) {
+    const clientId = `pc_${randomBytes(6).toString("hex")}`;
+    const clientToken = `dshgb_v1_${encodeBase64Url(randomBytes(32))}`;
+    const tokenHash = sha256Hex(clientToken);
+    const expiresAt = this.tokenTtlDays > 0 ? now + this.tokenTtlDays * 24 * 60 * 60 * 1000 : null;
+    const record = {
+      clientId,
+      clientName: String(meta.clientName || "PC DSH").trim().slice(0, 64) || "PC DSH",
+      platform: String(meta.platform || "unknown").trim().slice(0, 32) || "unknown",
+      tokenHash,
+      createdAt: now,
+      expiresAt,
+      lastUsedAt: now,
+      lastTransport: String(meta.transport || "adb").slice(0, 32),
+    };
+    this.state.clients.push(record);
+    this.persist();
+    this.onChange?.();
+
+    return {
+      bridgeInstanceId: this.state.bridgeInstanceId,
+      deviceName: this.state.deviceName,
+      clientId,
+      clientToken,
+      createdAt: now,
+      expiresAt,
+    };
+  }
+
   consumePairingCode(rawCode, meta = {}, now = Date.now()) {
     if (now < this.lockedUntil) {
       const waitSec = Math.ceil((this.lockedUntil - now) / 1000);
@@ -159,42 +182,15 @@ export class PhoneAuthStore {
       };
     }
 
-    // Strict single-use consumption: destroy pairing code before issuing token.
     this.activePairing = null;
     this.failedAttempts = 0;
 
-    const clientId = `pc_${randomBytes(6).toString("hex")}`;
-    const clientToken = `dshgb_v1_${encodeBase64Url(randomBytes(32))}`;
-    const tokenHash = sha256Hex(clientToken);
-    const expiresAt = this.tokenTtlDays > 0 ? now + this.tokenTtlDays * 24 * 60 * 60 * 1000 : null;
-    const record = {
-      clientId,
-      clientName: String(meta.clientName || "PC DSH").trim().slice(0, 64) || "PC DSH",
-      platform: String(meta.platform || "unknown").trim().slice(0, 32) || "unknown",
-      tokenHash,
-      createdAt: now,
-      expiresAt,
-      lastUsedAt: now,
-      lastTransport: String(meta.transport || "adb").slice(0, 32),
-    };
-    this.state.clients.push(record);
-    this.persist();
-    this.onChange?.();
-
     return {
       ok: true,
-      result: {
-        bridgeInstanceId: this.state.bridgeInstanceId,
-        deviceName: this.state.deviceName,
-        clientId,
-        clientToken,
-        createdAt: now,
-        expiresAt,
-      },
+      result: this.issueClientToken(meta, now),
     };
   }
 
-  /** Verify a persistent Bearer token; updates `lastUsedAt` and rejects expired/revoked tokens. */
   verifyToken(rawToken, now = Date.now()) {
     if (typeof rawToken !== "string" || !rawToken.startsWith("dshgb_v1_")) return null;
     const candidateHash = sha256Hex(rawToken);
@@ -210,7 +206,6 @@ export class PhoneAuthStore {
       this.revokeClient(matched.clientId);
       return null;
     }
-    // Debounce disk writes for lastUsedAt (at most once per 30s)
     if (now - (matched.lastUsedAt || 0) >= 30_000) {
       matched.lastUsedAt = now;
       this.persist();

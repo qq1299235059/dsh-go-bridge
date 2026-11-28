@@ -1,10 +1,11 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import http from "node:http";
-import { enableWirelessAdbViaShizuku, runAdbShizukuSelfCheck } from "./adb-shizuku-check.js";
+import { runDeviceSelfCheck } from "./adb-shizuku-check.js";
 import { resolveDshCookieSecret, signDshSessionCookie } from "./dsh-cookie.js";
 
 const WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
-const MAX_BODY_BYTES = 2 * 1024 * 1024;
+/** Raised from 2MB to 16MB to handle high-resolution screenshots and multimodal tool payloads cleanly. */
+export const MAX_BODY_BYTES = 16 * 1024 * 1024;
 
 function isLoopbackAddr(addr) {
   return addr === "127.0.0.1" || addr === "::1" || addr === "::ffff:127.0.0.1";
@@ -21,6 +22,18 @@ function sendJson(res, status, data) {
   res.end(body);
 }
 
+function sendError(res, status, code, message, { retryable = false, hint } = {}) {
+  return sendJson(res, status, {
+    ok: false,
+    error: {
+      code,
+      message,
+      retryable,
+      ...(hint ? { hint } : {}),
+    },
+  });
+}
+
 function readJsonBody(req, limit = MAX_BODY_BYTES) {
   return new Promise((resolve, reject) => {
     const chunks = [];
@@ -29,7 +42,7 @@ function readJsonBody(req, limit = MAX_BODY_BYTES) {
       size += c.length;
       if (size > limit) {
         req.destroy();
-        reject(Object.assign(new Error("Request body too large"), { status: 413, code: "too_large" }));
+        reject(Object.assign(new Error("Request body too large"), { status: 413, code: "too_large", retryable: false }));
         return;
       }
       chunks.push(c);
@@ -40,7 +53,7 @@ function readJsonBody(req, limit = MAX_BODY_BYTES) {
       try {
         resolve(JSON.parse(raw));
       } catch {
-        reject(Object.assign(new Error("Invalid JSON body"), { status: 400, code: "bad_json" }));
+        reject(Object.assign(new Error("Invalid JSON body"), { status: 400, code: "bad_json", retryable: false }));
       }
     });
     req.on("error", reject);
@@ -55,7 +68,6 @@ function extractBearer(req) {
   return null;
 }
 
-/** Minimal RFC 6455 server text frame encoder (no external `ws` dependency on phone). */
 function encodeWsFrame(opcode, payloadBuf) {
   const len = payloadBuf.byteLength;
   let header;
@@ -79,16 +91,6 @@ export function sendWsText(socket, obj) {
   if (socket.destroyed || !socket.writable) return;
   try {
     socket.write(encodeWsFrame(0x1, Buffer.from(JSON.stringify(obj), "utf8")));
-  } catch {
-    // Ignore write failure on closing socket.
-  }
-}
-
-export function sendWsBinary(socket, buf) {
-  if (socket.destroyed || !socket.writable) return;
-  try {
-    const payload = Buffer.isBuffer(buf) ? buf : Buffer.from(buf);
-    socket.write(encodeWsFrame(0x2, payload));
   } catch {
     // Ignore write failure on closing socket.
   }
@@ -157,9 +159,11 @@ function attachWsReader(socket, onMessage, onClose) {
 }
 
 /**
- * Authenticated HTTP + WebSocket bridge server inside phone `dsh-Go`.
- * Defaults to `0.0.0.0` with strict Bearer token auth on all non-health/pair routes,
- * or `127.0.0.1` for strictly loopback-only binding.
+ * v2 Phone Bridge Server inside `dsh-Go`:
+ * - Strictly listens on `127.0.0.1:3089` by default (accessed by PC exclusively through `adb forward`).
+ * - 16MB request body limit to prevent `413` on large screenshots/tool payloads.
+ * - Supports loopback-only `/bridge/v1/local-pair` for trusted one-click ADB pairing.
+ * - Zero `rish` / Shizuku screen-streaming endpoints.
  */
 export class PhoneBridgeServer {
   constructor({
@@ -167,11 +171,11 @@ export class PhoneBridgeServer {
     authStore,
     toolProxy,
     proxyHook,
-    screenStreamer = null,
-    bindHost = "0.0.0.0",
-    pluginVersion = "0.1.0",
+    bindHost = "127.0.0.1",
+    pluginVersion = "0.2.0",
     preferredPort = 3089,
     allowProxyFallback = true,
+    allowLocalPair = true,
     getDshOrigin,
     onStateChange,
   }) {
@@ -179,11 +183,11 @@ export class PhoneBridgeServer {
     this.authStore = authStore;
     this.toolProxy = toolProxy;
     this.proxyHook = proxyHook;
-    this.screenStreamer = screenStreamer;
-    this.bindHost = typeof bindHost === "string" && bindHost.trim() ? bindHost.trim() : "0.0.0.0";
+    this.bindHost = typeof bindHost === "string" && bindHost.trim() ? bindHost.trim() : "127.0.0.1";
     this.pluginVersion = pluginVersion;
     this.preferredPort = preferredPort;
     this.allowProxyFallback = allowProxyFallback;
+    this.allowLocalPair = allowLocalPair;
     this.getDshOrigin = getDshOrigin;
     this.onStateChange = onStateChange;
 
@@ -191,11 +195,8 @@ export class PhoneBridgeServer {
     this.port = null;
     this.lastSelfCheck = null;
     this.selfCheckPromise = null;
-    /** clientId -> Set<net.Socket> for instant revocation disconnect */
+    /** clientId -> Set<net.Socket> */
     this.clientSockets = new Map();
-    /** Active screen stream WebSocket clients */
-    this.screenSockets = new Set();
-    this.screenEventsBound = false;
     /** proxyToken -> { clientId, expiresAt } */
     this.proxyTokens = new Map();
   }
@@ -222,7 +223,7 @@ export class PhoneBridgeServer {
   async refreshSelfCheck() {
     if (this.selfCheckPromise) return this.selfCheckPromise;
     this.selfCheckPromise = (async () => {
-      this.lastSelfCheck = await runAdbShizukuSelfCheck({
+      this.lastSelfCheck = await runDeviceSelfCheck({
         dshPort: this.getDshPort(),
         bridgePort: this.port ?? this.preferredPort,
       });
@@ -256,7 +257,6 @@ export class PhoneBridgeServer {
     }
   }
 
-  /** Immediately kick every active socket and proxy grant belonging to revoked client(s). */
   kickClients(clientIds) {
     const idSet = new Set(clientIds);
     for (const [token, grant] of this.proxyTokens.entries()) {
@@ -266,14 +266,10 @@ export class PhoneBridgeServer {
       const socks = this.clientSockets.get(cid);
       if (!socks) continue;
       for (const sock of [...socks]) {
-        this.screenSockets.delete(sock);
         sendWsText(sock, { type: "token_revoked", reason: "revoked_by_phone" });
         closeWsWithCode(sock, 4401, "Authorization revoked");
       }
       this.clientSockets.delete(cid);
-    }
-    if (this.screenSockets.size === 0 && this.screenStreamer) {
-      void this.screenStreamer.stop();
     }
     this.onStateChange?.();
   }
@@ -287,7 +283,6 @@ export class PhoneBridgeServer {
       this.handleUpgrade(req, socket, head);
     });
 
-    // Bind strictly to 127.0.0.1; retry port..port+10 on conflict (or ephemeral if preferredPort === 0).
     const candidates =
       this.preferredPort === 0
         ? [0]
@@ -327,15 +322,7 @@ export class PhoneBridgeServer {
       for (const sock of socks) closeWsWithCode(sock, 1001, "Bridge stopping");
     }
     this.clientSockets.clear();
-    this.screenSockets.clear();
     this.proxyTokens.clear();
-    if (this.screenStreamer) {
-      try {
-        await this.screenStreamer.stop();
-      } catch {
-        // Ignore.
-      }
-    }
     if (!this.server) return;
     const srv = this.server;
     this.server = null;
@@ -347,8 +334,8 @@ export class PhoneBridgeServer {
     const token = extractBearer(req);
     const client = this.authStore.verifyToken(token);
     if (!client) {
-      sendJson(res, 401, {
-        error: { code: "token_invalid_or_revoked", message: "授权令牌无效、已过期或已在手机端撤销，请重新配对" },
+      sendError(res, 401, "token_invalid_or_revoked", "授权令牌无效、已过期或已在手机端撤销，请重新配对", {
+        retryable: false,
       });
       return null;
     }
@@ -357,14 +344,14 @@ export class PhoneBridgeServer {
 
   async handleHttp(req, res) {
     if (isLoopbackAddr(this.bindHost) && !isLoopbackAddr(req.socket?.remoteAddress)) {
-      return sendJson(res, 403, { error: { code: "loopback_only", message: "Bridge accepts loopback connections only" } });
+      return sendError(res, 403, "loopback_only", "Bridge accepts loopback connections only", { retryable: false });
     }
 
     const url = new URL(req.url || "/", `http://127.0.0.1:${this.port || 3089}`);
     const path = url.pathname;
 
     try {
-      // 1. Unauthenticated discovery health (no secrets; auto-refreshes stale selfCheck > 30s)
+      // 1. Unauthenticated discovery health
       if (path === "/bridge/v1/health" && req.method === "GET") {
         const forceRefresh = url.searchParams.get("refresh") === "1";
         await this.ensureFreshSelfCheck(forceRefresh ? 0 : 30_000);
@@ -373,7 +360,7 @@ export class PhoneBridgeServer {
         if (secret) authModes.push("direct-cookie");
         if (this.allowProxyFallback) authModes.push("proxy");
         return sendJson(res, 200, {
-          v: 1,
+          v: 2,
           ok: true,
           bridgeInstanceId: this.authStore.bridgeInstanceId,
           deviceName: this.authStore.state.deviceName,
@@ -386,12 +373,33 @@ export class PhoneBridgeServer {
           pairingActive: Boolean(this.authStore.getActivePairing()),
           pairedClientsCount: this.authStore.state.clients.length,
           exposedToolsCount: this.toolProxy.listDefinitions().length,
-          shizukuStreamReady: Boolean(this.lastSelfCheck?.shizukuStreamReady),
           selfCheck: this.lastSelfCheck,
         });
       }
 
-      // 2. Strict one-time pairing code exchange
+      // 2. Trusted loopback ADB one-click pairing (requires loopback origin + explicit trustConfirmed)
+      if (path === "/bridge/v1/local-pair" && req.method === "POST") {
+        if (!isLoopbackAddr(req.socket?.remoteAddress)) {
+          return sendError(res, 403, "loopback_only", "local-pair 仅允许通过本机 ADB 隧道调用", { retryable: false });
+        }
+        if (!this.allowLocalPair) {
+          return sendError(res, 403, "local_pair_disabled", "手机端已禁用一键配对，请使用 8 位配对码", { retryable: false });
+        }
+        const body = await readJsonBody(req);
+        if (body.trustConfirmed !== true) {
+          return sendError(res, 400, "trust_confirmation_required", "需要用户确认信任此设备 (trustConfirmed: true)", {
+            retryable: false,
+          });
+        }
+        const result = this.authStore.issueClientToken({
+          clientName: body.clientName || "PC DSH",
+          platform: body.platform || "unknown",
+          transport: body.transport || "adb-usb",
+        });
+        return sendJson(res, 200, result);
+      }
+
+      // 3. Legacy/fallback 8-char one-time pairing code exchange
       if (path === "/bridge/v1/pair" && req.method === "POST") {
         const body = await readJsonBody(req);
         const outcome = this.authStore.consumePairingCode(body.code, {
@@ -400,12 +408,12 @@ export class PhoneBridgeServer {
           transport: body.transport || "adb",
         });
         if (!outcome.ok) {
-          return sendJson(res, outcome.status, { error: { code: outcome.code, message: outcome.message } });
+          return sendError(res, outcome.status, outcome.code, outcome.message, { retryable: false });
         }
         return sendJson(res, 200, outcome.result);
       }
 
-      // 3. Optional loopback proxy fallback route
+      // 4. Optional loopback proxy fallback route
       if (path.startsWith("/proxy/")) {
         return await this.handleProxyHttp(req, res, url);
       }
@@ -419,19 +427,13 @@ export class PhoneBridgeServer {
         return sendJson(res, 200, { ok: true, selfCheck });
       }
 
-      if (path === "/bridge/v1/shizuku/enable-tcpip" && req.method === "POST") {
-        const body = await readJsonBody(req);
-        const result = await enableWirelessAdbViaShizuku(body.port ?? 5555);
-        await this.refreshSelfCheck();
-        return sendJson(res, result.ok ? 200 : 400, result);
-      }
-
       if (path === "/bridge/v1/session" && req.method === "POST") {
         const body = await readJsonBody(req);
         const dshPort = this.getDshPort();
-        const authority = typeof body.authority === "string" && body.authority.trim()
-          ? body.authority.trim()
-          : `127.0.0.1:${dshPort || 3080}`;
+        const authority =
+          typeof body.authority === "string" && body.authority.trim()
+            ? body.authority.trim()
+            : `127.0.0.1:${dshPort || 3080}`;
 
         const secret = await resolveDshCookieSecret(this.ctx);
         if (secret && dshPort) {
@@ -454,7 +456,7 @@ export class PhoneBridgeServer {
             expiresAt,
           });
         }
-        return sendJson(res, 503, { error: { code: "dsh_unavailable", message: "手机端 dsh web 尚未就绪" } });
+        return sendError(res, 503, "dsh_unavailable", "手机端 dsh web 尚未就绪", { retryable: true });
       }
 
       if (path === "/bridge/v1/tools" && req.method === "GET") {
@@ -484,7 +486,6 @@ export class PhoneBridgeServer {
         return sendJson(res, ok ? 200 : 404, { ok });
       }
 
-      // Phone-endpoint DSH session routes
       if (path === "/bridge/v1/dsh/sessions" && req.method === "GET") {
         const sessions = await this.listPhoneDshSessions();
         return sendJson(res, 200, { sessions });
@@ -502,62 +503,6 @@ export class PhoneBridgeServer {
         return sendJson(res, 200, out);
       }
 
-      // Zero-PC-ADB Shizuku / dsh-Go screen & control routes
-      if (path === "/bridge/v1/screen/snapshot" && req.method === "GET") {
-        if (!this.screenStreamer) {
-          return sendJson(res, 503, {
-            error: {
-              code: "screen_unavailable",
-              message: "Screen streamer unavailable",
-              shizukuStatus: this.lastSelfCheck?.shizukuStatus ?? "unavailable",
-            },
-          });
-        }
-        const displayId = Number(url.searchParams.get("displayId") ?? 0) || 0;
-        const fresh = url.searchParams.get("fresh") === "1";
-        const timeoutRaw = url.searchParams.get("timeoutMs");
-        const timeoutMs = timeoutRaw !== null ? Number(timeoutRaw) : undefined;
-        const shot = await this.screenStreamer.captureSnapshot(displayId, {
-          fresh,
-          ...(Number.isFinite(timeoutMs) ? { timeoutMs } : {}),
-        });
-        if (!shot || !Buffer.isBuffer(shot.buffer) || shot.buffer.byteLength === 0) {
-          return sendJson(res, 502, {
-            error: {
-              code: "snapshot_empty",
-              message: "截屏源未返回有效图像数据",
-              transport: this.screenStreamer.transport,
-              shizukuStatus: this.lastSelfCheck?.shizukuStatus ?? "unavailable",
-            },
-          });
-        }
-        res.writeHead(200, {
-          "content-type": shot.mimeType || "image/png",
-          "cache-control": "no-store",
-          "x-content-type-options": "nosniff",
-          "x-dsh-screen-width": String(shot.width || 0),
-          "x-dsh-screen-height": String(shot.height || 0),
-          "x-dsh-screen-transport": String(shot.transport || this.screenStreamer.transport),
-          "content-length": shot.buffer.byteLength,
-        });
-        res.end(shot.buffer);
-        return;
-      }
-
-      if (path === "/bridge/v1/screen/control" && req.method === "POST") {
-        if (!this.screenStreamer) {
-          return sendJson(res, 503, { error: { code: "screen_unavailable", message: "Screen streamer unavailable" } });
-        }
-        const body = await readJsonBody(req);
-        const cmd = body && typeof body.command === "object" && body.command !== null ? body.command : body;
-        const result = await this.screenStreamer.sendControl(cmd);
-        if (result?.ok !== false && cmd?.type !== "touch-down" && cmd?.type !== "touch-move") {
-          this.screenStreamer.triggerPostControlRefresh?.();
-        }
-        return sendJson(res, 200, { ok: result?.ok !== false, ...result });
-      }
-
-      // Phone native LLM discovery & streaming routes
       if (path === "/bridge/v1/llm/models" && req.method === "GET") {
         const models = await this.listPhoneLlmModels();
         return sendJson(res, 200, { models });
@@ -569,28 +514,13 @@ export class PhoneBridgeServer {
         return;
       }
 
-      return sendJson(res, 404, { error: { code: "not_found", message: `Unknown route: ${path}` } });
+      return sendError(res, 404, "not_found", `Unknown route: ${path}`, { retryable: false });
     } catch (err) {
       const status = typeof err?.status === "number" ? err.status : 500;
       const code = typeof err?.code === "string" ? err.code : "internal_error";
-      return sendJson(res, status, { error: { code, message: err instanceof Error ? err.message : String(err) } });
+      const retryable = typeof err?.retryable === "boolean" ? err.retryable : status >= 500;
+      return sendError(res, status, code, err instanceof Error ? err.message : String(err), { retryable });
     }
-  }
-
-  bindScreenStreamerEvents() {
-    if (this.screenEventsBound || !this.screenStreamer) return;
-    this.screenEventsBound = true;
-    this.screenStreamer.on("frame", (buf) => {
-      for (const sock of this.screenSockets) {
-        sendWsBinary(sock, buf);
-      }
-    });
-    this.screenStreamer.on("status", (status) => {
-      const msg = { type: "screen_status", ...status };
-      for (const sock of this.screenSockets) {
-        sendWsText(sock, msg);
-      }
-    });
   }
 
   handleUpgrade(req, socket, head) {
@@ -659,110 +589,6 @@ export class PhoneBridgeServer {
       return;
     }
 
-    if (url.pathname === "/bridge/v1/screen/stream") {
-      const token = extractBearer(req) || url.searchParams.get("token");
-      const client = this.authStore.verifyToken(token);
-      if (!client) {
-        socket.end("HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n");
-        return;
-      }
-      const key = req.headers["sec-websocket-key"];
-      if (typeof key !== "string") {
-        socket.end("HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n");
-        return;
-      }
-      const accept = createHash("sha1").update(key + WS_GUID).digest("base64");
-      socket.write(
-        "HTTP/1.1 101 Switching Protocols\r\n" +
-          "Upgrade: websocket\r\n" +
-          "Connection: Upgrade\r\n" +
-          `Sec-WebSocket-Accept: ${accept}\r\n\r\n`
-      );
-
-      let set = this.clientSockets.get(client.clientId);
-      if (!set) {
-        set = new Set();
-        this.clientSockets.set(client.clientId, set);
-      }
-      set.add(socket);
-      this.screenSockets.add(socket);
-      this.onStateChange?.();
-
-      const cleanup = () => {
-        this.screenSockets.delete(socket);
-        const s = this.clientSockets.get(client.clientId);
-        if (s) {
-          s.delete(socket);
-          if (s.size === 0) this.clientSockets.delete(client.clientId);
-        }
-        if (this.screenSockets.size === 0 && this.screenStreamer) {
-          void this.screenStreamer.stop();
-        }
-        this.onStateChange?.();
-      };
-
-      if (!this.screenStreamer) {
-        sendWsText(socket, { type: "error", code: "screen_unavailable", message: "Screen streamer unavailable" });
-        attachWsReader(socket, () => {}, cleanup);
-        return;
-      }
-
-      this.bindScreenStreamerEvents();
-      const quality = url.searchParams.get("quality");
-      const displayIdRaw = url.searchParams.get("displayId");
-      const displayId = displayIdRaw !== null ? Number(displayIdRaw) : undefined;
-
-      void (async () => {
-        try {
-          if (quality) await this.screenStreamer.setQuality(quality);
-          if (Number.isInteger(displayId) && displayId >= 0) await this.screenStreamer.setDisplay(displayId);
-          if (!this.screenStreamer.running) {
-            await this.screenStreamer.start();
-          } else {
-            if (this.screenStreamer.lastConfigFrame) {
-              sendWsBinary(socket, this.screenStreamer.lastConfigFrame);
-            } else if (this.screenStreamer.lastSnapshot?.binaryFrame) {
-              sendWsBinary(socket, this.screenStreamer.lastSnapshot.binaryFrame);
-            }
-            sendWsText(socket, { type: "screen_status", ...this.screenStreamer.getStatus() });
-          }
-        } catch (err) {
-          sendWsText(socket, {
-            type: "error",
-            message: err instanceof Error ? err.message : String(err),
-          });
-        }
-      })();
-
-      attachWsReader(
-        socket,
-        (text) => {
-          try {
-            const msg = JSON.parse(text);
-            if (!msg || typeof msg !== "object") return;
-            if (msg.type === "ping") {
-              sendWsText(socket, { type: "pong", t: Date.now() });
-            } else if (msg.type === "quality") {
-              void this.screenStreamer?.setQuality(msg.preset || msg.quality || "balanced");
-            } else if (msg.type === "display") {
-              void this.screenStreamer?.setDisplay(Number(msg.displayId ?? 0));
-            } else if (msg.type === "control") {
-              const cmd = msg.command || msg.cmd || msg;
-              void this.screenStreamer?.sendControl(cmd).then((r) => {
-                if (r?.ok !== false && cmd?.type !== "touch-down" && cmd?.type !== "touch-move") {
-                  this.screenStreamer?.triggerPostControlRefresh?.();
-                }
-              });
-            }
-          } catch {
-            // Ignore malformed client control frames.
-          }
-        },
-        cleanup
-      );
-      return;
-    }
-
     if (url.pathname.startsWith("/proxy/") && this.allowProxyFallback) {
       void this.handleProxyUpgrade(req, socket, head, url);
       return;
@@ -790,10 +616,10 @@ export class PhoneBridgeServer {
   async handleProxyHttp(req, res, url) {
     const grant = this.verifyProxyToken(req, url);
     if (!grant) {
-      return sendJson(res, 401, { error: { code: "proxy_unauthorized", message: "Invalid or revoked proxy session" } });
+      return sendError(res, 401, "proxy_unauthorized", "Invalid or revoked proxy session");
     }
     const origin = this.getDshOrigin?.();
-    if (!origin) return sendJson(res, 503, { error: { code: "dsh_unavailable", message: "DSH origin unavailable" } });
+    if (!origin) return sendError(res, 503, "dsh_unavailable", "DSH origin unavailable", { retryable: true });
     const targetUrl = new URL(origin);
     const upstreamPath = url.pathname.slice("/proxy".length) + url.search;
     const headers = { ...req.headers, host: targetUrl.host };
@@ -815,7 +641,7 @@ export class PhoneBridgeServer {
       }
     );
     upReq.on("error", (err) => {
-      if (!res.headersSent) sendJson(res, 502, { error: { code: "proxy_error", message: err.message } });
+      if (!res.headersSent) sendError(res, 502, "proxy_error", err.message, { retryable: true });
     });
     req.pipe(upReq);
   }
@@ -865,7 +691,7 @@ export class PhoneBridgeServer {
 
   async callLocalDshRpc(endpoint, args = []) {
     const origin = this.getDshOrigin?.();
-    if (!origin) throw Object.assign(new Error("DSH Web server not ready"), { status: 503, code: "dsh_unavailable" });
+    if (!origin) throw Object.assign(new Error("DSH Web server not ready"), { status: 503, code: "dsh_unavailable", retryable: true });
     const targetUrl = new URL(origin);
     const secret = await resolveDshCookieSecret(this.ctx);
     const headers = {
@@ -1045,7 +871,7 @@ export class PhoneBridgeServer {
         }
       }
     } catch {
-      // Fallback to phone-default below.
+      // Fallback below.
     }
 
     if (!seenIds.has("phone-default")) {
@@ -1113,11 +939,8 @@ export class PhoneBridgeServer {
     const onClose = () => {
       if (!ended && !res.writableEnded) abortCtrl.abort(new Error("client_disconnected"));
     };
-    if (typeof res.once === "function") {
-      res.once("close", onClose);
-    } else if (typeof req.once === "function") {
-      req.once("close", onClose);
-    }
+    if (typeof res.once === "function") res.once("close", onClose);
+    else if (typeof req.once === "function") req.once("close", onClose);
 
     try {
       const llm = this.ctx?.get?.("llm");
@@ -1186,7 +1009,6 @@ export class PhoneBridgeServer {
         }
       }
 
-      // Fallback to sendPromptToPhoneDsh when ctx.llm is unavailable or has no active provider
       const promptText = extractPromptFromBody(body);
       const out = await this.sendPromptToPhoneDsh({
         sessionId: body.sessionId,

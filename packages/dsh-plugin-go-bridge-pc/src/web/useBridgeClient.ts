@@ -1,52 +1,37 @@
 import { useCallback, useEffect, useState } from "react";
 import type {
-  AdaptiveStreamState,
   AdbDeviceInfo,
   ControlMode,
   DisplayInfo,
-  LanDiscoveredPhone,
   PhoneHealth,
-  QualityMode,
+  QualityPreset,
+  QualityProfile,
   ScreenControlCommand,
+  ScreenTransportKind,
+  SupervisorState,
+  ToolScopeMode,
 } from "@dsh-go-bridge/core";
 
 export const API_BASE = "/dsh-go-bridge/api";
 export const WS_PATH = "/dsh-go-bridge/ws";
 
-export type ConnectionPhase =
-  | "idle"
-  | "connecting"
-  | "plugin-missing"
-  | "needs-pairing"
-  | "authorized"
-  | "revoked"
-  | "error";
-
-export type ScreenTransportKind =
-  | "shizuku-h264"
-  | "shizuku-snapshot"
-  | "phone-tool-snapshot"
-  | "adb-scrcpy"
-  | "adb-snapshot";
-
-export type ToolScopeMode = "phone-only" | "collaborate";
+export type { ControlMode, QualityPreset, ScreenTransportKind, SupervisorState, ToolScopeMode };
 
 export interface PairedDeviceSummary {
   bridgeInstanceId: string;
   deviceName: string;
-  clientId?: string;
-  createdAt?: number;
   lastUsedAt?: number;
   lastSerial?: string;
-  lastHost?: string;
-  lastBridgePort?: number;
+  lastWlanIp?: string;
+  lastWirelessEndpoint?: string;
 }
 
 export interface SyncedProxyToolSummary {
   proxyName: string;
-  remoteName?: string;
+  originalName?: string;
   description?: string;
   source?: string;
+  readOnly?: boolean;
 }
 
 export interface PhoneLlmModelSummary {
@@ -54,37 +39,28 @@ export interface PhoneLlmModelSummary {
   name: string;
 }
 
-export type LanPhoneItem = LanDiscoveredPhone & {
-  shizukuStreamReady?: boolean;
-};
-
-export type PhoneHealthSummary = PhoneHealth & {
-  selfCheck?: PhoneHealth["selfCheck"] & {
-    shizukuStreamReady?: boolean;
-    phoneNativeControlReady?: boolean;
-  };
-};
-
 export interface BridgeSnapshotState {
-  phase: ConnectionPhase;
+  state: SupervisorState;
   errorMessage: string | null;
+  statusDetail: string | null;
   activeSerial: string | null;
-  activeHost: string | null;
-  activeBridgePort: number | null;
-  activeTransport: ScreenTransportKind | null;
+  activeLinkTransport: "usb" | "wireless" | "remote" | null;
+  activeScreenTransport: ScreenTransportKind | null;
+  localBridgePort: number | null;
   devices: AdbDeviceInfo[];
-  lanPhones: LanPhoneItem[];
-  health: PhoneHealthSummary | null;
+  health: PhoneHealth | null;
   displays: DisplayInfo[];
   activeDisplayId: number;
   toolScope: ToolScopeMode;
   controlMode: ControlMode;
-  streamState: AdaptiveStreamState;
+  qualityPreset: QualityPreset;
+  qualityProfile: QualityProfile;
+  rttMs: number | null;
   syncedTools: SyncedProxyToolSummary[];
   phoneLlmModels: PhoneLlmModelSummary[];
   handoffAlert: { reason: string; at: number } | null;
+  displayFallbackAlert: { reason: string; at: number } | null;
   scrcpyAvailable: boolean;
-  statusBanner: { level: "info" | "warn" | "error"; message: string } | null;
   pairedDevices: PairedDeviceSummary[];
 }
 
@@ -186,13 +162,25 @@ function openSharedWs(): void {
       reconnectTimer = window.setTimeout(() => {
         reconnectTimer = null;
         openSharedWs();
-      }, 1500);
+      }, 1200);
     }
   };
 
   ws.onerror = () => {
     ws.close();
   };
+}
+
+function softReconnectSharedWs(): void {
+  if (activeWs) {
+    try {
+      activeWs.close();
+    } catch {
+      // Ignore.
+    }
+    activeWs = null;
+  }
+  openSharedWs();
 }
 
 function retainSharedConnection(): () => void {
@@ -204,7 +192,7 @@ function retainSharedConnection(): () => void {
         notifyStateListeners();
       })
       .catch(() => {
-        // WS reconnect will populate state.
+        // WS will populate state once connected.
       });
     openSharedWs();
   }
@@ -266,15 +254,48 @@ export function useBridgeClient(options: UseBridgeClientOptions = {}) {
     return next;
   }, []);
 
-  const refreshDevices = useCallback(async () => {
-    const res = await apiPost<{ state?: BridgeSnapshotState }>("/refresh-devices");
-    if (res.state) setSharedBridgeState(res.state);
-    return res.state ?? null;
+  const reconnect = useCallback(async () => {
+    const next = await apiPost<BridgeSnapshotState>("/reconnect");
+    setSharedBridgeState(next);
+    return next;
+  }, []);
+
+  const pairUsb = useCallback(async (serial?: string, enableWireless = true) => {
+    const next = await apiPost<BridgeSnapshotState>("/pair/usb", {
+      ...(serial ? { serial } : {}),
+      enableWireless,
+    });
+    setSharedBridgeState(next);
+    return next;
+  }, []);
+
+  const pairWireless = useCallback(async (pairAddress: string, pairingCode: string) => {
+    const next = await apiPost<BridgeSnapshotState>("/pair/wireless", {
+      pairAddress: pairAddress.trim(),
+      pairingCode: pairingCode.trim(),
+    });
+    setSharedBridgeState(next);
+    return next;
+  }, []);
+
+  const unpair = useCallback(async (opts: { revokeOnPhone?: boolean; bridgeInstanceId?: string } = {}) => {
+    const next = await apiPost<BridgeSnapshotState>("/unpair", {
+      revokeOnPhone: opts.revokeOnPhone ?? true,
+      ...(opts.bridgeInstanceId ? { bridgeInstanceId: opts.bridgeInstanceId } : {}),
+    });
+    setSharedBridgeState(next);
+    return next;
   }, []);
 
   const sendControl = useCallback((command: ScreenControlCommand) => {
     if (activeWs && activeWs.readyState === WebSocket.OPEN) {
       activeWs.send(JSON.stringify({ type: "control", command }));
+    }
+  }, []);
+
+  const requestKeyframe = useCallback(() => {
+    if (activeWs && activeWs.readyState === WebSocket.OPEN) {
+      activeWs.send(JSON.stringify({ type: "request-keyframe" }));
     }
   }, []);
 
@@ -302,62 +323,18 @@ export function useBridgeClient(options: UseBridgeClientOptions = {}) {
     }
   }, []);
 
-  const setQualityMode = useCallback(async (mode: QualityMode) => {
-    const res = await apiPost<{ streamState?: AdaptiveStreamState }>("/quality-mode", { mode });
-    if (res.streamState && sharedState) {
-      setSharedBridgeState({ ...sharedState, streamState: res.streamState });
+  const setQualityPreset = useCallback(async (preset: QualityPreset) => {
+    const res = await apiPost<{ state?: BridgeSnapshotState }>("/quality", { preset });
+    if (res.state) {
+      setSharedBridgeState(res.state);
     }
   }, []);
 
   const setActiveDisplay = useCallback(async (displayId: number) => {
     await apiPost("/display", { displayId });
     if (sharedState) {
-      setSharedBridgeState({ ...sharedState, activeDisplayId: displayId });
+      setSharedBridgeState({ ...sharedState, activeDisplayId: displayId, displayFallbackAlert: null });
     }
-  }, []);
-
-  const connectSerial = useCallback(async (serial: string, bridgePort?: number) => {
-    const next = await apiPost<BridgeSnapshotState>("/connect", {
-      serial,
-      ...(bridgePort !== undefined ? { bridgePort } : {}),
-    });
-    setSharedBridgeState(next);
-    return next;
-  }, []);
-
-  const connectDirect = useCallback(async (host: string, port?: number, code?: string) => {
-    const next = await apiPost<BridgeSnapshotState>("/connect-direct", {
-      host,
-      ...(port !== undefined ? { port } : {}),
-      ...(code ? { code } : {}),
-    });
-    setSharedBridgeState(next);
-    return next;
-  }, []);
-
-  const quickConnect = useCallback(async (input: string, serial?: string) => {
-    const trimmed = input.trim();
-    const currentState = sharedState;
-    if (/^\d{8}$/.test(trimmed) && (currentState?.activeSerial || currentState?.activeHost)) {
-      const next = await apiPost<BridgeSnapshotState>("/pair", { code: trimmed });
-      setSharedBridgeState(next);
-      return next;
-    }
-    const next = await apiPost<BridgeSnapshotState>("/quick-connect", {
-      input: trimmed,
-      ...(serial ? { serial } : {}),
-    });
-    setSharedBridgeState(next);
-    return next;
-  }, []);
-
-  const unpair = useCallback(async (opts: { revokeOnPhone?: boolean; bridgeInstanceId?: string } = {}) => {
-    const next = await apiPost<BridgeSnapshotState>("/unpair", {
-      revokeOnPhone: opts.revokeOnPhone ?? true,
-      ...(opts.bridgeInstanceId ? { bridgeInstanceId: opts.bridgeInstanceId } : {}),
-    });
-    setSharedBridgeState(next);
-    return next;
   }, []);
 
   return {
@@ -365,15 +342,16 @@ export function useBridgeClient(options: UseBridgeClientOptions = {}) {
     wsConnected,
     registerFrameHandler: registerBridgeFrameHandler,
     refreshState,
-    refreshDevices,
+    reconnect,
+    pairUsb,
+    pairWireless,
+    unpair,
     sendControl,
+    requestKeyframe,
+    softReconnectWs: softReconnectSharedWs,
     switchControlMode,
     setToolScope,
-    setQualityMode,
+    setQualityPreset,
     setActiveDisplay,
-    connectSerial,
-    connectDirect,
-    quickConnect,
-    unpair,
   };
 }

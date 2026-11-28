@@ -1,67 +1,28 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
-import type { ControlMode, QualityMode } from "@dsh-go-bridge/core";
+import type { ControlMode, QualityPreset, ToolScopeMode } from "@dsh-go-bridge/core";
 import { injectDshNativeStyles } from "./dsh-native-styles.js";
-import { ScreenCanvas } from "./screen-canvas.js";
-import { useBridgeClient, type ToolScopeMode } from "./useBridgeClient.js";
+import { OnboardingWizard } from "./OnboardingWizard.js";
+import { ScreenCanvas } from "./ScreenCanvas.js";
+import { API_BASE, useBridgeClient } from "./useBridgeClient.js";
 
-const QUALITY_OPTIONS: Array<{ id: QualityMode; label: string }> = [
-  { id: "auto", label: "自动" },
-  { id: "ultra", label: "超清" },
-  { id: "balanced", label: "均衡" },
-  { id: "low-bandwidth", label: "省流" },
-  { id: "snapshot", label: "静态帧" },
+const QUALITY_OPTIONS: Array<{ id: QualityPreset; label: string }> = [
+  { id: "high", label: "60fps" },
+  { id: "balanced", label: "30fps" },
+  { id: "low", label: "15fps" },
 ];
 
-function PhoneIcon({ size = 15 }: { size?: number }) {
+function PhoneIcon({ size = 14 }: { size?: number }) {
   return (
-    <svg
-      width={size}
-      height={size}
-      viewBox="0 0 16 16"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="1.35"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-    >
+    <svg width={size} height={size} viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.35" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
       <rect x="4.25" y="1.75" width="7.5" height="12.5" rx="1.75" />
       <line x1="7" y1="12" x2="9" y2="12" />
     </svg>
   );
 }
 
-function ChevronDownIcon({ size = 12 }: { size?: number }) {
+function HandCursorIcon({ size = 13 }: { size?: number }) {
   return (
-    <svg
-      width={size}
-      height={size}
-      viewBox="0 0 16 16"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="1.5"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-    >
-      <path d="M4 6L8 10L12 6" />
-    </svg>
-  );
-}
-
-function HandCursorIcon({ size = 14 }: { size?: number }) {
-  return (
-    <svg
-      width={size}
-      height={size}
-      viewBox="0 0 16 16"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="1.35"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-    >
+    <svg width={size} height={size} viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.35" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
       <path d="M5.5 2.5L12.5 8.2L9.1 9.1L10.9 12.9L9.4 13.6L7.6 9.8L5.5 12V2.5Z" />
     </svg>
   );
@@ -69,17 +30,7 @@ function HandCursorIcon({ size = 14 }: { size?: number }) {
 
 function CheckIcon() {
   return (
-    <svg
-      width="13"
-      height="13"
-      viewBox="0 0 16 16"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="1.7"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-    >
+    <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
       <path d="M3.5 8.2L6.6 11.3L12.5 5" />
     </svg>
   );
@@ -89,6 +40,13 @@ export interface BridgePanelProps {
   layout?: "sidebar";
 }
 
+/**
+ * Minimalist v2 phone screen panel:
+ * - Single top row: Device name + single status capsule (`60fps · 18ms` / `自动重连中…`) + Takeover toggle (`Ctrl+Shift+T`) + Quality (`60fps`/`30fps`/`15fps`)
+ * - Optional top-right manual display capsule when a dsh-Go virtual background display exists (`主屏` / `AI 后台屏`)
+ * - Center: `OnboardingWizard` when `unpaired`/`revoked`, otherwise rock-solid `ScreenCanvas`
+ * - Bottom native navigation bar: 返回 / 主页 / 多任务 / 息屏唤醒 / 截图
+ */
 export function BridgePanel(_props: BridgePanelProps) {
   const [notice, setNotice] = useState<string | null>(null);
   const noticeTimerRef = useRef<number | null>(null);
@@ -102,29 +60,29 @@ export function BridgePanel(_props: BridgePanelProps) {
   const {
     state,
     registerFrameHandler,
-    refreshDevices,
+    reconnect,
+    pairUsb,
+    pairWireless,
+    unpair,
     sendControl,
+    requestKeyframe,
+    softReconnectWs,
     switchControlMode,
     setToolScope,
-    setQualityMode,
+    setQualityPreset,
     setActiveDisplay,
-    connectSerial,
-    connectDirect,
-    quickConnect,
   } = useBridgeClient({
     onControlRejected: showNotice,
   });
 
   const [menuOpen, setMenuOpen] = useState(false);
-  const [showInlinePair, setShowInlinePair] = useState(false);
-  const [inlinePairInput, setInlinePairInput] = useState("");
-  const [imeOpen, setImeOpen] = useState(false);
-  const [imeText, setImeText] = useState("");
   const [busy, setBusy] = useState(false);
+  const [liveFps, setLiveFps] = useState(0);
+  const [screenAwake, setScreenAwake] = useState(true);
 
-  const panelRef = useRef<HTMLDivElement | null>(null);
   const popoverRef = useRef<HTMLDivElement | null>(null);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
+  const lastFallbackAtRef = useRef<number>(0);
 
   useEffect(() => {
     injectDshNativeStyles();
@@ -133,12 +91,22 @@ export function BridgePanel(_props: BridgePanelProps) {
     };
   }, []);
 
+  // Surface virtual display auto-fallback notification as toast
+  useEffect(() => {
+    const alert = state?.displayFallbackAlert;
+    if (alert && alert.at > lastFallbackAtRef.current) {
+      lastFallbackAtRef.current = alert.at;
+      showNotice(alert.reason);
+    }
+  }, [state?.displayFallbackAlert, showNotice]);
+
+  const supState = state?.state ?? "unpaired";
   const controlMode: ControlMode = state?.controlMode ?? "view-only";
   const toolScope: ToolScopeMode = state?.toolScope ?? "phone-only";
-  const qualityMode: QualityMode = state?.streamState?.mode ?? "auto";
+  const qualityPreset: QualityPreset = state?.qualityPreset ?? "balanced";
   const activeDisplayId = state?.activeDisplayId ?? 0;
 
-  // 0ms keyboard toggle Ctrl+Shift+T
+  // Global 0ms Ctrl+Shift+T toggle
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === "t") {
@@ -149,7 +117,6 @@ export function BridgePanel(_props: BridgePanelProps) {
         });
       } else if (e.key === "Escape") {
         setMenuOpen(false);
-        setImeOpen(false);
       }
     };
     window.addEventListener("keydown", onKeyDown);
@@ -182,76 +149,93 @@ export function BridgePanel(_props: BridgePanelProps) {
     [showNotice]
   );
 
-  const deviceTitle = state?.health?.deviceName || "手机屏幕";
+  const deviceTitle = state?.health?.deviceName || state?.pairedDevices?.[0]?.deviceName || "手机屏幕";
   const displays = state?.displays ?? [];
-  const devices = state?.devices ?? [];
-  const lanPhones = state?.lanPhones ?? [];
-  const showDeviceSwitch = devices.length > 1 || (devices.length + lanPhones.length > 1);
+  const bgDisplay = displays.find((d) => d.id !== 0 && d.isDshBackground);
+
+  const statusCapsuleText =
+    supState === "ready"
+      ? `${liveFps > 0 ? liveFps : state?.qualityProfile?.maxFps ?? 30}fps${state?.rttMs !== null && state?.rttMs !== undefined ? ` · ${state.rttMs}ms` : ""}`
+      : supState === "connecting"
+        ? "自动重连中…"
+        : supState === "revoked"
+          ? "需重新配对"
+          : "未配对";
+
+  const statusTone = supState === "ready" ? "ready" : supState === "connecting" ? "connecting" : "idle";
+
+  const handleDownloadScreenshot = useCallback(() => {
+    const url = `${API_BASE}/screenshot.png?displayId=${activeDisplayId}&t=${Date.now()}`;
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = `phone-screen-${Date.now()}.png`;
+    link.target = "_blank";
+    link.click();
+    showNotice("已触发手机截屏下载");
+  }, [activeDisplayId, showNotice]);
 
   return (
-    <div ref={panelRef} className="dshgb-panel">
-      {/* 1. Minimalist 40px Top Bar */}
+    <div className="dshgb-panel">
+      {/* 1. Single-row Minimalist Top Bar */}
       <div className="dshgb-topbar">
-        <button
-          ref={triggerRef}
-          type="button"
-          className="dshgb-ghost-btn"
-          aria-haspopup="menu"
-          aria-expanded={menuOpen}
-          onClick={() => setMenuOpen((v) => !v)}
-          style={{ minWidth: 0, maxWidth: "70%" }}
-        >
-          <PhoneIcon size={15} />
-          <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>{deviceTitle}</span>
-          <ChevronDownIcon size={12} />
-        </button>
+        <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0, flex: 1 }}>
+          <button
+            ref={triggerRef}
+            type="button"
+            className="dshgb-ghost-btn"
+            aria-haspopup="menu"
+            aria-expanded={menuOpen}
+            onClick={() => setMenuOpen((v) => !v)}
+            style={{ minWidth: 0, maxWidth: "58%" }}
+          >
+            <PhoneIcon size={14} />
+            <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>{deviceTitle}</span>
+          </button>
 
-        <button
-          type="button"
-          className={`dshgb-ghost-btn ${controlMode === "takeover" ? "active" : ""}`}
-          title="快捷键 Ctrl+Shift+T"
-          onClick={() => {
-            const next: ControlMode = controlMode === "takeover" ? "view-only" : "takeover";
-            void switchControlMode(next).catch((err) => {
-              showNotice(err instanceof Error ? err.message : String(err));
-            });
-          }}
-        >
-          <HandCursorIcon size={14} />
-          <span>{controlMode === "takeover" ? "接管中" : "接管"}</span>
-        </button>
+          <span className={`dshgb-status-pill ${statusTone}`}>{statusCapsuleText}</span>
+        </div>
+
+        <div style={{ display: "flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
+          {supState === "ready" && (
+            <select
+              aria-label="画面帧率档位"
+              className="dshgb-quality-select"
+              value={qualityPreset}
+              disabled={busy}
+              onChange={(e) => {
+                const next = e.target.value as QualityPreset;
+                void runAction(() => setQualityPreset(next));
+              }}
+            >
+              {QUALITY_OPTIONS.map((q) => (
+                <option key={q.id} value={q.id}>
+                  {q.label}
+                </option>
+              ))}
+            </select>
+          )}
+
+          <button
+            type="button"
+            className={`dshgb-ghost-btn ${controlMode === "takeover" ? "active" : ""}`}
+            title="接管操作 (Ctrl+Shift+T)"
+            disabled={supState !== "ready"}
+            onClick={() => {
+              const next: ControlMode = controlMode === "takeover" ? "view-only" : "takeover";
+              void switchControlMode(next).catch((err) => {
+                showNotice(err instanceof Error ? err.message : String(err));
+              });
+            }}
+          >
+            <HandCursorIcon size={13} />
+            <span>{controlMode === "takeover" ? "接管中" : "接管"}</span>
+          </button>
+        </div>
       </div>
 
-      {/* Popover Menu */}
+      {/* Compact Popover Menu */}
       {menuOpen && (
         <div ref={popoverRef} className="dshgb-popover" role="menu">
-          <div className="dshgb-menu-section">控制模式</div>
-          <button
-            type="button"
-            className="dshgb-menu-item"
-            onClick={() => {
-              void switchControlMode("view-only");
-              setMenuOpen(false);
-            }}
-          >
-            <span>仅查看</span>
-            {controlMode === "view-only" && <CheckIcon />}
-          </button>
-          <button
-            type="button"
-            className="dshgb-menu-item"
-            onClick={() => {
-              void switchControlMode("takeover");
-              setMenuOpen(false);
-            }}
-          >
-            <span>
-              接管操作 <span className="dshgb-menu-hint">(Ctrl+Shift+T)</span>
-            </span>
-            {controlMode === "takeover" && <CheckIcon />}
-          </button>
-
-          <div className="dshgb-menu-divider" />
           <div className="dshgb-menu-section">协作范围</div>
           <button
             type="button"
@@ -272,188 +256,108 @@ export function BridgePanel(_props: BridgePanelProps) {
               setMenuOpen(false);
             }}
           >
-            <span>跨端协作 (含 PC 工具)</span>
+            <span>跨端协作（含 PC 工具）</span>
             {toolScope === "collaborate" && <CheckIcon />}
           </button>
 
           <div className="dshgb-menu-divider" />
-          <div className="dshgb-menu-section">画面质量</div>
-          {QUALITY_OPTIONS.map((q) => (
-            <button
-              key={q.id}
-              type="button"
-              className="dshgb-menu-item"
-              onClick={() => {
-                void runAction(() => setQualityMode(q.id));
-                setMenuOpen(false);
-              }}
-            >
-              <span>{q.label}</span>
-              {qualityMode === q.id && <CheckIcon />}
-            </button>
-          ))}
-
-          {displays.length > 1 && (
-            <>
-              <div className="dshgb-menu-divider" />
-              <div className="dshgb-menu-section">屏幕切换</div>
-              {displays.map((d) => (
-                <button
-                  key={d.id}
-                  type="button"
-                  className="dshgb-menu-item"
-                  onClick={() => {
-                    void runAction(() => setActiveDisplay(d.id));
-                    setMenuOpen(false);
-                  }}
-                >
-                  <span>{d.id === 0 ? "主屏" : d.isDshBackground ? "后台虚拟屏" : d.name}</span>
-                  {activeDisplayId === d.id && <CheckIcon />}
-                </button>
-              ))}
-            </>
-          )}
-
-          {showDeviceSwitch && (
-            <>
-              <div className="dshgb-menu-divider" />
-              <div className="dshgb-menu-section">设备切换</div>
-              {devices.map((d) => (
-                <button
-                  key={d.serial}
-                  type="button"
-                  className="dshgb-menu-item"
-                  disabled={d.state !== "device"}
-                  onClick={() => {
-                    void runAction(async () => {
-                      await connectSerial(d.serial);
-                    });
-                    setMenuOpen(false);
-                  }}
-                >
-                  <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                    {d.model || d.serial}
-                  </span>
-                  {state?.activeSerial === d.serial ? (
-                    <CheckIcon />
-                  ) : (
-                    <span className="dshgb-menu-hint">{d.transport.toUpperCase()}</span>
-                  )}
-                </button>
-              ))}
-              {lanPhones.map((p) => (
-                <button
-                  key={p.bridgeInstanceId}
-                  type="button"
-                  className="dshgb-menu-item"
-                  onClick={() => {
-                    void runAction(async () => {
-                      await connectDirect(p.lanIp, p.bridgePort);
-                    });
-                    setMenuOpen(false);
-                  }}
-                >
-                  <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                    {p.name}
-                  </span>
-                  {state?.activeHost === p.lanIp ? (
-                    <CheckIcon />
-                  ) : (
-                    <span className="dshgb-menu-hint">{p.lanIp}</span>
-                  )}
-                </button>
-              ))}
-            </>
-          )}
-
-          <div className="dshgb-menu-divider" />
-          <button
-            type="button"
-            className="dshgb-menu-item"
-            onClick={() => setShowInlinePair((v) => !v)}
-          >
-            <span>配对新设备</span>
-            <span className="dshgb-menu-hint">{showInlinePair ? "收起" : "展开"}</span>
-          </button>
-
-          {showInlinePair && (
-            <form
-              style={{ display: "flex", gap: 6, padding: "4px 6px 6px" }}
-              onSubmit={(e) => {
-                e.preventDefault();
-                const trimmed = inlinePairInput.trim();
-                if (!trimmed || busy) return;
-                void runAction(async () => {
-                  await quickConnect(trimmed, state?.activeSerial || undefined);
-                  setInlinePairInput("");
-                  setShowInlinePair(false);
-                  setMenuOpen(false);
-                });
-              }}
-            >
-              <input
-                className="dshgb-input"
-                style={{ height: 28, fontSize: 12 }}
-                placeholder="配对码 / dshbridge:// / ip:3089"
-                value={inlinePairInput}
-                onChange={(e) => setInlinePairInput(e.target.value)}
-              />
-              <button
-                type="submit"
-                className="dshgb-btn-primary"
-                style={{ height: 28, padding: "0 9px", fontSize: 12 }}
-                disabled={busy || !inlinePairInput.trim()}
-              >
-                连接
-              </button>
-            </form>
-          )}
-
           <button
             type="button"
             className="dshgb-menu-item"
             disabled={busy}
             onClick={() => {
               void runAction(async () => {
-                await refreshDevices();
+                await reconnect();
+                showNotice("已触发重新连接");
               });
               setMenuOpen(false);
             }}
           >
-            <span>刷新连接</span>
+            <span>重新连接</span>
           </button>
+
+          {supState !== "unpaired" && (
+            <button
+              type="button"
+              className="dshgb-menu-item"
+              style={{ color: "var(--dsw-alias-state-error-primary, #ec1313)" }}
+              disabled={busy}
+              onClick={() => {
+                void runAction(async () => {
+                  await unpair({ revokeOnPhone: true });
+                  showNotice("已解除配对");
+                });
+                setMenuOpen(false);
+              }}
+            >
+              <span>解除当前设备配对</span>
+            </button>
+          )}
         </div>
       )}
 
-      {/* 2. Main Viewport (~90% height) */}
+      {/* 2. Main Stage */}
       <div className="dshgb-stage-wrap">
-        <ScreenCanvas
-          registerFrameHandler={registerFrameHandler}
-          controlMode={controlMode}
-          onSendControl={sendControl}
-          onRequestTakeover={() => {
-            void switchControlMode("takeover");
-          }}
-          activeDisplayId={activeDisplayId}
-          activeTransport={state?.activeTransport ?? null}
-          rttMs={state?.streamState?.lastRttMs ?? null}
-          phase={state?.phase ?? "idle"}
-          hasConnection={Boolean(state?.activeSerial || state?.activeHost)}
-          errorMessage={state?.errorMessage ?? null}
-          statusDetail={state?.statusBanner?.message ?? null}
-          lanPhones={lanPhones}
-          busy={busy}
-          onQuickConnect={(input) =>
-            runAction(async () => {
-              await quickConnect(input, state?.activeSerial || undefined);
-            })
-          }
-          onConnectLanPhone={(phone) =>
-            runAction(async () => {
-              await connectDirect(phone.lanIp, phone.bridgePort);
-            })
-          }
-        />
+        {supState === "unpaired" || supState === "revoked" ? (
+          <OnboardingWizard
+            state={supState}
+            devices={state?.devices ?? []}
+            errorMessage={state?.errorMessage ?? null}
+            statusDetail={state?.statusDetail ?? null}
+            scrcpyAvailable={state?.scrcpyAvailable ?? true}
+            busy={busy}
+            onPairUsb={async (serial, enableWireless) => {
+              await runAction(async () => {
+                await pairUsb(serial, enableWireless);
+              });
+            }}
+            onPairWireless={async (pairAddress, pairingCode) => {
+              await runAction(async () => {
+                await pairWireless(pairAddress, pairingCode);
+              });
+            }}
+            onRefresh={async () => {
+              await runAction(async () => {
+                await reconnect();
+              });
+            }}
+          />
+        ) : (
+          <div style={{ position: "relative", flex: 1, minHeight: 0, display: "flex" }}>
+            <ScreenCanvas
+              registerFrameHandler={registerFrameHandler}
+              controlMode={controlMode}
+              onSendControl={sendControl}
+              onRequestTakeover={() => void switchControlMode("takeover")}
+              onRequestKeyframe={requestKeyframe}
+              onSoftReconnect={softReconnectWs}
+              onFpsChange={setLiveFps}
+              state={supState}
+              activeDisplayId={activeDisplayId}
+              statusDetail={state?.statusDetail ?? null}
+            />
+
+            {/* Optional manual display switch capsule (ONLY shown when dsh-Go virtual background display exists) */}
+            {bgDisplay && (
+              <div className="dshgb-display-capsule">
+                <button
+                  type="button"
+                  className={`dshgb-capsule-btn ${activeDisplayId === 0 ? "active" : ""}`}
+                  onClick={() => void runAction(() => setActiveDisplay(0))}
+                >
+                  主屏
+                </button>
+                <button
+                  type="button"
+                  className={`dshgb-capsule-btn ${activeDisplayId === bgDisplay.id ? "active" : ""}`}
+                  onClick={() => void runAction(() => setActiveDisplay(bgDisplay.id))}
+                >
+                  AI 后台屏
+                </button>
+              </div>
+            )}
+          </div>
+        )}
 
         {state?.handoffAlert && (
           <div className="dshgb-stage-overlay">
@@ -474,96 +378,75 @@ export function BridgePanel(_props: BridgePanelProps) {
         {!state?.handoffAlert && notice && (
           <div
             className="dshgb-stage-overlay"
-            style={{
-              justifyContent: "center",
-              color: "var(--dsw-alias-label-secondary, #4f5562)",
-            }}
+            style={{ justifyContent: "center", color: "var(--dsw-alias-label-secondary, #4f5562)" }}
           >
             <span>{notice}</span>
           </div>
         )}
       </div>
 
-      {/* 3. Minimalist 34px Bottom Bar */}
-      <div className="dshgb-bottombar">
-        {imeOpen && controlMode === "takeover" && (
-          <form
-            className="dshgb-ime-popover"
-            onSubmit={(e) => {
-              e.preventDefault();
-              if (!imeText) return;
-              sendControl({ type: "clipboard-set", text: imeText, paste: true });
-              setImeText("");
-              setImeOpen(false);
-              showNotice("已发送文本到手机当前焦点");
+      {/* 3. Native Bottom Navigation Bar */}
+      {supState === "ready" && (
+        <div className="dshgb-bottombar">
+          <button
+            type="button"
+            className="dshgb-bottom-btn"
+            onClick={() => {
+              if (controlMode !== "takeover") {
+                showNotice("请先开启「接管」(Ctrl+Shift+T)");
+                return;
+              }
+              sendControl({ type: "key", keyCode: 4 });
             }}
           >
-            <input
-              autoFocus
-              className="dshgb-input"
-              style={{ height: 28, fontSize: 12 }}
-              placeholder="输入文本并粘贴到手机…"
-              value={imeText}
-              onChange={(e) => setImeText(e.target.value)}
-            />
-            <button
-              type="submit"
-              className="dshgb-btn-primary"
-              style={{ height: 28, padding: "0 10px", fontSize: 12 }}
-              disabled={!imeText}
-            >
-              发送
-            </button>
-          </form>
-        )}
-
-        {controlMode === "view-only" ? (
-          <span className="dshgb-bottom-hint">
-            仅查看模式，按 Ctrl+Shift+T 或点击右上角随时接管操作
-          </span>
-        ) : (
-          <>
-            <button
-              type="button"
-              className="dshgb-bottom-btn"
-              onClick={() => sendControl({ type: "key", keyCode: 4 })}
-            >
-              返回
-            </button>
-            <button
-              type="button"
-              className="dshgb-bottom-btn"
-              onClick={() => sendControl({ type: "key", keyCode: 3 })}
-            >
-              主页
-            </button>
-            <button
-              type="button"
-              className="dshgb-bottom-btn"
-              onClick={() => sendControl({ type: "key", keyCode: 187 })}
-            >
-              多任务
-            </button>
-            <button
-              type="button"
-              className="dshgb-bottom-btn"
-              onClick={() => setImeOpen((v) => !v)}
-            >
-              文本输入
-            </button>
-            <button
-              type="button"
-              className="dshgb-bottom-btn"
-              onClick={() => {
-                setImeOpen(false);
-                void switchControlMode("view-only");
-              }}
-            >
-              退出接管
-            </button>
-          </>
-        )}
-      </div>
+            返回
+          </button>
+          <button
+            type="button"
+            className="dshgb-bottom-btn"
+            onClick={() => {
+              if (controlMode !== "takeover") {
+                showNotice("请先开启「接管」(Ctrl+Shift+T)");
+                return;
+              }
+              sendControl({ type: "key", keyCode: 3 });
+            }}
+          >
+            主页
+          </button>
+          <button
+            type="button"
+            className="dshgb-bottom-btn"
+            onClick={() => {
+              if (controlMode !== "takeover") {
+                showNotice("请先开启「接管」(Ctrl+Shift+T)");
+                return;
+              }
+              sendControl({ type: "key", keyCode: 187 });
+            }}
+          >
+            多任务
+          </button>
+          <button
+            type="button"
+            className="dshgb-bottom-btn"
+            onClick={() => {
+              if (controlMode !== "takeover") {
+                showNotice("请先开启「接管」(Ctrl+Shift+T)");
+                return;
+              }
+              const next = !screenAwake;
+              setScreenAwake(next);
+              sendControl({ type: "screen-power", on: next });
+            }}
+          >
+            {screenAwake ? "息屏" : "唤醒"}
+          </button>
+          <button type="button" className="dshgb-bottom-btn" onClick={handleDownloadScreenshot}>
+            截图
+          </button>
+        </div>
+      )}
     </div>
   );
 }

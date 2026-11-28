@@ -1,19 +1,70 @@
 export type ControlMode = "view-only" | "takeover";
 
-export type QualityPreset = "ultra" | "balanced" | "low-bandwidth" | "snapshot";
-
-export type QualityMode = "auto" | QualityPreset;
-
-export type EndpointMode = "pc" | "phone";
+/**
+ * 3-tier pure scrcpy quality presets (never silently downgrades to snapshot polling).
+ * - `high`: 60fps / 1080p (16px aligned)
+ * - `balanced`: 30fps / 720p (16px aligned)
+ * - `low`: 15fps / 540p (16px aligned)
+ */
+export type QualityPreset = "high" | "balanced" | "low";
 
 export type ToolScopeMode = "phone-only" | "collaborate";
 
-export type ScreenTransportKind =
-  | "shizuku-h264"
-  | "shizuku-snapshot"
-  | "phone-tool-snapshot"
-  | "adb-scrcpy"
-  | "adb-snapshot";
+/** Unified v2 screen transport: exclusively scrcpy-server over ADB. */
+export type ScreenTransportKind = "adb-scrcpy";
+
+/** Exactly 4 user-visible connection states. */
+export type SupervisorState = "unpaired" | "connecting" | "ready" | "revoked";
+
+export interface BridgeStructuredError {
+  code: string;
+  message: string;
+  retryable: boolean;
+  hint?: string;
+}
+
+export interface QualityProfile {
+  id: QualityPreset;
+  label: string;
+  shortLabel: string;
+  maxSize: number;
+  maxFps: number;
+  bitRate: number;
+}
+
+export const SCRCPY_QUALITY_PROFILES: Record<QualityPreset, QualityProfile> = {
+  high: {
+    id: "high",
+    label: "高清 60fps",
+    shortLabel: "60fps",
+    maxSize: 1080,
+    maxFps: 60,
+    bitRate: 6_000_000,
+  },
+  balanced: {
+    id: "balanced",
+    label: "流畅 30fps",
+    shortLabel: "30fps",
+    maxSize: 720,
+    maxFps: 30,
+    bitRate: 2_500_000,
+  },
+  low: {
+    id: "low",
+    label: "省流 15fps",
+    shortLabel: "15fps",
+    maxSize: 540,
+    maxFps: 15,
+    bitRate: 1_000_000,
+  },
+};
+
+export function normalizeQualityPreset(raw: unknown, fallback: QualityPreset = "balanced"): QualityPreset {
+  if (raw === "high" || raw === "ultra" || raw === "60fps") return "high";
+  if (raw === "balanced" || raw === "auto" || raw === "30fps") return "balanced";
+  if (raw === "low" || raw === "low-bandwidth" || raw === "15fps") return "low";
+  return fallback;
+}
 
 export interface PhoneLlmReasoningEffort {
   id: string;
@@ -56,6 +107,17 @@ export interface AdbDeviceInfo {
   apiLevel?: number;
   batteryLevel?: number;
   wlanIp?: string;
+  roSerial?: string;
+  androidId?: string;
+}
+
+export interface AdbMdnsService {
+  instanceName: string;
+  serviceType: string;
+  host: string;
+  port: number;
+  endpoint: string;
+  kind: "connect" | "pairing" | "other";
 }
 
 export interface DisplayInfo {
@@ -68,18 +130,6 @@ export interface DisplayInfo {
   isDshBackground: boolean;
 }
 
-export interface LanDiscoveredPhone {
-  bridgeInstanceId: string;
-  name: string;
-  lanIp: string;
-  vpnIps: string[];
-  adbTcpPort: number | null;
-  bridgePort: number;
-  dshPort: number;
-  lastSeenAt: number;
-  shizukuStreamReady?: boolean;
-}
-
 export interface PairUriPayload {
   code: string;
   hosts: string[];
@@ -89,20 +139,16 @@ export interface PairUriPayload {
   name?: string;
 }
 
-export interface AdbShizukuSelfCheck {
+export interface PhoneDeviceSelfCheck {
   checkedAt: number;
-  adbdRunning: boolean;
-  usbConnected: boolean;
-  adbTcpPort: number | null;
-  adbTcpListening: boolean;
-  wirelessDebugConfigured: boolean;
+  deviceModel?: string;
+  androidVersion?: string;
+  androidId?: string;
+  roSerial?: string;
   lanIps: string[];
   vpnIps: string[];
-  shizukuStatus: "rish-ready" | "detected-no-rish" | "unavailable";
-  shizukuDetail: string;
   dshPort: number | null;
   bridgePort: number;
-  shizukuStreamReady?: boolean;
   phoneNativeControlReady?: boolean;
 }
 
@@ -115,11 +161,12 @@ export interface PhoneHealth {
   dshOrigin: string | null;
   dshPort: number | null;
   bridgePort: number;
+  bindHost?: string;
   authModes: string[];
   pairingActive: boolean;
   pairedClientsCount: number;
   exposedToolsCount: number;
-  selfCheck?: AdbShizukuSelfCheck;
+  selfCheck?: PhoneDeviceSelfCheck;
 }
 
 export interface AuthorizedClientSummary {
@@ -133,6 +180,13 @@ export interface AuthorizedClientSummary {
   online: boolean;
 }
 
+export interface DeviceFingerprint {
+  bridgeInstanceId?: string;
+  androidId?: string;
+  roSerial?: string;
+  serial?: string;
+}
+
 export interface StoredVaultEntry {
   bridgeInstanceId: string;
   deviceName: string;
@@ -141,10 +195,12 @@ export interface StoredVaultEntry {
   createdAt: number;
   expiresAt: number | null;
   lastUsedAt: number;
+  androidId?: string;
+  roSerial?: string;
   lastSerial?: string;
-  lastHost?: string;
+  lastWlanIp?: string;
+  lastWirelessEndpoint?: string;
   lastBridgePort?: number;
-  lastAdbEndpoint?: string;
 }
 
 export interface PhoneToolDefinition {
@@ -166,7 +222,7 @@ export interface PhoneToolExecuteResult {
   ok: boolean;
   value?: unknown;
   blocks?: PhoneToolContentBlock[];
-  error?: { code: string; message: string };
+  error?: BridgeStructuredError;
 }
 
 export interface DshSessionGrant {
@@ -180,17 +236,6 @@ export interface DshSessionGrant {
   };
   proxyToken?: string;
   expiresAt?: number;
-}
-
-export interface QualityProfile {
-  id: QualityPreset;
-  label: string;
-  shortLabel: string;
-  transport: "scrcpy" | "snapshot";
-  maxSize: number;
-  maxFps: number;
-  bitRate: number;
-  snapshotIntervalMs?: number;
 }
 
 export type ScreenControlCommand =
@@ -208,22 +253,6 @@ export interface InputGateDecision {
   allowed: boolean;
   code?: "CONTROL_MODE_VIEW_ONLY";
   message?: string;
-}
-
-export interface TelemetrySample {
-  rttMs: number;
-  droppedFrames?: number;
-  decodeQueueDepth?: number;
-  scrcpyFailed?: boolean;
-}
-
-export interface AdaptiveStreamState {
-  mode: QualityMode;
-  activePreset: QualityPreset;
-  profile: QualityProfile;
-  lastRttMs: number | null;
-  reason: string | null;
-  changedAt: number;
 }
 
 export type VideoFramePacket =
@@ -244,10 +273,6 @@ export type VideoFramePacket =
       data: Uint8Array;
     }
   | {
-      kind: "snapshot";
-      mimeType: "image/png" | "image/jpeg" | "image/webp";
-      width: number;
-      height: number;
+      kind: "heartbeat";
       displayId: number;
-      data: Uint8Array;
     };

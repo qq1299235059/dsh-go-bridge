@@ -1,29 +1,54 @@
 import { EventEmitter } from "node:events";
 import http from "node:http";
 import { StringDecoder } from "node:string_decoder";
-import WebSocket, { type RawData } from "ws";
-import { decodeBinaryVideoFrame } from "../screen/video-frame.js";
+import WebSocket from "ws";
 import type {
   AuthorizedClientSummary,
+  BridgeStructuredError,
   DshSessionGrant,
   PhoneHealth,
   PhoneLlmModelInfo,
   PhoneLlmStreamChunk,
   PhoneToolDefinition,
   PhoneToolExecuteResult,
-  QualityPreset,
-  ScreenControlCommand,
 } from "../types.js";
+
+const RETRYABLE_NET_CODES = new Set([
+  "ECONNRESET",
+  "ECONNREFUSED",
+  "ETIMEDOUT",
+  "EPIPE",
+  "EHOSTUNREACH",
+  "ENETUNREACH",
+  "network_error",
+  "timeout",
+]);
 
 export class BridgeHttpError extends Error {
   readonly status: number;
   readonly code: string;
+  readonly retryable: boolean;
+  readonly hint?: string;
 
-  constructor(status: number, code: string, message: string) {
+  constructor(status: number, code: string, message: string, retryable?: boolean, hint?: string) {
     super(message);
     this.name = "BridgeHttpError";
     this.status = status;
     this.code = code;
+    this.retryable =
+      retryable !== undefined
+        ? retryable
+        : status === 0 || status === 502 || status === 503 || status === 504 || RETRYABLE_NET_CODES.has(code);
+    this.hint = hint;
+  }
+
+  toStructured(): BridgeStructuredError {
+    return {
+      code: this.code,
+      message: this.message,
+      retryable: this.retryable,
+      ...(this.hint ? { hint: this.hint } : {}),
+    };
   }
 }
 
@@ -41,205 +66,81 @@ export interface BridgeEventMessage {
   [key: string]: unknown;
 }
 
-export interface PhoneScreenStreamStatus {
-  transport: "shizuku-h264" | "shizuku-snapshot" | "phone-tool-snapshot";
-  width?: number;
-  height?: number;
-  displayId?: number;
-  level?: "info" | "warn" | "error";
-  detail?: string;
-}
-
-function rawDataToBuffer(raw: RawData): Buffer {
-  if (Buffer.isBuffer(raw)) return raw;
-  if (Array.isArray(raw)) return Buffer.concat(raw);
-  return Buffer.from(raw);
+export interface BridgeClientOptions {
+  host?: string;
+  onTunnelError?: (err: BridgeHttpError) => Promise<number | null>;
 }
 
 /**
- * Live WebSocket handle for `/bridge/v1/screen/stream` carrying 14-byte binary
- * H.264/PNG frames, JSON status updates, and upstream control/quality/display messages.
+ * Resilient HTTP + WebSocket client talking exclusively to the ADB-forwarded
+ * loopback bridge (`127.0.0.1:<localPort>`) with 16MB+ payload support,
+ * idempotent retry on transient tunnel drops, and live event subscriptions.
  */
-export class PhoneScreenStreamHandle extends EventEmitter {
-  private ws: WebSocket | null = null;
-  private closed = false;
-  private readonly pendingMessages: string[] = [];
-
-  constructor(
-    url: string,
-    token: string | null,
-    onDispose?: () => void
-  ) {
-    super();
-    if (!token) {
-      this.closed = true;
-      queueMicrotask(() => {
-        this.emit("revoked", { type: "token_revoked", code: "missing_token" });
-        this.emit("close", 4401);
-        onDispose?.();
-      });
-      return;
-    }
-
-    const ws = new WebSocket(url, {
-      headers: {
-        Authorization: `Bearer ${token}`,
-      },
-      handshakeTimeout: 8000,
-    });
-    this.ws = ws;
-
-    ws.on("open", () => {
-      while (this.pendingMessages.length > 0 && ws.readyState === WebSocket.OPEN) {
-        const msg = this.pendingMessages.shift();
-        if (msg) ws.send(msg);
-      }
-      this.emit("open");
-    });
-
-    ws.on("message", (raw: RawData, isBinary: boolean) => {
-      if (isBinary) {
-        const pkt = decodeBinaryVideoFrame(rawDataToBuffer(raw));
-        if (pkt) this.emit("frame", pkt);
-        return;
-      }
-      try {
-        const text = rawDataToBuffer(raw).toString("utf8");
-        const msg = JSON.parse(text) as Record<string, unknown>;
-        if (
-          (msg.type === "screen_status" || msg.type === "status" || msg.type === undefined) &&
-          (msg.transport === "shizuku-h264" ||
-            msg.transport === "shizuku-snapshot" ||
-            msg.transport === "phone-tool-snapshot")
-        ) {
-          const status: PhoneScreenStreamStatus = {
-            transport: msg.transport,
-            ...(typeof msg.width === "number" ? { width: msg.width } : {}),
-            ...(typeof msg.height === "number" ? { height: msg.height } : {}),
-            ...(typeof msg.displayId === "number" ? { displayId: msg.displayId } : {}),
-            ...(msg.level === "info" || msg.level === "warn" || msg.level === "error" ? { level: msg.level } : {}),
-            ...(typeof msg.detail === "string" ? { detail: msg.detail } : {}),
-          };
-          this.emit("status", status);
-        } else if (msg.type === "token_revoked") {
-          this.closed = true;
-          this.emit("revoked", msg);
-          ws.close();
-        } else if (msg.type === "error") {
-          this.emit("error", new Error(typeof msg.message === "string" ? msg.message : "Screen stream error"));
-        }
-      } catch {
-        // Ignore malformed status frame.
-      }
-    });
-
-    ws.on("unexpected-response", (_req, res) => {
-      if (res.statusCode === 401 || res.statusCode === 403) {
-        this.closed = true;
-        this.emit("revoked", { type: "token_revoked", status: res.statusCode });
-      }
-    });
-
-    ws.on("close", (code) => {
-      this.closed = true;
-      this.pendingMessages.length = 0;
-      if (code === 4401) {
-        this.emit("revoked", { type: "token_revoked", code });
-      }
-      this.emit("close", code);
-      onDispose?.();
-    });
-
-    ws.on("error", () => {
-      // Handled via close / unexpected-response without crashing caller.
-    });
-  }
-
-  private sendJson(payload: Record<string, unknown>): void {
-    if (this.closed || !this.ws) return;
-    const text = JSON.stringify(payload);
-    if (this.ws.readyState === WebSocket.OPEN) {
-      this.ws.send(text);
-    } else if (this.ws.readyState === WebSocket.CONNECTING) {
-      if (this.pendingMessages.length > 64) this.pendingMessages.shift();
-      this.pendingMessages.push(text);
-    }
-  }
-
-  sendControl(cmd: ScreenControlCommand): void {
-    this.sendJson({ type: "control", command: cmd });
-  }
-
-  setQuality(preset: QualityPreset): void {
-    this.sendJson({ type: "quality", quality: preset });
-  }
-
-  setDisplay(displayId: number): void {
-    this.sendJson({ type: "display", displayId });
-  }
-
-  close(): void {
-    if (this.closed) return;
-    this.closed = true;
-    this.pendingMessages.length = 0;
-    if (this.ws) {
-      try {
-        this.ws.close();
-      } catch {
-        // Ignore.
-      }
-    }
-  }
-}
-
-/**
- * HTTP + WebSocket client for communicating with the phone-side `dsh-plugin-go-bridge-phone`
- * over either a direct host:port (LAN / Tailscale / FRP) or ADB-forwarded loopback (`127.0.0.1:<port>`).
- */
-export class PhoneBridgeClient extends EventEmitter {
+export class BridgeClient extends EventEmitter {
   readonly host: string;
-  readonly port: number;
+  private _port: number;
   private clientToken: string | null;
+  private readonly onTunnelError?: (err: BridgeHttpError) => Promise<number | null>;
   private ws: WebSocket | null = null;
   private closed = false;
   private reconnectTimer: NodeJS.Timeout | null = null;
   private pingTimer: NodeJS.Timeout | null = null;
-  private readonly screenStreams = new Set<PhoneScreenStreamHandle>();
 
-  constructor(port: number, clientToken: string | null = null, host = "127.0.0.1") {
+  constructor(port: number, clientToken: string | null = null, options: BridgeClientOptions = {}) {
     super();
-    this.host = host;
-    this.port = port;
+    this.host = options.host ?? "127.0.0.1";
+    this._port = port;
     this.clientToken = clientToken;
+    this.onTunnelError = options.onTunnelError;
+  }
+
+  get port(): number {
+    return this._port;
   }
 
   get baseUrl(): string {
-    return `http://${this.host}:${this.port}`;
+    return `http://${this.host}:${this._port}`;
+  }
+
+  updatePort(nextPort: number): void {
+    if (nextPort === this._port) return;
+    this._port = nextPort;
+    if (this.ws && !this.closed) {
+      this.openEventSocket();
+    }
   }
 
   setToken(token: string | null): void {
     this.clientToken = token;
   }
 
-  async getHealth(timeoutMs = 5000): Promise<PhoneHealth> {
+  getToken(): string | null {
+    return this.clientToken;
+  }
+
+  async getHealth(timeoutMs = 4500): Promise<PhoneHealth> {
     return this.requestJson<PhoneHealth>("GET", "/bridge/v1/health", { timeoutMs, auth: false });
   }
 
-  async triggerSelfCheck(timeoutMs = 8000): Promise<PhoneHealth> {
-    return this.requestJson<PhoneHealth>("POST", "/bridge/v1/selfcheck", { timeoutMs, auth: true });
-  }
-
-  async enableWirelessAdbViaShizuku(port = 5555, timeoutMs = 10000): Promise<{ ok: boolean; message: string; adbTcpPort?: number }> {
-    return this.requestJson("POST", "/bridge/v1/shizuku/enable-tcpip", {
-      body: { port },
-      timeoutMs,
-      auth: true,
+  /** Loopback-only trusted one-click ADB pairing (no manual second code required). */
+  async localPair(
+    clientName: string,
+    platform = process.platform,
+    transport: "adb-usb" | "adb-wireless" = "adb-usb"
+  ): Promise<PairResponse> {
+    const res = await this.requestJson<PairResponse>("POST", "/bridge/v1/local-pair", {
+      body: { clientName, platform, transport, trustConfirmed: true },
+      auth: false,
+      timeoutMs: 8000,
     });
+    this.clientToken = res.clientToken;
+    return res;
   }
 
+  /** Legacy/fallback 8-character one-time code pairing. */
   async pair(code: string, clientName: string, platform = process.platform): Promise<PairResponse> {
     const res = await this.requestJson<PairResponse>("POST", "/bridge/v1/pair", {
-      body: { code, clientName, platform },
+      body: { code, clientName, platform, transport: "adb" },
       auth: false,
       timeoutMs: 8000,
     });
@@ -256,20 +157,28 @@ export class PhoneBridgeClient extends EventEmitter {
   }
 
   async listTools(): Promise<{ rev: string; tools: PhoneToolDefinition[] }> {
-    return this.requestJson("GET", "/bridge/v1/tools", { auth: true, timeoutMs: 10000 });
+    return this.requestWithRetry(
+      () => this.requestJson<{ rev: string; tools: PhoneToolDefinition[] }>("GET", "/bridge/v1/tools", { auth: true, timeoutMs: 10_000 }),
+      true
+    );
   }
 
   async executeTool(
     name: string,
     args: Record<string, unknown>,
-    options: { callId?: string; signal?: AbortSignal; timeoutMs?: number } = {}
+    options: { callId?: string; signal?: AbortSignal; timeoutMs?: number; idempotent?: boolean } = {}
   ): Promise<PhoneToolExecuteResult> {
-    return this.requestJson<PhoneToolExecuteResult>("POST", "/bridge/v1/tools/execute", {
-      body: { name, args, callId: options.callId },
-      auth: true,
-      signal: options.signal,
-      timeoutMs: options.timeoutMs ?? 120_000,
-    });
+    return this.requestWithRetry(
+      () =>
+        this.requestJson<PhoneToolExecuteResult>("POST", "/bridge/v1/tools/execute", {
+          body: { name, args, callId: options.callId },
+          auth: true,
+          signal: options.signal,
+          timeoutMs: options.timeoutMs ?? 120_000,
+        }),
+      Boolean(options.idempotent),
+      options.signal
+    );
   }
 
   async listClients(): Promise<{ clients: AuthorizedClientSummary[] }> {
@@ -280,66 +189,6 @@ export class PhoneBridgeClient extends EventEmitter {
     return this.requestJson("DELETE", `/bridge/v1/clients/${encodeURIComponent(clientId)}`, {
       auth: true,
       timeoutMs: 8000,
-    });
-  }
-
-  async listPhoneSessions(): Promise<{ sessions: unknown[] }> {
-    return this.requestJson("GET", "/bridge/v1/dsh/sessions", { auth: true, timeoutMs: 10000 });
-  }
-
-  async readPhoneSession(sessionId: string): Promise<Record<string, unknown>> {
-    return this.requestJson("GET", `/bridge/v1/dsh/sessions/${encodeURIComponent(sessionId)}`, {
-      auth: true,
-      timeoutMs: 15000,
-    });
-  }
-
-  async sendPhonePrompt(input: {
-    sessionId?: string;
-    prompt: string;
-    waitForReply?: boolean;
-    timeoutMs?: number;
-  }): Promise<Record<string, unknown>> {
-    return this.requestJson("POST", "/bridge/v1/dsh/prompt", {
-      body: {
-        sessionId: input.sessionId,
-        prompt: input.prompt,
-        waitForReply: input.waitForReply ?? true,
-      },
-      auth: true,
-      timeoutMs: input.timeoutMs ?? 120_000,
-    });
-  }
-
-  /** Open multiplexed Shizuku H.264 / snapshot screen WebSocket over the bridge port. */
-  openScreenStream(options: { quality?: QualityPreset; displayId?: number } = {}): PhoneScreenStreamHandle {
-    const params = new URLSearchParams();
-    params.set("quality", options.quality ?? "balanced");
-    params.set("displayId", String(options.displayId ?? 0));
-    const url = `ws://${this.host}:${this.port}/bridge/v1/screen/stream?${params.toString()}`;
-    const handle = new PhoneScreenStreamHandle(url, this.clientToken, () => {
-      this.screenStreams.delete(handle);
-    });
-    handle.on("revoked", (msg) => {
-      this.emit("revoked", msg);
-    });
-    this.screenStreams.add(handle);
-    return handle;
-  }
-
-  async fetchBridgeScreenshotPng(displayId = 0, timeoutMs = 15_000): Promise<Buffer> {
-    const path = `/bridge/v1/screen/snapshot?displayId=${encodeURIComponent(String(displayId))}&timeoutMs=${encodeURIComponent(String(timeoutMs))}`;
-    return this.requestBuffer("GET", path, { auth: true, timeoutMs: timeoutMs + 2000 });
-  }
-
-  async sendBridgeScreenControl(
-    command: ScreenControlCommand,
-    timeoutMs = 8000
-  ): Promise<{ ok: boolean; message?: string }> {
-    return this.requestJson<{ ok: boolean; message?: string }>("POST", "/bridge/v1/screen/control", {
-      body: command,
-      auth: true,
-      timeoutMs,
     });
   }
 
@@ -367,10 +216,10 @@ export class PhoneBridgeClient extends EventEmitter {
     timeoutMs?: number;
   }): AsyncGenerator<PhoneLlmStreamChunk> {
     if (!this.clientToken) {
-      throw new BridgeHttpError(401, "missing_token", "未配对：缺少持久化授权令牌");
+      throw new BridgeHttpError(401, "missing_token", "未配对：缺少持久化授权令牌", false);
     }
     if (req.signal?.aborted) {
-      throw new BridgeHttpError(0, "aborted", "Request aborted");
+      throw new BridgeHttpError(0, "aborted", "Request aborted", false);
     }
 
     const bodyObj: Record<string, unknown> = {
@@ -388,7 +237,7 @@ export class PhoneBridgeClient extends EventEmitter {
 
     let httpReq: http.ClientRequest | null = null;
     const onAbort = () => {
-      httpReq?.destroy(new BridgeHttpError(0, "aborted", "Request aborted"));
+      httpReq?.destroy(new BridgeHttpError(0, "aborted", "Request aborted", false));
     };
     req.signal?.addEventListener("abort", onAbort, { once: true });
 
@@ -397,11 +246,11 @@ export class PhoneBridgeClient extends EventEmitter {
         httpReq = http.request(
           {
             host: this.host,
-            port: this.port,
+            port: this._port,
             method: "POST",
             path: "/bridge/v1/llm/stream",
             headers: {
-              Host: `${this.host}:${this.port}`,
+              Host: `${this.host}:${this._port}`,
               Accept: "application/x-ndjson, application/json",
               Authorization: `Bearer ${this.clientToken}`,
               "Content-Type": "application/json; charset=utf-8",
@@ -411,11 +260,14 @@ export class PhoneBridgeClient extends EventEmitter {
           (incoming) => resolve(incoming)
         );
         httpReq.setTimeout(timeoutMs, () => {
-          httpReq?.destroy(new BridgeHttpError(0, "timeout", "Request POST /bridge/v1/llm/stream timed out"));
+          httpReq?.destroy(new BridgeHttpError(0, "ETIMEDOUT", "Request POST /bridge/v1/llm/stream timed out", true));
         });
         httpReq.on("error", (err) => {
           if (err instanceof BridgeHttpError) reject(err);
-          else reject(new BridgeHttpError(0, "network_error", err.message));
+          else {
+            const code = (err as NodeJS.ErrnoException).code || "network_error";
+            reject(new BridgeHttpError(0, code, err.message, true));
+          }
         });
         httpReq.write(payload);
         httpReq.end();
@@ -434,13 +286,13 @@ export class PhoneBridgeClient extends EventEmitter {
         } catch {
           parsed = { raw: rawText };
         }
-        const errObj = (parsed as { error?: { code?: string; message?: string } })?.error;
+        const errObj = (parsed as { error?: { code?: string; message?: string; retryable?: boolean; hint?: string } })?.error;
         const code = errObj?.code ?? `http_${status}`;
         const message = errObj?.message ?? `HTTP ${status}`;
         if (status === 401 && (code === "token_invalid_or_revoked" || code === "token_revoked")) {
           this.emit("revoked", { type: "token_revoked", code, message });
         }
-        throw new BridgeHttpError(status, code, message);
+        throw new BridgeHttpError(status, code, message, errObj?.retryable, errObj?.hint);
       }
 
       const decoder = new StringDecoder("utf8");
@@ -479,7 +331,6 @@ export class PhoneBridgeClient extends EventEmitter {
     }
   }
 
-  /** Measure round-trip latency over the active bridge tunnel and return latest health snapshot. */
   async pingWithHealth(timeoutMs = 3000): Promise<{ rttMs: number; health: PhoneHealth }> {
     const t0 = performance.now();
     const health = await this.getHealth(timeoutMs);
@@ -489,13 +340,6 @@ export class PhoneBridgeClient extends EventEmitter {
     };
   }
 
-  /** Measure round-trip latency over the active bridge tunnel. */
-  async pingRttMs(timeoutMs = 3000): Promise<number> {
-    const { rttMs } = await this.pingWithHealth(timeoutMs);
-    return rttMs;
-  }
-
-  /** Subscribe to live phone bridge events (`tools_changed`, `token_revoked`, `handoff_requested`). */
   connectEvents(): void {
     this.closed = false;
     this.openEventSocket();
@@ -504,7 +348,7 @@ export class PhoneBridgeClient extends EventEmitter {
   private openEventSocket(): void {
     if (this.closed || !this.clientToken) return;
     this.clearEventSocket();
-    const url = `ws://${this.host}:${this.port}/bridge/v1/events`;
+    const url = `ws://${this.host}:${this._port}/bridge/v1/events`;
     const ws = new WebSocket(url, {
       headers: {
         Authorization: `Bearer ${this.clientToken}`,
@@ -557,13 +401,13 @@ export class PhoneBridgeClient extends EventEmitter {
         return;
       }
       if (!this.closed) {
-        this.reconnectTimer = setTimeout(() => this.openEventSocket(), 3000);
+        this.reconnectTimer = setTimeout(() => this.openEventSocket(), 2500);
         this.reconnectTimer.unref?.();
       }
     });
 
     ws.on("error", () => {
-      // Handled by close/unexpected-response.
+      // Handled via close / unexpected-response.
     });
   }
 
@@ -594,10 +438,26 @@ export class PhoneBridgeClient extends EventEmitter {
   close(): void {
     this.closed = true;
     this.clearEventSocket();
-    for (const stream of [...this.screenStreams]) {
-      stream.close();
+  }
+
+  private async requestWithRetry<T>(fn: () => Promise<T>, retryIdempotent: boolean, signal?: AbortSignal): Promise<T> {
+    try {
+      return await fn();
+    } catch (err) {
+      if (!retryIdempotent || signal?.aborted || !(err instanceof BridgeHttpError) || !err.retryable) {
+        throw err;
+      }
+      if (this.onTunnelError) {
+        const nextPort = await this.onTunnelError(err);
+        if (typeof nextPort === "number" && nextPort > 0) {
+          this.updatePort(nextPort);
+        }
+      } else {
+        await new Promise((r) => setTimeout(r, 400));
+      }
+      if (signal?.aborted) throw err;
+      return fn();
     }
-    this.screenStreams.clear();
   }
 
   private async requestJson<T>(
@@ -617,17 +477,6 @@ export class PhoneBridgeClient extends EventEmitter {
     }
   }
 
-  private requestBuffer(
-    method: string,
-    path: string,
-    options: { body?: unknown; auth?: boolean; timeoutMs?: number; signal?: AbortSignal } = {}
-  ): Promise<Buffer> {
-    return this.requestRaw(method, path, {
-      ...options,
-      accept: "image/png, application/octet-stream, */*",
-    });
-  }
-
   private requestRaw(
     method: string,
     path: string,
@@ -635,16 +484,16 @@ export class PhoneBridgeClient extends EventEmitter {
   ): Promise<Buffer> {
     return new Promise((resolve, reject) => {
       if (options.signal?.aborted) {
-        reject(new BridgeHttpError(0, "aborted", "Request aborted"));
+        reject(new BridgeHttpError(0, "aborted", "Request aborted", false));
         return;
       }
       const headers: Record<string, string> = {
-        Host: `${this.host}:${this.port}`,
+        Host: `${this.host}:${this._port}`,
         Accept: options.accept ?? "application/json",
       };
       if (options.auth) {
         if (!this.clientToken) {
-          reject(new BridgeHttpError(401, "missing_token", "未配对：缺少持久化授权令牌"));
+          reject(new BridgeHttpError(401, "missing_token", "未配对：缺少持久化授权令牌", false));
           return;
         }
         headers.Authorization = `Bearer ${this.clientToken}`;
@@ -659,7 +508,7 @@ export class PhoneBridgeClient extends EventEmitter {
       const req = http.request(
         {
           host: this.host,
-          port: this.port,
+          port: this._port,
           method,
           path,
           headers,
@@ -682,35 +531,40 @@ export class PhoneBridgeClient extends EventEmitter {
             } catch {
               parsed = { raw: rawText };
             }
-            const errObj = (parsed as { error?: { code?: string; message?: string } })?.error;
+            const errObj = (parsed as { error?: { code?: string; message?: string; retryable?: boolean; hint?: string } })?.error;
             const code = errObj?.code ?? `http_${status}`;
             const message = errObj?.message ?? `HTTP ${status}`;
             if (status === 401 && (code === "token_invalid_or_revoked" || code === "token_revoked")) {
               this.emit("revoked", { type: "token_revoked", code, message });
             }
-            reject(new BridgeHttpError(status, code, message));
+            reject(new BridgeHttpError(status, code, message, errObj?.retryable, errObj?.hint));
           });
         }
       );
 
       const onAbort = () => {
-        req.destroy(new BridgeHttpError(0, "aborted", "Request aborted"));
+        req.destroy(new BridgeHttpError(0, "aborted", "Request aborted", false));
       };
       const cleanup = () => {
         options.signal?.removeEventListener("abort", onAbort);
       };
       options.signal?.addEventListener("abort", onAbort, { once: true });
 
-      req.setTimeout(options.timeoutMs ?? 10_000, () => {
-        req.destroy(new BridgeHttpError(0, "timeout", `Request ${method} ${path} timed out`));
+      req.setTimeout(options.timeoutMs ?? 12_000, () => {
+        req.destroy(new BridgeHttpError(0, "ETIMEDOUT", `Request ${method} ${path} timed out`, true));
       });
       req.on("error", (err) => {
         cleanup();
         if (err instanceof BridgeHttpError) reject(err);
-        else reject(new BridgeHttpError(0, "network_error", err.message));
+        else {
+          const code = (err as NodeJS.ErrnoException).code || "network_error";
+          reject(new BridgeHttpError(0, code, err.message, true));
+        }
       });
       if (payload) req.write(payload);
       req.end();
     });
   }
 }
+
+export { BridgeClient as PhoneBridgeClient };

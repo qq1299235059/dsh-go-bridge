@@ -1,4 +1,4 @@
-import { PcBridgeController, type PcBridgeConfig } from "./bridge-controller.js";
+import { PcBridgeService, type PcBridgeConfig } from "./pc-bridge-service.js";
 import { mountPhoneLlmAdapter } from "./phone-llm-adapter.js";
 import { mountPcBridgeWebRoutes } from "./web-routes.js";
 
@@ -13,24 +13,24 @@ export function apply(
   },
   config: PcBridgeConfig = {}
 ) {
-  const controller = new PcBridgeController(ctx, config);
-  ctx.provide?.("dshGoBridge", controller);
+  const service = new PcBridgeService(ctx, config);
+  ctx.provide?.("dshGoBridge", service);
 
-  const webRoutes = mountPcBridgeWebRoutes(ctx, controller);
-  const phoneLlm = mountPhoneLlmAdapter(ctx, controller);
-  controller.start();
+  const webRoutes = mountPcBridgeWebRoutes(ctx, service);
+  const phoneLlm = mountPhoneLlmAdapter(ctx, service);
+  service.start();
 
   ctx.effect?.(() => () => {
     phoneLlm.dispose();
     webRoutes.dispose();
-    void controller.stop();
-  }, "dsh-plugin-go-bridge-pc: controller");
+    void service.stop();
+  }, "dsh-plugin-go-bridge-pc: service");
 
-  return { controller, webRoutes, phoneLlm };
+  return { service, controller: service, webRoutes, phoneLlm };
 }
 
-export * from "./bridge-controller.js";
+export * from "./pc-bridge-service.js";
 export * from "./phone-llm-adapter.js";
 export * from "./preset-tools.js";
-export * from "./remote-tool-registrar.js";
+export * from "./reliable-tool-bus.js";
 export * from "./web-routes.js";

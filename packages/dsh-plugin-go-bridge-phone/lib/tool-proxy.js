@@ -1,15 +1,14 @@
 import { randomUUID } from "node:crypto";
 
 const SELF_PREFIX = "dshgo_bridge_";
+const IMAGE_COMPRESS_THRESHOLD_BYTES = 3 * 1024 * 1024;
 
 function isPlainObject(v) {
   return typeof v === "object" && v !== null && !Array.isArray(v);
 }
 
-function normalizeSchema(def) {
+export function normalizeSchema(def) {
   if (isPlainObject(def.parameters)) {
-    // Handle both raw JSON Schema (`{ type: 'object', properties: ... }`)
-    // and DSH author shorthand (`{ propName: { type: 'string', required: true } }`).
     if (def.parameters.type === "object" && isPlainObject(def.parameters.properties)) {
       return def.parameters;
     }
@@ -33,6 +32,97 @@ function normalizeSchema(def) {
   return { type: "object", properties: {} };
 }
 
+/**
+ * Light schema-guided argument coercion for LLM tool calls (e.g., `"540"` -> `540`, `"true"` -> `true`).
+ */
+export function coerceArgsBySchema(rawArgs, schema) {
+  if (!isPlainObject(rawArgs)) return {};
+  const properties = isPlainObject(schema?.properties) ? schema.properties : null;
+  if (!properties) return { ...rawArgs };
+
+  const out = { ...rawArgs };
+  for (const [key, propSchema] of Object.entries(properties)) {
+    if (!(key in out) || !isPlainObject(propSchema)) continue;
+    const val = out[key];
+    const targetType = Array.isArray(propSchema.type) ? propSchema.type.find((t) => t !== "null") : propSchema.type;
+
+    if ((targetType === "number" || targetType === "integer") && typeof val === "string") {
+      const trimmed = val.trim();
+      if (trimmed !== "" && /^-?\d+(?:\.\d+)?$/.test(trimmed)) {
+        const parsed = Number(trimmed);
+        if (Number.isFinite(parsed)) {
+          out[key] = targetType === "integer" ? Math.round(parsed) : parsed;
+        }
+      }
+    } else if (targetType === "boolean" && typeof val === "string") {
+      const lower = val.trim().toLowerCase();
+      if (lower === "true" || lower === "1") out[key] = true;
+      else if (lower === "false" || lower === "0") out[key] = false;
+    } else if (targetType === "string" && (typeof val === "number" || typeof val === "boolean")) {
+      out[key] = String(val);
+    } else if ((targetType === "object" || targetType === "array") && typeof val === "string") {
+      const trimmed = val.trim();
+      if (
+        (targetType === "object" && trimmed.startsWith("{") && trimmed.endsWith("}")) ||
+        (targetType === "array" && trimmed.startsWith("[") && trimmed.endsWith("]"))
+      ) {
+        try {
+          const parsed = JSON.parse(trimmed);
+          if (targetType === "array" ? Array.isArray(parsed) : isPlainObject(parsed)) {
+            out[key] = parsed;
+          }
+        } catch {
+          // Keep original string if invalid JSON.
+        }
+      }
+    }
+  }
+  return out;
+}
+
+let cachedSharp = undefined;
+async function tryLoadSharp() {
+  if (cachedSharp !== undefined) return cachedSharp;
+  try {
+    const mod = await import("sharp");
+    cachedSharp = mod?.default ?? mod;
+  } catch {
+    cachedSharp = null;
+  }
+  return cachedSharp;
+}
+
+/**
+ * Automatically compress oversized images (e.g. > 3MB raw PNG screenshots) to WebP/JPEG
+ * when `sharp` is available in the host runtime, preventing 413 payload errors and speeding up transfers.
+ */
+async function maybeCompressImageBlock(block) {
+  if (!block || block.type !== "image" || typeof block.data !== "string") return block;
+  const approxBytes = Math.floor((block.data.length * 3) / 4);
+  if (approxBytes <= IMAGE_COMPRESS_THRESHOLD_BYTES) return block;
+
+  const sharp = await tryLoadSharp();
+  if (!sharp) return block;
+
+  try {
+    const inputBuf = Buffer.from(block.data, "base64");
+    const webpBuf = await sharp(inputBuf)
+      .resize({ width: 1440, height: 1440, fit: "inside", withoutEnlargement: true })
+      .webp({ quality: 82 })
+      .toBuffer();
+    if (webpBuf.byteLength > 0 && webpBuf.byteLength < inputBuf.byteLength) {
+      return {
+        type: "image",
+        mimeType: "image/webp",
+        data: webpBuf.toString("base64"),
+      };
+    }
+  } catch {
+    // Fall back to original bytes if sharp fails.
+  }
+  return block;
+}
+
 function classifyToolSource(name) {
   if (name.startsWith("mcp__phone__")) return "phone-control";
   if (name.startsWith("mcp__")) return "mcp";
@@ -41,8 +131,10 @@ function classifyToolSource(name) {
 }
 
 /**
- * Exposes all agent tools registered inside phone `dsh-Go` (`ctx.tools`) over the
- * authenticated bridge so PC-side DSH can invoke them using PC's own API endpoint.
+ * Hardened phone tool proxy:
+ * - Light schema-guided argument coercion (`"540"` -> `540`)
+ * - Oversized screenshot auto-compression
+ * - Consistent structured errors `{ ok: false, error: { code, message, retryable, hint } }`
  */
 export class PhoneToolProxy {
   constructor(ctx, options = {}) {
@@ -105,18 +197,36 @@ export class PhoneToolProxy {
     };
   }
 
-  async executeTool(name, args, options = {}) {
+  async executeTool(name, rawArgs, options = {}) {
     const toolsSvc = this.getToolsService();
     if (!toolsSvc) {
-      return { ok: false, error: { code: "tools_unavailable", message: "手机端 dsh-Go 工具服务未就绪" } };
+      return {
+        ok: false,
+        error: {
+          code: "tools_unavailable",
+          message: "手机端 dsh-Go 工具服务未就绪",
+          retryable: true,
+          hint: "请等待手机端 dsh-Go 启动完成后重试",
+        },
+      };
     }
     const defs = this.listDefinitions();
     const def = defs.find((d) => d.name === name);
     if (!def) {
-      return { ok: false, error: { code: "tool_not_found", message: `手机端未找到工具：${name}` } };
+      return {
+        ok: false,
+        error: {
+          code: "tool_not_found",
+          message: `手机端未找到工具：${name}`,
+          retryable: false,
+          hint: "检查手机端插件或 MCP 服务是否已启用",
+        },
+      };
     }
 
-    // Notify PC side if phone AI/tool requests manual user handoff (e.g. CAPTCHA/payment/login).
+    const schema = normalizeSchema(def);
+    const args = coerceArgsBySchema(rawArgs, schema);
+
     if (name === "mcp__phone__handoff") {
       this.onHandoff?.({
         tool: name,
@@ -141,9 +251,16 @@ export class PhoneToolProxy {
     try {
       let value;
       if (typeof def.execute === "function") {
-        value = await def.execute(isPlainObject(args) ? args : {}, execContext);
+        value = await def.execute(args, execContext);
       } else {
-        return { ok: false, error: { code: "tool_not_executable", message: `工具 ${name} 缺少 execute 方法` } };
+        return {
+          ok: false,
+          error: {
+            code: "tool_not_executable",
+            message: `工具 ${name} 缺少 execute 方法`,
+            retryable: false,
+          },
+        };
       }
 
       const normalizeBlock = (b) => {
@@ -159,8 +276,7 @@ export class PhoneToolProxy {
       };
 
       let blocks = [];
-      // Prefer raw MCP `value.content` directly because `@deepseek-ai/dsh-mcp-client`'s
-      // `output.render()` replaces image blocks with `[image unavailable: ...]` text placeholders.
+      // Prefer raw MCP `value.content` so raw image data is preserved for PC `ctx.attachments` persistence
       if (isPlainObject(value) && Array.isArray(value.content)) {
         const extracted = value.content.map(normalizeBlock).filter(Boolean);
         if (extracted.some((b) => b.type === "image") || extracted.length > 0) {
@@ -188,14 +304,21 @@ export class PhoneToolProxy {
           },
         ];
       }
+
+      blocks = await Promise.all(blocks.map((b) => maybeCompressImageBlock(b)));
+
       return { ok: true, value, blocks };
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
+      const isAborted = controller.signal.aborted;
+      const isTransient = /ECONNRESET|ETIMEDOUT|EPIPE|temporarily|busy|timeout/i.test(msg);
       return {
         ok: false,
         error: {
-          code: controller.signal.aborted ? "aborted" : "execution_failed",
+          code: isAborted ? "aborted" : isTransient ? "transient_error" : "execution_failed",
           message: msg,
+          retryable: !isAborted && isTransient,
+          ...(isTransient ? { hint: "手机端工具暂时繁忙或超时，可重试" } : {}),
         },
       };
     }

@@ -5,8 +5,9 @@ import net from "node:net";
 import { promisify } from "node:util";
 import { Adb, AdbServerClient } from "@yume-chan/adb";
 import { AdbServerNodeTcpConnector } from "@yume-chan/adb-server-node-tcp";
-import type { AdbDeviceInfo, DisplayInfo } from "../types.js";
-import { parseDumpsysDisplays } from "./display-parser.js";
+import { parseDumpsysDisplays } from "../adb/display-parser.js";
+import type { AdbDeviceInfo, AdbMdnsService, DisplayInfo } from "../types.js";
+import { parseAdbMdnsServices } from "./adb-mdns.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -77,9 +78,8 @@ export async function allocateLocalPort(): Promise<number> {
 }
 
 /**
- * Unified ADB manager talking to the standard ADB server (`127.0.0.1:5037`) via
- * `@yume-chan/adb-server-node-tcp` plus CLI helpers for pairing, forwarding, and
- * cross-network endpoints. Coexists cleanly with `adb.exe` and Android Studio.
+ * Streamlined ADB manager talking to the standard ADB server (`127.0.0.1:5037`) via
+ * `@yume-chan/adb-server-node-tcp` plus CLI helpers for pair / connect / tcpip / forward / mdns.
  */
 export class AdbManager extends EventEmitter {
   private adbBin: string;
@@ -87,9 +87,6 @@ export class AdbManager extends EventEmitter {
   private readonly adbPort: number;
   private readonly serverClient: AdbServerClient;
   private readonly forwards = new Map<string, ForwardMapping>();
-  private readonly reverses = new Map<string, { serial: string; remotePort: number; localPort: number }>();
-  private pollTimer: NodeJS.Timeout | null = null;
-  private lastSignature = "";
   private devices: AdbDeviceInfo[] = [];
 
   constructor(options: AdbManagerOptions = {}) {
@@ -181,18 +178,39 @@ export class AdbManager extends EventEmitter {
                   "-s",
                   dev.serial,
                   "shell",
-                  "getprop ro.build.version.release; getprop ro.build.version.sdk; dumpsys battery | grep level; ip -f inet addr show wlan0 2>/dev/null | grep inet",
+                  [
+                    'echo "REL=$(getprop ro.build.version.release)"',
+                    'echo "SDK=$(getprop ro.build.version.sdk)"',
+                    'echo "SER=$(getprop ro.serialno)"',
+                    'echo "AID=$(settings get secure android_id 2>/dev/null)"',
+                    'echo "BAT=$(dumpsys battery 2>/dev/null | grep -m1 level)"',
+                    'echo "IP=$(ip -f inet addr show wlan0 2>/dev/null | grep -m1 inet)"',
+                  ].join("; "),
                 ],
                 5000
               );
-              const lines = info.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
-              if (lines[0]) dev.androidVersion = lines[0];
-              const sdk = Number(lines[1]);
-              if (Number.isInteger(sdk) && sdk > 0) dev.apiLevel = sdk;
-              const bat = info.match(/level:\s*(\d+)/i);
-              if (bat) dev.batteryLevel = Number(bat[1]);
-              const ipMatch = info.match(/inet\s+(\d+\.\d+\.\d+\.\d+)\//);
-              if (ipMatch) dev.wlanIp = ipMatch[1];
+              for (const line of info.split(/\r?\n/)) {
+                const l = line.trim();
+                if (l.startsWith("REL=")) {
+                  const v = l.slice(4).trim();
+                  if (v) dev.androidVersion = v;
+                } else if (l.startsWith("SDK=")) {
+                  const sdk = Number(l.slice(4).trim());
+                  if (Number.isInteger(sdk) && sdk > 0) dev.apiLevel = sdk;
+                } else if (l.startsWith("SER=")) {
+                  const v = l.slice(4).trim();
+                  if (v && v !== "unknown") dev.roSerial = v;
+                } else if (l.startsWith("AID=")) {
+                  const v = l.slice(4).trim();
+                  if (v && v !== "null") dev.androidId = v;
+                } else if (l.startsWith("BAT=")) {
+                  const m = l.match(/level:\s*(\d+)/i);
+                  if (m) dev.batteryLevel = Number(m[1]);
+                } else if (l.startsWith("IP=")) {
+                  const m = l.match(/inet\s+(\d+\.\d+\.\d+\.\d+)\//);
+                  if (m) dev.wlanIp = m[1];
+                }
+              }
             } catch {
               // Best-effort enrichment.
             }
@@ -204,34 +222,19 @@ export class AdbManager extends EventEmitter {
     return parsed;
   }
 
-  startTracking(intervalMs = 3000): void {
-    if (this.pollTimer) return;
-    const tick = async () => {
-      try {
-        const list = await this.listDevices(true);
-        const sig = JSON.stringify(list.map((d) => [d.serial, d.state, d.batteryLevel, d.wlanIp]));
-        if (sig !== this.lastSignature) {
-          this.lastSignature = sig;
-          this.emit("devices", list);
-        }
-      } catch {
-        // Ignore transient server restart errors.
-      }
-    };
-    void tick();
-    this.pollTimer = setInterval(tick, intervalMs);
-    this.pollTimer.unref?.();
-  }
-
-  stopTracking(): void {
-    if (this.pollTimer) {
-      clearInterval(this.pollTimer);
-      this.pollTimer = null;
-    }
-  }
-
   getCachedDevices(): AdbDeviceInfo[] {
     return [...this.devices];
+  }
+
+  /** Query `adb mdns services` to discover Android 11+ dynamic wireless debugging ports. */
+  async listMdnsServices(): Promise<AdbMdnsService[]> {
+    await this.ensureServer();
+    try {
+      const out = await this.execAdb(["mdns", "services"], 5000);
+      return parseAdbMdnsServices(out);
+    } catch {
+      return [];
+    }
   }
 
   /** Create a Tango `@yume-chan/adb` client bound to a specific serial for scrcpy streaming. */
@@ -246,39 +249,41 @@ export class AdbManager extends EventEmitter {
     await this.ensureServer();
     const out = await this.execAdb(["pair", hostPort.trim(), pairingCode.trim()], 15_000);
     if (/failed|error/i.test(out) && !/successfully paired/i.test(out)) {
-      throw new Error(out.trim() || "ADB wireless pairing failed");
+      throw new Error(out.trim() || "ADB 无线调试配对失败");
     }
     return out.trim();
   }
 
-  /** Connect to wireless LAN or cross-network (Tailscale/FRP/SSH) ADB endpoint. */
+  /** Connect to wireless ADB endpoint (`ip:port`). */
   async connectEndpoint(hostPort: string): Promise<string> {
     await this.ensureServer();
     const target = hostPort.includes(":") ? hostPort.trim() : `${hostPort.trim()}:5555`;
-    const out = await this.execAdb(["connect", target], 12_000);
+    const out = await this.execAdb(["connect", target], 10_000);
     if (/cannot connect|unable to connect|failed/i.test(out) && !/connected to/i.test(out)) {
-      throw new Error(out.trim() || `Unable to connect to ${target}`);
+      throw new Error(out.trim() || `无法连接 ADB 端点 ${target}`);
     }
     return out.trim();
   }
 
   async disconnectEndpoint(hostPort: string): Promise<string> {
     await this.ensureServer();
-    return (await this.execAdb(["disconnect", hostPort.trim()], 8000)).trim();
+    return (await this.execAdb(["disconnect", hostPort.trim()], 6000)).trim();
   }
 
-  /** Switch a USB-connected phone to TCP/IP ADB and connect over Wi-Fi automatically. */
-  async switchUsbToWireless(serial: string, port = 5555): Promise<{ endpoint: string; output: string }> {
+  /** Enable ADB TCP/IP (default 5555) on a USB-connected phone and return its Wi-Fi endpoint. */
+  async switchUsbToWireless(serial: string, port = 5555): Promise<{ wlanIp: string; endpoint: string; output: string }> {
     await this.ensureServer();
     const ipOut = await this.execAdb(["-s", serial, "shell", "ip -f inet addr show wlan0"], 5000);
     const match = ipOut.match(/inet\s+(\d+\.\d+\.\d+\.\d+)\//);
-    if (!match) throw new Error("未检测到手机 Wi-Fi (wlan0) IP 地址，请确认手机已连接 Wi-Fi");
-    const ip = match[1];
+    if (!match) {
+      throw new Error("未检测到手机 Wi-Fi (wlan0) IP 地址，请确认手机与电脑连接同一 Wi-Fi");
+    }
+    const wlanIp = match[1];
     await this.execAdb(["-s", serial, "tcpip", String(port)], 10_000);
     await new Promise((r) => setTimeout(r, 1200));
-    const endpoint = `${ip}:${port}`;
+    const endpoint = `${wlanIp}:${port}`;
     const output = await this.connectEndpoint(endpoint);
-    return { endpoint, output };
+    return { wlanIp, endpoint, output };
   }
 
   async forwardPort(serial: string, remotePort: number, preferredLocalPort?: number): Promise<ForwardMapping> {
@@ -286,7 +291,6 @@ export class AdbManager extends EventEmitter {
     const key = `${serial}:${remotePort}`;
     const existing = this.forwards.get(key);
     if (existing) {
-      // Re-assert forward idempotently in case adbd restarted.
       try {
         await this.execAdb(["-s", serial, "forward", `tcp:${existing.localPort}`, `tcp:${remotePort}`], 6000);
         return existing;
@@ -313,28 +317,9 @@ export class AdbManager extends EventEmitter {
     }
   }
 
-  async reversePort(serial: string, remotePort: number, localPort: number): Promise<void> {
-    await this.ensureServer();
-    await this.execAdb(["-s", serial, "reverse", `tcp:${remotePort}`, `tcp:${localPort}`], 6000);
-    this.reverses.set(`${serial}:${remotePort}`, { serial, remotePort, localPort });
-  }
-
-  async removeReverse(serial: string, remotePort: number): Promise<void> {
-    const key = `${serial}:${remotePort}`;
-    this.reverses.delete(key);
-    try {
-      await this.execAdb(["-s", serial, "reverse", "--remove", `tcp:${remotePort}`], 5000);
-    } catch {
-      // Ignore.
-    }
-  }
-
   async cleanupAllTunnels(): Promise<void> {
     for (const m of [...this.forwards.values()]) {
       await this.removeForward(m.serial, m.remotePort);
-    }
-    for (const r of [...this.reverses.values()]) {
-      await this.removeReverse(r.serial, r.remotePort);
     }
   }
 
@@ -342,7 +327,6 @@ export class AdbManager extends EventEmitter {
     const out = await this.execAdb(["-s", serial, "shell", "dumpsys display"], 8000);
     const displays = parseDumpsysDisplays(out);
     if (displays.length === 0) {
-      // Fallback: wm size
       try {
         const wm = await this.execAdb(["-s", serial, "shell", "wm size"], 5000);
         const m = wm.match(/(\d+)x(\d+)/);

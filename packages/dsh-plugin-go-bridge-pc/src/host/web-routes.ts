@@ -2,17 +2,18 @@ import type http from "node:http";
 import { STATUS_CODES } from "node:http";
 import {
   encodeBinaryVideoFrame,
+  normalizeQualityPreset,
   type ControlMode,
-  type QualityMode,
   type ScreenControlCommand,
   type ToolScopeMode,
   type VideoFramePacket,
 } from "@dsh-go-bridge/core";
 import { WebSocket, WebSocketServer } from "ws";
-import type { PcBridgeController } from "./bridge-controller.js";
+import type { PcBridgeService } from "./pc-bridge-service.js";
 
 const PREFIX = "/dsh-go-bridge";
 const WS_PATH = "/dsh-go-bridge/ws";
+const WS_SCREEN_ALIAS = "/bridge/screen";
 
 interface WebServerLike {
   register: (route: {
@@ -69,8 +70,9 @@ function readJsonBody(req: http.IncomingMessage): Promise<Record<string, unknown
 export { encodeBinaryVideoFrame };
 
 /**
- * Mounts `/dsh-go-bridge/*` HTTP + WebSocket routes on PC `dsh web`.
- * Every route strictly checks `connection.requestRejection(req)` before handling.
+ * Streamlined v2 HTTP + WebSocket routes on PC `dsh web`:
+ * - Unified state & single-step pairing API (`/pair/usb`, `/pair/wireless`)
+ * - Binary H.264 + 1-byte heartbeat screen WS with SPS/PPS replay and `request-keyframe`
  */
 export function mountPcBridgeWebRoutes(
   ctx: {
@@ -78,22 +80,23 @@ export function mountPcBridgeWebRoutes(
     get?: (name: string) => unknown;
     effect?: (cb: () => () => void, label?: string) => void;
   },
-  controller: PcBridgeController
+  service: PcBridgeService
 ): { handleHttp: (req: http.IncomingMessage, res: http.ServerResponse) => Promise<void>; dispose: () => void } {
   const wss = new WebSocketServer({ noServer: true });
   const clients = new Set<WebSocket>();
   let lastConfigFrame: Buffer | null = null;
-  let lastSnapshotFrame: Buffer | null = null;
+  let lastKeyframeFrame: Buffer | null = null;
+  let injectedConnection: ConnectionLike | undefined;
   const disposers: Array<() => void> = [];
 
   const checkGuard = (req: http.IncomingMessage): number | undefined => {
-    const conn = ctx.get?.("connection") as ConnectionLike | undefined;
+    const conn = injectedConnection ?? (ctx.get?.("connection") as ConnectionLike | undefined);
     if (!conn || typeof conn.requestRejection !== "function") return 503;
     return conn.requestRejection(req);
   };
 
   const broadcastState = () => {
-    const msg = JSON.stringify({ type: "state", state: controller.getState() });
+    const msg = JSON.stringify({ type: "state", state: service.getState() });
     for (const ws of clients) {
       if (ws.readyState === WebSocket.OPEN) ws.send(msg);
     }
@@ -103,13 +106,11 @@ export function mountPcBridgeWebRoutes(
     const bin = encodeBinaryVideoFrame(pkt);
     if (pkt.kind === "scrcpy-config") {
       lastConfigFrame = bin;
-      lastSnapshotFrame = null;
-    } else if (pkt.kind === "snapshot") {
-      lastSnapshotFrame = bin;
-      lastConfigFrame = null;
+      lastKeyframeFrame = null;
+    } else if (pkt.kind === "scrcpy-frame" && pkt.keyframe) {
+      lastKeyframeFrame = bin;
     }
     for (const ws of clients) {
-      // Backpressure guard: drop non-config delta frames if socket buffer is backed up
       if (ws.readyState === WebSocket.OPEN) {
         if (pkt.kind === "scrcpy-frame" && !pkt.keyframe && ws.bufferedAmount > 512 * 1024) continue;
         ws.send(bin);
@@ -117,14 +118,22 @@ export function mountPcBridgeWebRoutes(
     }
   };
 
-  controller.on("state", broadcastState);
-  controller.on("frame", broadcastFrame);
+  service.on("state", broadcastState);
+  service.on("frame", broadcastFrame);
 
   wss.on("connection", (ws) => {
     clients.add(ws);
-    ws.send(JSON.stringify({ type: "state", state: controller.getState() }));
-    if (lastConfigFrame) ws.send(lastConfigFrame);
-    else if (lastSnapshotFrame) ws.send(lastSnapshotFrame);
+    ws.send(JSON.stringify({ type: "state", state: service.getState() }));
+
+    // Replay cached SPS/PPS config + latest keyframe immediately so new/reconnected tabs render with zero delay
+    const cached = service.getCachedScrcpyFrames?.();
+    if (cached?.config) {
+      ws.send(encodeBinaryVideoFrame(cached.config));
+      if (cached.keyframe) ws.send(encodeBinaryVideoFrame(cached.keyframe));
+    } else if (lastConfigFrame) {
+      ws.send(lastConfigFrame);
+      if (lastKeyframeFrame) ws.send(lastKeyframeFrame);
+    }
 
     ws.on("message", async (raw, isBinary) => {
       if (isBinary) return;
@@ -135,12 +144,14 @@ export function mountPcBridgeWebRoutes(
           mode?: ControlMode;
         };
         if (msg.type === "control" && msg.command) {
-          const result = await controller.sendScreenControl(msg.command);
+          const result = await service.sendScreenControl(msg.command);
           if (!result.ok) {
             ws.send(JSON.stringify({ type: "control-rejected", ...result }));
           }
         } else if (msg.type === "set-control-mode" && (msg.mode === "view-only" || msg.mode === "takeover")) {
-          controller.setControlMode(msg.mode);
+          service.setControlMode(msg.mode);
+        } else if (msg.type === "request-keyframe") {
+          service.requestKeyframe();
         }
       } catch {
         // Ignore malformed client message.
@@ -163,127 +174,71 @@ export function mountPcBridgeWebRoutes(
 
     try {
       if (path === `${PREFIX}/api/state` && req.method === "GET") {
-        return sendJson(res, 200, controller.getState());
+        return sendJson(res, 200, service.getState());
       }
 
-      if (path === `${PREFIX}/api/refresh-devices` && req.method === "POST") {
-        let devices: unknown[] = [];
-        try {
-          devices = await controller.adb.listDevices(true);
-        } catch {
-          devices = [];
-        }
-        await controller.refreshPhoneSelfCheck();
-        const displays = controller.getState().activeSerial ? await controller.refreshDisplays() : controller.getState().displays;
-        return sendJson(res, 200, { devices, displays, state: controller.getState() });
-      }
-
-      if (path === `${PREFIX}/api/connect` && req.method === "POST") {
+      if (path === `${PREFIX}/api/pair/usb` && req.method === "POST") {
         const body = await readJsonBody(req);
-        const serial = String(body.serial || "").trim();
-        if (!serial) return sendJson(res, 400, { error: { code: "missing_serial", message: "Missing serial" } });
-        const state = await controller.connectDevice(serial, typeof body.bridgePort === "number" ? body.bridgePort : undefined);
+        const serial = typeof body.serial === "string" && body.serial.trim() ? body.serial.trim() : undefined;
+        const enableWireless = body.enableWireless !== false;
+        const state = await service.pairUsbDevice(serial, enableWireless);
         return sendJson(res, 200, state);
       }
 
-      if (path === `${PREFIX}/api/connect-direct` && req.method === "POST") {
+      if (path === `${PREFIX}/api/pair/wireless` && req.method === "POST") {
         const body = await readJsonBody(req);
-        const host = String(body.host || "").trim();
-        if (!host) return sendJson(res, 400, { error: { code: "missing_host", message: "请输入手机 IP 或主机名" } });
-        const port = typeof body.port === "number" && Number.isInteger(body.port) && body.port > 0 ? body.port : 3089;
-        const code = typeof body.code === "string" && body.code.trim() ? body.code.trim() : undefined;
-        const state = await controller.connectDirect(host, port, code);
+        const pairAddress = String(body.pairAddress || "").trim();
+        const pairingCode = String(body.pairingCode || "").trim();
+        const connectAddress = typeof body.connectAddress === "string" && body.connectAddress.trim() ? body.connectAddress.trim() : undefined;
+        const state = await service.pairWirelessOneStep(pairAddress, pairingCode, connectAddress);
         return sendJson(res, 200, state);
       }
 
-      if (path === `${PREFIX}/api/quick-connect` && req.method === "POST") {
-        const body = await readJsonBody(req);
-        const input = String(body.input || "").trim();
-        if (!input) return sendJson(res, 400, { error: { code: "missing_input", message: "请输入一次性配对码、连接口令或手机 IP" } });
-        const state = await controller.quickConnect(input, typeof body.serial === "string" ? body.serial : undefined);
+      if (path === `${PREFIX}/api/reconnect` && req.method === "POST") {
+        const state = await service.triggerReconnect();
         return sendJson(res, 200, state);
       }
 
-      if (path === `${PREFIX}/api/pair` && req.method === "POST") {
+      if (path === `${PREFIX}/api/unpair` && req.method === "POST") {
         const body = await readJsonBody(req);
-        const state = await controller.pairWithCode(String(body.code || ""), typeof body.clientName === "string" ? body.clientName : undefined);
+        const state = await service.unpair({
+          revokeOnPhone: body.revokeOnPhone !== false,
+          bridgeInstanceId: typeof body.bridgeInstanceId === "string" ? body.bridgeInstanceId : undefined,
+        });
         return sendJson(res, 200, state);
-      }
-
-      if (path === `${PREFIX}/api/wireless-pair` && req.method === "POST") {
-        const body = await readJsonBody(req);
-        const pairOut = await controller.adb.pairWireless(String(body.pairAddress || ""), String(body.pairingCode || ""));
-        let connectOut = "";
-        if (typeof body.connectAddress === "string" && body.connectAddress.trim()) {
-          connectOut = await controller.adb.connectEndpoint(body.connectAddress.trim());
-          await controller.adb.listDevices(true);
-        }
-        return sendJson(res, 200, { ok: true, pairOut, connectOut, state: controller.getState() });
-      }
-
-      if (path === `${PREFIX}/api/usb-to-wireless` && req.method === "POST") {
-        const body = await readJsonBody(req);
-        const serial = String(body.serial || controller.getState().activeSerial || "").trim();
-        if (!serial) return sendJson(res, 400, { error: { code: "missing_serial", message: "请先连接 USB 设备" } });
-        const resTcp = await controller.adb.switchUsbToWireless(serial, typeof body.port === "number" ? body.port : 5555);
-        await controller.adb.listDevices(true);
-        return sendJson(res, 200, { ok: true, ...resTcp, state: controller.getState() });
-      }
-
-      if (path === `${PREFIX}/api/shizuku-tcpip` && req.method === "POST") {
-        const body = await readJsonBody(req);
-        const out = await controller.triggerPhoneShizukuWirelessAdb(typeof body.port === "number" ? body.port : 5555);
-        return sendJson(res, out.ok ? 200 : 400, out);
       }
 
       if (path === `${PREFIX}/api/tool-scope` && req.method === "POST") {
         const body = await readJsonBody(req);
         const scope: ToolScopeMode = body.scope === "collaborate" ? "collaborate" : "phone-only";
-        controller.setToolScope(scope);
-        return sendJson(res, 200, { ok: true, toolScope: scope, state: controller.getState() });
+        service.setToolScope(scope);
+        return sendJson(res, 200, { ok: true, toolScope: scope, state: service.getState() });
       }
 
       if (path === `${PREFIX}/api/control-mode` && req.method === "POST") {
         const body = await readJsonBody(req);
         const mode: ControlMode = body.mode === "takeover" ? "takeover" : "view-only";
-        controller.setControlMode(mode);
+        service.setControlMode(mode);
         return sendJson(res, 200, { ok: true, controlMode: mode });
       }
 
-      if (path === `${PREFIX}/api/quality-mode` && req.method === "POST") {
+      if (path === `${PREFIX}/api/quality` && req.method === "POST") {
         const body = await readJsonBody(req);
-        const allowed: QualityMode[] = ["auto", "ultra", "balanced", "low-bandwidth", "snapshot"];
-        const mode = allowed.includes(body.mode as QualityMode) ? (body.mode as QualityMode) : "auto";
-        const streamState = controller.setQualityMode(mode);
-        return sendJson(res, 200, { ok: true, streamState });
+        const preset = normalizeQualityPreset(body.preset ?? body.mode, "balanced");
+        const profile = await service.setQualityPreset(preset);
+        return sendJson(res, 200, { ok: true, qualityPreset: preset, qualityProfile: profile, state: service.getState() });
       }
 
       if (path === `${PREFIX}/api/display` && req.method === "POST") {
         const body = await readJsonBody(req);
         const displayId = Number(body.displayId ?? 0);
-        await controller.setActiveDisplay(Number.isInteger(displayId) && displayId >= 0 ? displayId : 0);
-        return sendJson(res, 200, { ok: true, activeDisplayId: controller.getState().activeDisplayId });
-      }
-
-      if (path === `${PREFIX}/api/launch-dsh-go` && req.method === "POST") {
-        const serial = controller.getState().activeSerial;
-        if (!serial) return sendJson(res, 400, { error: { code: "no_device", message: "未连接 ADB 设备" } });
-        const out = await controller.adb.launchDshGo(serial);
-        return sendJson(res, 200, { ok: true, output: out });
-      }
-
-      if (path === `${PREFIX}/api/unpair` && req.method === "POST") {
-        const body = await readJsonBody(req);
-        const state = await controller.unpairCurrent(
-          body.revokeOnPhone !== false,
-          typeof body.bridgeInstanceId === "string" ? body.bridgeInstanceId : undefined
-        );
-        return sendJson(res, 200, state);
+        await service.setActiveDisplay(Number.isInteger(displayId) && displayId >= 0 ? displayId : 0);
+        return sendJson(res, 200, { ok: true, activeDisplayId: service.getState().activeDisplayId });
       }
 
       if (path === `${PREFIX}/api/screenshot.png` && req.method === "GET") {
         const dParam = url.searchParams.get("displayId");
-        const shot = await controller.capturePhoneScreenshot(dParam !== null ? Number(dParam) : undefined);
+        const shot = await service.capturePhoneScreenshot(dParam !== null ? Number(dParam) : undefined);
         const imgBuf = Buffer.from(shot.base64Data || shot.base64Png, "base64");
         res.writeHead(200, {
           "content-type": shot.mimeType || "image/png",
@@ -302,37 +257,39 @@ export function mountPcBridgeWebRoutes(
     }
   };
 
+  const upgradeHandler = (req: http.IncomingMessage, socket: import("node:net").Socket, head: Buffer) => {
+    const rejection = checkGuard(req);
+    if (rejection !== undefined) {
+      socket.end(`HTTP/1.1 ${rejection} ${STATUS_CODES[rejection] || "Rejected"}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
+      return;
+    }
+    wss.handleUpgrade(req, socket, head, (ws) => {
+      wss.emit("connection", ws, req);
+    });
+  };
+
   const attachWebServer = (webServer: WebServerLike) => {
     disposers.push(webServer.register({ kind: "prefix", path: PREFIX, handler: handleHttp }));
-    disposers.push(
-      webServer.registerUpgrade({
-        path: WS_PATH,
-        handler: (req, socket, head) => {
-          const rejection = checkGuard(req);
-          if (rejection !== undefined) {
-            socket.end(`HTTP/1.1 ${rejection} ${STATUS_CODES[rejection] || "Rejected"}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
-            return;
-          }
-          wss.handleUpgrade(req, socket, head, (ws) => {
-            wss.emit("connection", ws, req);
-          });
-        },
-      })
-    );
+    disposers.push(webServer.registerUpgrade({ path: WS_PATH, handler: upgradeHandler }));
+    disposers.push(webServer.registerUpgrade({ path: WS_SCREEN_ALIAS, handler: upgradeHandler }));
   };
 
   if (typeof ctx.inject === "function") {
+    ctx.inject(["connection"], (scoped) => {
+      if (scoped.connection) injectedConnection = scoped.connection as ConnectionLike;
+    });
     ctx.inject(["webServer"], (scoped) => {
       if (scoped.webServer) attachWebServer(scoped.webServer as WebServerLike);
     });
   } else {
+    injectedConnection = ctx.get?.("connection") as ConnectionLike | undefined;
     const ws = ctx.get?.("webServer") as WebServerLike | undefined;
     if (ws) attachWebServer(ws);
   }
 
   const dispose = () => {
-    controller.off("state", broadcastState);
-    controller.off("frame", broadcastFrame);
+    service.off("state", broadcastState);
+    service.off("frame", broadcastFrame);
     for (const ws of clients) {
       try {
         ws.close();

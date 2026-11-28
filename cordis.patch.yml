@@ -4,9 +4,9 @@
       config:
         role: auto
         port: 3089
-        bindHost: '0.0.0.0'
+        bindHost: '127.0.0.1'
         defaultControlMode: 'view-only'
-        defaultQualityMode: 'auto'
+        defaultQuality: 'balanced'
         defaultToolScope: 'phone-only'
         toolPrefix: 'dshgo__'
         autoConnect: true

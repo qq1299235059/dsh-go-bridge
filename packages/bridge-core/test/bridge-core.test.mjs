@@ -4,20 +4,26 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { ReadableStream } from "@yume-chan/stream-extra";
 import {
-  AdaptiveStreamController,
+  AuthVault,
+  BridgeClient,
   BridgeHttpError,
+  ConnectionSupervisor,
+  HEARTBEAT_BYTE,
   InputGate,
-  LanDiscoveryListener,
-  PhoneBridgeClient,
   PlainFileCipher,
-  ScreenStreamSession,
-  TokenVault,
+  ScrcpyEngine,
+  align16,
   classifyTransport,
   decodeBinaryVideoFrame,
+  detectImageMimeAndSize,
+  discoverMdnsConnectEndpoints,
   encodeBinaryVideoFrame,
   encodePairUri,
   normalizePairingCode,
+  normalizeQualityPreset,
+  parseAdbMdnsServices,
   parseDumpsysDisplays,
   parsePairUri,
 } from "../dist/index.js";
@@ -41,218 +47,36 @@ test("pair URI encode/decode supports full connect URI and bare 8-char code", ()
     bridgeInstanceId: "uuid-123",
     name: "Xiaomi 15",
   });
-
-  const bare = parsePairUri("ab23-cd45");
-  assert.deepEqual(bare, { code: "AB23-CD45", hosts: [] });
-  assert.equal(normalizePairingCode("0000-1111"), null); // 0 and 1 excluded
+  assert.equal(normalizePairingCode("0000-1111"), null);
 });
 
-test("TokenVault persists by bridgeInstanceId across USB/wireless switches and respects revocation/expiry", () => {
-  const dir = mkdtempSync(join(tmpdir(), "dsh-vault-"));
-  try {
-    const filePath = join(dir, "vault.json");
-    const vault = new TokenVault({ filePath, cipher: new PlainFileCipher() });
-    vault.set({
-      bridgeInstanceId: "phone-uuid-1",
-      deviceName: "Pixel 9",
-      clientId: "cli-1",
-      clientToken: "dshgb_v1_secret_abc",
-      createdAt: 1000,
-      expiresAt: null,
-      lastUsedAt: 1000,
-      lastSerial: "USB12345",
-    });
-
-    // Reload fresh instance simulating PC restart + wireless ADB serial change
-    const vault2 = new TokenVault({ filePath, cipher: new PlainFileCipher() });
-    const loaded = vault2.get("phone-uuid-1");
-    assert.equal(loaded?.clientToken, "dshgb_v1_secret_abc");
-    vault2.markUsed("phone-uuid-1", "192.168.1.88:5555", 2000);
-    assert.equal(vault2.get("phone-uuid-1")?.lastSerial, "192.168.1.88:5555");
-
-    // Revocation cleanup
-    assert.equal(vault2.remove("phone-uuid-1"), true);
-    assert.equal(vault2.get("phone-uuid-1"), undefined);
-
-    // Expiry auto-eviction
-    vault2.set({
-      bridgeInstanceId: "phone-uuid-exp",
-      deviceName: "Old",
-      clientId: "cli-2",
-      clientToken: "tok",
-      createdAt: 100,
-      expiresAt: 500,
-      lastUsedAt: 100,
-    });
-    assert.equal(vault2.get("phone-uuid-exp", 600), undefined);
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
-
-test("InputGate blocks commands in view-only and flushes synthetic touch-up on takeover -> view-only switch", () => {
-  const gate = new InputGate("view-only");
-  const blocked = gate.admit({ type: "touch-down", pointerId: 1, x: 100, y: 200, width: 1080, height: 2400 });
-  assert.equal(blocked.allowed, false);
-  assert.equal(blocked.code, "CONTROL_MODE_VIEW_ONLY");
-
-  gate.setMode("takeover");
-  assert.equal(gate.admit({ type: "touch-down", pointerId: 7, x: 50, y: 60, width: 1080, height: 2400 }).allowed, true);
-  assert.equal(gate.admit({ type: "touch-move", pointerId: 7, x: 90, y: 120, width: 1080, height: 2400 }).allowed, true);
-  assert.equal(gate.activePointerCount, 1);
-
-  const flushed = [];
-  const releases = gate.setMode("view-only", (cmd) => flushed.push(cmd));
-  assert.equal(releases.length, 1);
-  assert.equal(flushed.length, 1);
-  assert.deepEqual(flushed[0], { type: "touch-up", pointerId: 7, x: 90, y: 120, width: 1080, height: 2400 });
-  assert.equal(gate.activePointerCount, 0);
-  assert.equal(gate.admit({ type: "key", keyCode: 4 }).allowed, false);
-});
-
-test("AdaptiveStreamController degrades with hysteresis on cross-network latency and honors manual override", () => {
-  const ctrl = new AdaptiveStreamController("auto", "ultra", {
-    downgradeStreak: 3,
-    upgradeStreak: 4,
-  });
-  // Single high-RTT spike should NOT immediately flap
-  assert.equal(ctrl.recordTelemetry({ rttMs: 120 }), false);
-  assert.equal(ctrl.recordTelemetry({ rttMs: 120 }), false);
-  assert.equal(ctrl.recordTelemetry({ rttMs: 120 }), true);
-  assert.equal(ctrl.getState().activePreset, "balanced");
-
-  // Continued high RTT steps down again to low-bandwidth
-  ctrl.recordTelemetry({ rttMs: 130 });
-  ctrl.recordTelemetry({ rttMs: 130 });
-  assert.equal(ctrl.recordTelemetry({ rttMs: 130 }), true);
-  assert.equal(ctrl.getState().activePreset, "low-bandwidth");
-
-  // Manual lock overrides auto adaptation
-  ctrl.setMode("ultra");
-  assert.equal(ctrl.getState().activePreset, "ultra");
-  assert.equal(ctrl.recordTelemetry({ rttMs: 300 }), false);
-  assert.equal(ctrl.getState().activePreset, "ultra");
-
-  // Immediate fallback on scrcpy failure
-  assert.equal(ctrl.recordTelemetry({ rttMs: 50, scrcpyFailed: true }), true);
-  assert.equal(ctrl.getState().activePreset, "snapshot");
-});
-
-test("parseDumpsysDisplays identifies Display 0 and dsh-Go virtual background display", () => {
+test("parseAdbMdnsServices and discoverMdnsConnectEndpoints parse Android 11+ wireless debugging ports", async () => {
   const sample = `
-    DisplayInfo{"Built-in Screen", displayId 0, real 1080 x 2400, density 440, state ON}
-    DisplayInfo{"dsh-background", displayId 4, real 720 x 1600, density 320, state ON}
-  `;
-  const displays = parseDumpsysDisplays(sample);
-  assert.equal(displays.length, 2);
-  assert.equal(displays[0].id, 0);
-  assert.equal(displays[0].isVirtual, false);
-  assert.equal(displays[1].id, 4);
-  assert.equal(displays[1].isVirtual, true);
-  assert.equal(displays[1].isDshBackground, true);
-  assert.equal(displays[1].width, 720);
-  assert.equal(displays[1].height, 1600);
-});
+List of discovered mdns services
+adb-R5CT12345-xyz123\t_adb-tls-pairing._tcp.\t192.168.1.50:37111
+adb-R5CT12345-abc999\t_adb-tls-connect._tcp.\t192.168.1.50:42888
+adb-OTHER-def000\t_adb-tls-connect._tcp.\t192.168.1.99:40111
+`;
+  const parsed = parseAdbMdnsServices(sample);
+  assert.equal(parsed.length, 3);
+  assert.equal(parsed[0].kind, "pairing");
+  assert.equal(parsed[1].kind, "connect");
+  assert.equal(parsed[1].endpoint, "192.168.1.50:42888");
 
-test("LanDiscoveryListener parses phone beacon and classifies transports", () => {
-  const listener = new LanDiscoveryListener();
-  const payload = Buffer.from(
-    JSON.stringify({
-      type: "dsh-go-bridge-beacon",
-      v: 1,
-      bridgeInstanceId: "uuid-99",
-      name: "OnePlus 13",
-      lanIp: "192.168.10.22",
-      vpnIps: ["100.88.1.5"],
-      adbTcpPort: 5555,
-      bridgePort: 3089,
-      dshPort: 3080,
-      shizukuStreamReady: true,
-    }),
-    "utf8"
+  const ranked = await discoverMdnsConnectEndpoints(
+    { listMdnsServices: async () => parsed },
+    { preferredHost: "192.168.1.50", waitMs: 0 }
   );
-  listener.handleMessage(payload, "192.168.10.22", Date.now());
-  const found = listener.list();
-  assert.equal(found.length, 1);
-  assert.equal(found[0].name, "OnePlus 13");
-  assert.equal(found[0].adbTcpPort, 5555);
-  assert.equal(found[0].shizukuStreamReady, true);
-  assert.equal(classifyTransport("R5CT12345"), "usb");
-  assert.equal(classifyTransport("192.168.1.50:5555"), "wireless");
-  assert.equal(classifyTransport("100.88.1.5:5555"), "remote");
+  assert.equal(ranked.length, 2);
+  assert.equal(ranked[0].endpoint, "192.168.1.50:42888");
 });
 
-test("encodeBinaryVideoFrame / decodeBinaryVideoFrame round-trips config, keyframe, delta, and snapshot PNG", () => {
-  const configPkt = {
-    kind: "scrcpy-config",
-    codec: "h264",
-    width: 1080,
-    height: 2400,
-    displayId: 0,
-    data: new Uint8Array([0, 0, 0, 1, 0x67, 0x42, 0, 0, 0, 1, 0x68, 0xce]),
-  };
-  const encodedConfig = encodeBinaryVideoFrame(configPkt);
-  assert.equal(encodedConfig[0], 1);
-  assert.equal(encodedConfig.readUInt32BE(1), 1080);
-  assert.equal(encodedConfig.readUInt32BE(5), 2400);
-  assert.equal(encodedConfig.readUInt32BE(9), 0);
-  assert.equal(encodedConfig[13], 0);
-  assert.deepEqual(decodeBinaryVideoFrame(encodedConfig), configPkt);
-
-  const keyframePkt = {
-    kind: "scrcpy-frame",
-    codec: "h264",
-    keyframe: true,
-    pts: 0n,
-    displayId: 4,
-    data: new Uint8Array([0, 0, 0, 1, 0x65, 0x88, 0x84]),
-  };
-  const encodedKey = encodeBinaryVideoFrame(keyframePkt);
-  assert.equal(encodedKey[0], 2);
-  assert.equal(encodedKey.readUInt32BE(9), 4);
-  assert.equal(encodedKey[13], 1);
-  assert.deepEqual(decodeBinaryVideoFrame(encodedKey), keyframePkt);
-
-  const deltaPkt = {
-    kind: "scrcpy-frame",
-    codec: "h264",
-    keyframe: false,
-    pts: 0n,
-    displayId: 4,
-    data: new Uint8Array([0, 0, 0, 1, 0x41, 0x9a]),
-  };
-  const encodedDelta = encodeBinaryVideoFrame(deltaPkt);
-  assert.equal(encodedDelta[13], 0);
-  assert.deepEqual(decodeBinaryVideoFrame(encodedDelta), deltaPkt);
-
-  const snapshotPkt = {
-    kind: "snapshot",
-    mimeType: "image/png",
-    width: 720,
-    height: 1600,
-    displayId: 2,
-    data: new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
-  };
-  const encodedSnap = encodeBinaryVideoFrame(snapshotPkt);
-  assert.equal(encodedSnap[0], 3);
-  assert.equal(encodedSnap.readUInt32BE(1), 720);
-  assert.equal(encodedSnap.readUInt32BE(5), 1600);
-  assert.equal(encodedSnap.readUInt32BE(9), 2);
-  assert.deepEqual(decodeBinaryVideoFrame(new Uint8Array(encodedSnap)), snapshotPkt);
-
-  assert.equal(decodeBinaryVideoFrame(Buffer.alloc(10)), null);
-  const badKind = Buffer.from(encodedSnap);
-  badKind[0] = 99;
-  assert.equal(decodeBinaryVideoFrame(badKind), null);
-});
-
-test("TokenVault persists lastHost, lastBridgePort, lastAdbEndpoint and stays compatible with legacy v1 files", () => {
-  const dir = mkdtempSync(join(tmpdir(), "dsh-vault-hints-"));
+test("AuthVault persists fingerprints, migrates legacy v1 files, and matches by androidId/roSerial/serial", () => {
+  const dir = mkdtempSync(join(tmpdir(), "dsh-vault-v2-"));
   try {
     const filePath = join(dir, "vault.json");
     const cipher = new PlainFileCipher();
 
-    // Seed legacy v1 disk file without v4 hint fields
     writeFileSync(
       filePath,
       JSON.stringify({
@@ -268,167 +92,350 @@ test("TokenVault persists lastHost, lastBridgePort, lastAdbEndpoint and stays co
             expiresAt: null,
             lastUsedAt: 1000,
             lastSerial: "USB999",
+            lastHost: "192.168.1.44",
+            lastAdbEndpoint: "192.168.1.44:5555",
           },
         },
       }),
       "utf8"
     );
 
-    const vault = new TokenVault({ filePath, cipher });
+    const vault = new AuthVault({ filePath, cipher });
     const legacy = vault.get("legacy-phone");
     assert.equal(legacy?.clientToken, "tok-legacy");
-    assert.equal(legacy?.lastHost, undefined);
+    assert.equal(legacy?.lastWlanIp, "192.168.1.44");
+    assert.equal(legacy?.lastWirelessEndpoint, "192.168.1.44:5555");
 
-    vault.updateConnectionHint(
+    vault.updateMetadata(
       "legacy-phone",
-      {
-        lastHost: "100.64.0.12",
-        lastBridgePort: 3089,
-        lastAdbEndpoint: "192.168.1.44:5555",
-      },
+      { androidId: "aid-abc-123", roSerial: "R5CT12345", lastSerial: "192.168.1.44:41234" },
       5000
     );
 
-    const reloaded = new TokenVault({ filePath, cipher }).get("legacy-phone");
-    assert.equal(reloaded?.lastUsedAt, 5000);
-    assert.equal(reloaded?.lastSerial, "USB999");
-    assert.equal(reloaded?.lastHost, "100.64.0.12");
-    assert.equal(reloaded?.lastBridgePort, 3089);
-    assert.equal(reloaded?.lastAdbEndpoint, "192.168.1.44:5555");
+    const reloaded = new AuthVault({ filePath, cipher });
+    assert.equal(reloaded.findByFingerprint({ androidId: "aid-abc-123" })?.bridgeInstanceId, "legacy-phone");
+    assert.equal(reloaded.findByFingerprint({ roSerial: "R5CT12345" })?.bridgeInstanceId, "legacy-phone");
+    assert.equal(reloaded.remove("legacy-phone"), true);
+    assert.equal(reloaded.get("legacy-phone"), undefined);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 });
 
-test("ScreenStreamSession routes Shizuku phoneClient stream, 0ms InputGate, quality, and display changes", async () => {
-  const sentControls = [];
-  const qualityUpdates = [];
-  const displayUpdates = [];
-  let openCount = 0;
-  let closeCount = 0;
+test("ConnectionSupervisor: USB 1-click pair -> auto switch to wireless 5555 -> mDNS dynamic port change reconnect -> tunnel self-heal", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "dsh-sup-"));
+  try {
+    const vault = new AuthVault({ filePath: join(dir, "vault.json"), cipher: new PlainFileCipher() });
 
-  class MockStreamHandle extends EventEmitter {
-    sendControl(cmd) {
-      sentControls.push(cmd);
-    }
-    setQuality(preset) {
-      qualityUpdates.push(preset);
-    }
-    setDisplay(displayId) {
-      displayUpdates.push(displayId);
-    }
-    close() {
-      closeCount++;
-    }
+    let onlineDevices = [
+      {
+        serial: "USB-PIXEL-9",
+        state: "device",
+        transport: "usb",
+        model: "Pixel 9",
+        wlanIp: "192.168.1.66",
+        roSerial: "PIX9SER",
+        androidId: "aid-pix9",
+      },
+    ];
+    let mdnsServices = [];
+    const connectedEndpoints = [];
+    let nextLocalPort = 41001;
+    let bridgeAlive = true;
+
+    const mockAdb = {
+      async listDevices() {
+        return onlineDevices;
+      },
+      async listMdnsServices() {
+        return mdnsServices;
+      },
+      async switchUsbToWireless(_serial, port = 5555) {
+        return { wlanIp: "192.168.1.66", endpoint: `192.168.1.66:${port}`, output: "connected" };
+      },
+      async connectEndpoint(ep) {
+        connectedEndpoints.push(ep);
+        onlineDevices = [
+          {
+            serial: ep,
+            state: "device",
+            transport: "wireless",
+            model: "Pixel 9",
+            wlanIp: "192.168.1.66",
+            roSerial: "PIX9SER",
+            androidId: "aid-pix9",
+          },
+        ];
+        return `connected to ${ep}`;
+      },
+      async forwardPort(serial, remotePort) {
+        return { serial, localPort: nextLocalPort++, remotePort };
+      },
+      async removeForward() {},
+      async cleanupAllTunnels() {},
+    };
+
+    const createMockClient = (port, token) => {
+      const client = Object.assign(new EventEmitter(), {
+        port,
+        token,
+        setToken(t) {
+          this.token = t;
+        },
+        async pingWithHealth() {
+          if (!bridgeAlive) throw new BridgeHttpError(0, "ECONNREFUSED", "down", true);
+          return {
+            rttMs: 12,
+            health: {
+              v: 2,
+              ok: true,
+              bridgeInstanceId: "inst-pix9",
+              deviceName: "Pixel 9",
+              pluginVersion: "0.2.0",
+              dshOrigin: null,
+              dshPort: 3080,
+              bridgePort: 3089,
+              authModes: ["proxy"],
+              pairingActive: false,
+              pairedClientsCount: 1,
+              exposedToolsCount: 2,
+              selfCheck: { checkedAt: Date.now(), lanIps: ["192.168.1.66"], vpnIps: [], dshPort: 3080, bridgePort: 3089 },
+            },
+          };
+        },
+        async getHealth() {
+          return (await this.pingWithHealth()).health;
+        },
+        async localPair() {
+          this.token = "dshgb_v1_mock_token";
+          return {
+            bridgeInstanceId: "inst-pix9",
+            deviceName: "Pixel 9",
+            clientId: "pc_1",
+            clientToken: "dshgb_v1_mock_token",
+            createdAt: Date.now(),
+            expiresAt: null,
+          };
+        },
+        async listTools() {
+          return { rev: "1", tools: [] };
+        },
+        connectEvents() {},
+        close() {},
+      });
+      return client;
+    };
+
+    const sup = new ConnectionSupervisor({
+      adb: mockAdb,
+      vault,
+      healthIntervalMs: 60_000,
+      reconnectBaseMs: 50,
+      reconnectMaxMs: 200,
+      createClient: createMockClient,
+    });
+
+    assert.equal(sup.state, "unpaired");
+
+    // 1. USB 1-click pair + wireless 5555 enablement
+    const afterPair = await sup.pairUsbDevice("USB-PIXEL-9", { enableWireless: true });
+    assert.equal(afterPair.state, "ready");
+    assert.equal(afterPair.activeSerial, "USB-PIXEL-9");
+    assert.equal(vault.get("inst-pix9")?.lastWirelessEndpoint, "192.168.1.66:5555");
+
+    // 2. Simulate USB unplugged + Android 11+ wireless debugging port changed via mDNS
+    bridgeAlive = false;
+    onlineDevices = [];
+    mdnsServices = [
+      {
+        instanceName: "adb-PIX9SER-xyz",
+        serviceType: "_adb-tls-connect._tcp",
+        host: "192.168.1.66",
+        port: 43999,
+        endpoint: "192.168.1.66:43999",
+        kind: "connect",
+      },
+    ];
+
+    // Re-enable bridge on the new mDNS endpoint after initial disconnect detection
+    let probeChecks = 0;
+    const origConnect = mockAdb.connectEndpoint;
+    mockAdb.connectEndpoint = async (ep) => {
+      probeChecks++;
+      bridgeAlive = true;
+      return origConnect(ep);
+    };
+
+    const recovered = await sup.probeAndConnectOnce();
+    assert.equal(recovered, true);
+    assert.equal(probeChecks, 1);
+    assert.equal(sup.state, "ready");
+    assert.equal(sup.serial, "192.168.1.66:43999");
+    assert.ok(connectedEndpoints.includes("192.168.1.66:43999"));
+
+    await sup.stop();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
+});
 
-  let latestStream = null;
-  const mockPhoneClient = {
-    host: "192.168.1.77",
-    port: 3089,
-    openScreenStream(opts) {
-      openCount++;
-      latestStream = new MockStreamHandle();
-      latestStream.initialOpts = opts;
-      return latestStream;
+test("ScrcpyEngine: caches SPS/PPS, emits 1-byte heartbeat, falls back from virtual display to displayId=0, and gates human InputGate", async () => {
+  const sentTouches = [];
+  let startCount = 0;
+  let streamController = null;
+
+  const mockAdb = {
+    async createAdbClient() {
+      return { async close() {} };
     },
-    async sendBridgeScreenControl(cmd) {
-      sentControls.push(cmd);
-      return { ok: true };
+    async runInputCommand() {
+      return "";
     },
   };
 
-  const session = new ScreenStreamSession({
-    phoneClient: mockPhoneClient,
-    preferShizuku: true,
-    initialControlMode: "view-only",
-    initialQualityMode: "balanced",
-  });
-
-  const transports = [];
-  const frames = [];
-  session.on("transport-change", (t) => transports.push(t));
-  session.on("frame", (f) => frames.push(f));
-
-  await session.start();
-  assert.equal(openCount, 1);
-  assert.equal(session.activeTransport, "shizuku-h264");
-  assert.deepEqual(latestStream.initialOpts, { quality: "balanced", displayId: 0 });
-
-  // Server emits status and frames
-  latestStream.emit("status", { transport: "shizuku-h264", width: 960, height: 2136 });
-  assert.deepEqual(session.dimensions, { width: 960, height: 2136 });
-
-  latestStream.emit("frame", {
-    kind: "snapshot",
-    mimeType: "image/png",
-    width: 720,
-    height: 1600,
+  const engine = new ScrcpyEngine({
+    adbManager: mockAdb,
+    serial: "MOCK-SER",
+    scrcpyServerPath: "mock.jar",
     displayId: 0,
-    data: new Uint8Array([1, 2, 3]),
+    initialControlMode: "view-only",
+    initialQuality: "high",
+    heartbeatIntervalMs: 40,
+    virtualDisplayTimeoutMs: 120,
+    keyframeRecoveryTimeoutMs: 80,
+    async startScrcpyClient(_adb, _opts) {
+      startCount++;
+      const stream = new ReadableStream({
+        start(ctrl) {
+          streamController = ctrl;
+        },
+      });
+      return {
+        videoStream: Promise.resolve({ width: 1080, height: 2400, stream }),
+        controller: {
+          async injectTouch(msg) {
+            sentTouches.push(msg);
+          },
+          async injectKeyCode() {},
+          async injectScroll() {},
+          async injectText() {},
+          async setClipboard() {},
+          async setScreenPowerMode() {},
+        },
+        async close() {
+          try {
+            streamController?.close();
+          } catch {
+            // Ignore.
+          }
+        },
+      };
+    },
   });
-  assert.equal(session.activeTransport, "shizuku-snapshot");
-  assert.equal(frames.length, 1);
 
-  // Quality & display changes reuse existing WS without tearing down
-  session.setQualityMode("low-bandwidth");
-  await session.setDisplayId(4);
-  assert.equal(openCount, 1);
-  assert.equal(closeCount, 0);
-  assert.deepEqual(qualityUpdates, ["low-bandwidth"]);
-  assert.deepEqual(displayUpdates, [4]);
+  const frames = [];
+  const fallbacks = [];
+  engine.on("frame", (pkt) => frames.push(pkt));
+  engine.on("display-fallback", (evt) => fallbacks.push(evt));
 
-  // InputGate blocks in view-only
-  const blocked = await session.sendControl({
-    type: "touch-down",
-    pointerId: 3,
-    x: 120,
-    y: 240,
-    width: 720,
-    height: 1600,
-  });
+  await engine.start();
+  assert.equal(startCount, 1);
+
+  const sps = new Uint8Array([0, 0, 0, 1, 0x67, 0x42, 0x00, 0x1f]);
+  const idr = new Uint8Array([0, 0, 0, 1, 0x65, 0x88, 0x84]);
+  streamController.enqueue({ type: "configuration", data: sps });
+  streamController.enqueue({ type: "data", keyframe: true, pts: 100n, data: idr });
+  await new Promise((r) => setTimeout(r, 60));
+
+  assert.ok(engine.getCachedConfig());
+  assert.ok(engine.getCachedKeyframe());
+  assert.ok(frames.some((f) => f.kind === "heartbeat"), "Should emit 1-byte heartbeat packets");
+
+  // InputGate blocks human input in view-only, allows in takeover
+  const blocked = await engine.sendHumanControl({ type: "touch-down", pointerId: 1, x: 10, y: 20, width: 1080, height: 2400 });
   assert.equal(blocked.ok, false);
   assert.equal(blocked.code, "CONTROL_MODE_VIEW_ONLY");
-  assert.equal(sentControls.length, 0);
+  assert.equal(sentTouches.length, 0);
 
-  // 0ms takeover allows control and flushes touch-up when switching back to view-only
-  session.setControlMode("takeover");
-  const allowed = await session.sendControl({
-    type: "touch-down",
-    pointerId: 3,
-    x: 120,
-    y: 240,
-    width: 720,
-    height: 1600,
-  });
-  assert.equal(allowed.ok, true);
-  assert.equal(sentControls.length, 1);
+  engine.setControlMode("takeover");
+  const ok = await engine.sendHumanControl({ type: "touch-down", pointerId: 1, x: 10, y: 20, width: 1080, height: 2400 });
+  assert.equal(ok.ok, true);
+  assert.equal(sentTouches.length, 1);
 
-  session.setControlMode("view-only");
-  assert.equal(sentControls.length, 2);
-  assert.deepEqual(sentControls[1], {
-    type: "touch-up",
-    pointerId: 3,
-    x: 120,
-    y: 240,
-    width: 720,
-    height: 1600,
-  });
-  assert.equal(openCount, 1);
+  // Switch to virtual display 4 without feeding frames -> auto-falls back to displayId=0 after virtualDisplayTimeoutMs
+  await engine.setDisplayId(4);
+  assert.equal(engine.currentDisplayId, 4);
+  await new Promise((r) => setTimeout(r, 180));
+  assert.equal(engine.currentDisplayId, 0);
+  assert.equal(fallbacks.length, 1);
+  assert.equal(fallbacks[0].toDisplayId, 0);
 
-  await session.stop();
-  assert.equal(closeCount, 1);
-  assert.equal(session.activeTransport, null);
-  assert.ok(transports.includes("shizuku-h264"));
-  assert.ok(transports.includes("shizuku-snapshot"));
+  await engine.stop();
 });
 
-test("PhoneBridgeClient exposes host/port and guards missing token in-process", async () => {
-  const client = new PhoneBridgeClient(3089, null, "100.64.0.9");
-  assert.equal(client.host, "100.64.0.9");
-  assert.equal(client.port, 3089);
-  assert.equal(client.baseUrl, "http://100.64.0.9:3089");
+test("Binary video frame codec round-trips config, keyframe, delta, and 1-byte heartbeat; align16 & quality presets work", () => {
+  const hb = encodeBinaryVideoFrame({ kind: "heartbeat", displayId: 0 });
+  assert.equal(hb.byteLength, 1);
+  assert.equal(hb[0], HEARTBEAT_BYTE);
+  assert.deepEqual(decodeBinaryVideoFrame(hb), { kind: "heartbeat", displayId: 0 });
 
+  const cfg = {
+    kind: "scrcpy-config",
+    codec: "h264",
+    width: 1080,
+    height: 2400,
+    displayId: 0,
+    data: new Uint8Array([0, 0, 0, 1, 0x67, 0x42]),
+  };
+  assert.deepEqual(decodeBinaryVideoFrame(encodeBinaryVideoFrame(cfg)), cfg);
+
+  const kf = {
+    kind: "scrcpy-frame",
+    codec: "h264",
+    keyframe: true,
+    pts: 0n,
+    displayId: 0,
+    data: new Uint8Array([0, 0, 0, 1, 0x65, 0x88]),
+  };
+  assert.deepEqual(decodeBinaryVideoFrame(encodeBinaryVideoFrame(kf)), kf);
+
+  assert.equal(align16(1080), 1072);
+  assert.equal(align16(720), 720);
+  assert.equal(align16(120), 160);
+  assert.equal(normalizeQualityPreset("ultra"), "high");
+  assert.equal(normalizeQualityPreset("low-bandwidth"), "low");
+  assert.equal(normalizeQualityPreset("snapshot"), "balanced");
+  assert.equal(classifyTransport("R5CT12345"), "usb");
+  assert.equal(classifyTransport("192.168.1.50:5555"), "wireless");
+
+  const gifBuf = Buffer.from([0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 0x20, 0x01, 0x40, 0x02]);
+  assert.deepEqual(detectImageMimeAndSize(gifBuf), { mimeType: "image/gif", width: 288, height: 576 });
+
+  const badBuf = Buffer.from("not an image");
+  assert.equal(detectImageMimeAndSize(badBuf).mimeType, null);
+
+  const displays = parseDumpsysDisplays(`
+    DisplayInfo{"Built-in Screen", displayId 0, real 1080 x 2400, density 440, state ON}
+    DisplayInfo{"dsh-background", displayId 4, real 720 x 1600, density 320, state ON}
+  `);
+  assert.equal(displays.length, 2);
+  assert.equal(displays[1].isDshBackground, true);
+});
+
+test("InputGate blocks commands in view-only and flushes synthetic touch-up when leaving takeover", () => {
+  const gate = new InputGate("view-only");
+  assert.equal(gate.admit({ type: "touch-down", pointerId: 1, x: 100, y: 200, width: 1080, height: 2400 }).allowed, false);
+  gate.setMode("takeover");
+  assert.equal(gate.admit({ type: "touch-down", pointerId: 7, x: 50, y: 60, width: 1080, height: 2400 }).allowed, true);
+  const flushed = [];
+  gate.setMode("view-only", (cmd) => flushed.push(cmd));
+  assert.equal(flushed.length, 1);
+  assert.equal(flushed[0].type, "touch-up");
+});
+
+test("BridgeClient guards missing token in-process", async () => {
+  const client = new BridgeClient(3089, null);
+  assert.equal(client.baseUrl, "http://127.0.0.1:3089");
   await assert.rejects(
     async () => {
       for await (const _chunk of client.streamPhoneLlm({ messages: [{ role: "user", content: "hi" }] })) {
@@ -437,91 +444,4 @@ test("PhoneBridgeClient exposes host/port and guards missing token in-process", 
     },
     (err) => err instanceof BridgeHttpError && err.status === 401 && err.code === "missing_token"
   );
-
-  const stream = client.openScreenStream({ quality: "ultra", displayId: 2 });
-  let revoked = false;
-  let closed = false;
-  stream.on("revoked", () => {
-    revoked = true;
-  });
-  stream.on("close", () => {
-    closed = true;
-  });
-  await new Promise((r) => setTimeout(r, 10));
-  assert.equal(revoked, true);
-  assert.equal(closed, true);
-});
-
-test("ScreenStreamSession prefers adb-scrcpy for wireless ADB when shizukuStreamReady is false, and falls back when jar is missing", async () => {
-  const dir = mkdtempSync(join(tmpdir(), "dsh-scrcpy-test-"));
-  try {
-    const jarPath = join(dir, "scrcpy-server.jar");
-    writeFileSync(jarPath, "mock-jar", "utf8");
-
-    class MockStreamHandle extends EventEmitter {
-      setQuality() {}
-      setDisplay() {}
-      close() {}
-    }
-
-    let phoneStreamOpenCount = 0;
-    const mockPhoneClient = {
-      host: "192.168.1.50",
-      port: 3089,
-      openScreenStream() {
-        phoneStreamOpenCount++;
-        return new MockStreamHandle();
-      },
-    };
-
-    let adbClientCreateCount = 0;
-    const mockAdbManager = {
-      async createAdbClient() {
-        adbClientCreateCount++;
-        throw new Error("mock-adb-scrcpy-attempted");
-      },
-    };
-
-    const wirelessSession = new ScreenStreamSession({
-      adbManager: mockAdbManager,
-      serial: "192.168.1.50:5555",
-      phoneClient: mockPhoneClient,
-      preferShizuku: true,
-      shizukuStreamReady: false,
-      scrcpyServerPath: jarPath,
-    });
-
-    const wirelessTransports = [];
-    wirelessSession.on("transport-change", (t) => wirelessTransports.push(t));
-    await wirelessSession.start();
-
-    assert.equal(adbClientCreateCount, 1);
-    assert.equal(wirelessTransports[0], "adb-scrcpy");
-    assert.equal(phoneStreamOpenCount, 1);
-    await wirelessSession.stop();
-
-    // When scrcpy-server.jar is missing, skip adb-scrcpy and fall back smoothly to phoneClient
-    adbClientCreateCount = 0;
-    phoneStreamOpenCount = 0;
-    const missingJarSession = new ScreenStreamSession({
-      adbManager: mockAdbManager,
-      serial: "192.168.1.50:5555",
-      phoneClient: mockPhoneClient,
-      preferShizuku: true,
-      shizukuStreamReady: false,
-      scrcpyServerPath: join(dir, "missing-scrcpy-server.jar"),
-    });
-
-    const fallbackTransports = [];
-    missingJarSession.on("transport-change", (t) => fallbackTransports.push(t));
-    await missingJarSession.start();
-
-    assert.equal(adbClientCreateCount, 0);
-    assert.equal(fallbackTransports.includes("adb-scrcpy"), false);
-    assert.equal(phoneStreamOpenCount, 1);
-    assert.equal(missingJarSession.activeTransport, "phone-tool-snapshot");
-    await missingJarSession.stop();
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
 });

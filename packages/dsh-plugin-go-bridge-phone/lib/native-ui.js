@@ -1,5 +1,3 @@
-import { buildConnectUri, enableWirelessAdbViaShizuku } from "./adb-shizuku-check.js";
-
 function formatRelativeTime(ts, zh) {
   if (!ts) return zh ? "从未" : "Never";
   const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
@@ -24,48 +22,27 @@ function buildPanelView(caps) {
       },
       {
         type: "text",
-        text: zh ? "一次性配对授权" : "One-Time Pairing",
+        text: zh ? "本机桥接状态（通过 ADB 隧道自动安全接入）" : "Local Bridge Status (secured via ADB tunnel)",
         tone: "muted",
       },
       {
         type: "keyValue",
         items: [
-          [zh ? "一次性配对码" : "Pairing Code", { $: "data.pairingCodeDisplay" }],
-          [zh ? "剩余有效" : "Code TTL", { $: "data.pairingTtl" }],
-          [zh ? "桥接端口" : "Bridge Port", { $: "data.bridgePort" }],
-        ],
-      },
-      {
-        type: "actions",
-        items: [
-          { label: zh ? "生成配对码" : "New Code", icon: "qr", action: "generate-code" },
-          { label: zh ? "复制口令" : "Copy URI", icon: "copy", action: "copy-uri" },
-        ],
-      },
-      {
-        type: "text",
-        text: zh ? "ADB 与 Shizuku 自检" : "ADB & Shizuku Self-Check",
-        tone: "muted",
-      },
-      {
-        type: "keyValue",
-        items: [
+          [zh ? "监听地址" : "Listen", { $: "data.bridgePort" }],
           [zh ? "Wi-Fi IP" : "LAN IP", { $: "data.lanIp" }],
-          [zh ? "跨网 IP" : "VPN IP", { $: "data.vpnIp" }],
-          [zh ? "ADB 状态" : "ADB Status", { $: "data.adbSummary" }],
-          [zh ? "Shizuku" : "Shizuku", { $: "data.shizukuSummary" }],
+          [zh ? "备用配对码" : "Fallback Code", { $: "data.pairingCodeDisplay" }],
         ],
       },
       {
         type: "actions",
         items: [
-          { label: zh ? "刷新自检" : "Recheck", icon: "refresh", action: "refresh-check" },
-          { label: zh ? "Shizuku 开无线 ADB" : "Enable Wi-Fi ADB", icon: "bolt", action: "shizuku-tcpip" },
+          { label: zh ? "刷新状态" : "Refresh", icon: "refresh", action: "refresh-check" },
+          { label: zh ? "生成备用配对码" : "New Code", icon: "qr", action: "generate-code" },
         ],
       },
       {
         type: "text",
-        text: zh ? "已授权设备（点击单行撤销授权）" : "Authorized Devices (tap to revoke)",
+        text: zh ? "已授权电脑（点击单行立即撤销）" : "Authorized PCs (tap to revoke)",
         tone: "muted",
       },
       {
@@ -87,47 +64,13 @@ function buildPanelData({ authStore, bridgeServer, toolProxy, locale }) {
   const pairing = authStore.getActivePairing();
   const sc = bridgeServer.lastSelfCheck;
 
-  let pairingTtl = zh ? "未生成" : "Inactive";
-  if (pairing) {
-    const leftMin = Math.max(1, Math.ceil((pairing.expiresAt - Date.now()) / 60000));
-    pairingTtl = zh ? `约 ${leftMin} 分钟` : `~${leftMin}m`;
-  }
-
-  let adbSummary = zh ? "检测中" : "Checking";
-  if (sc) {
-    if (sc.adbTcpListening) adbSummary = zh ? `无线 TCP 就绪 (:${sc.adbTcpPort || 5555})` : `TCP ready (:${sc.adbTcpPort || 5555})`;
-    else if (sc.usbConnected) adbSummary = zh ? "USB 调试已连接" : "USB ADB connected";
-    else if (sc.adbdRunning) adbSummary = zh ? "adbd 运行中" : "adbd running";
-    else adbSummary = zh ? "未开启调试" : "ADB inactive";
-  }
-
-  const shizukuSummary = !sc
-    ? zh
-      ? "检测中"
-      : "Checking"
-    : sc.shizukuStreamReady
-      ? zh
-        ? "Shizuku H.264 投屏就绪 (rish)"
-        : "Shizuku H.264 stream ready (rish)"
-      : sc.phoneNativeControlReady
-        ? zh
-          ? "手机操控已挂载 (静帧投屏兜底)"
-          : "Phone bridge active (snapshot fallback)"
-        : zh
-          ? "未检测到 rish"
-          : "rish not detected";
-
   return {
     authorizedCount: String(clients.length),
     onlineCount: String(onlineSet.size),
     toolsCount: String(toolProxy.listDefinitions().length),
-    pairingCodeDisplay: pairing ? pairing.code : zh ? "点击下方生成" : "Tap New Code",
-    pairingTtl,
-    bridgePort: `${bridgeServer.bindHost || "0.0.0.0"}:${bridgeServer.port ?? bridgeServer.preferredPort}`,
+    pairingCodeDisplay: pairing ? pairing.code : zh ? "ADB 直连免填" : "Auto via ADB",
+    bridgePort: `${bridgeServer.bindHost || "127.0.0.1"}:${bridgeServer.port ?? bridgeServer.preferredPort}`,
     lanIp: sc?.lanIps?.length ? sc.lanIps.join(", ") : zh ? "无 Wi-Fi" : "No Wi-Fi",
-    vpnIp: sc?.vpnIps?.length ? sc.vpnIps.join(", ") : zh ? "未检测到" : "None",
-    adbSummary,
-    shizukuSummary,
     clients: clients.map((c) => ({
       title: `${c.clientName} (${c.platform})`,
       subtitle: `${c.online ? (zh ? "在线" : "Online") : zh ? "离线" : "Offline"} · ${formatRelativeTime(c.lastUsedAt, zh)}`,
@@ -139,8 +82,7 @@ function buildPanelData({ authStore, bridgeServer, toolProxy, locale }) {
 }
 
 /**
- * Mounts native `dshGo` v1 panel & composer status strip on phones running `dsh-Go`.
- * Safely stays dormant on hosts without the `dshGo` service.
+ * Mounts clean native `dshGo` v1 panel & composer status strip on phones running `dsh-Go`.
  */
 export function registerDshGoNativeUi(ctx, { authStore, bridgeServer, toolProxy }) {
   const subscribers = new Set();
@@ -172,36 +114,14 @@ export function registerDshGoNativeUi(ctx, { authStore, bridgeServer, toolProxy 
           notifyAll();
           return [
             { type: "copy", text: created.code },
-            { type: "toast", text: zh ? `一次性配对码已生成并复制：${created.code}` : `Code generated & copied: ${created.code}` },
-          ];
-        },
-        "copy-uri": (_scope, event) => {
-          const zh = !String(event?.locale || "zh").startsWith("en");
-          const pairing = authStore.getActivePairing() || authStore.generatePairingCode();
-          const uri = buildConnectUri({
-            code: pairing.code,
-            selfCheck: bridgeServer.lastSelfCheck,
-            bridgeInstanceId: authStore.bridgeInstanceId,
-            deviceName: authStore.state.deviceName,
-            bridgePort: bridgeServer.port ?? bridgeServer.preferredPort,
-          });
-          notifyAll();
-          return [
-            { type: "copy", text: uri },
-            { type: "toast", text: zh ? "已复制一键连接口令（含地址与一次性配对码）" : "Connect URI copied" },
+            { type: "toast", text: zh ? `备用配对码已生成并复制：${created.code}` : `Code generated & copied: ${created.code}` },
           ];
         },
         "refresh-check": async (_scope, event) => {
           const zh = !String(event?.locale || "zh").startsWith("en");
           await bridgeServer.refreshSelfCheck();
           notifyAll();
-          return { type: "toast", text: zh ? "ADB 与 Shizuku 自检已刷新" : "Self-check refreshed" };
-        },
-        "shizuku-tcpip": async (_scope, event) => {
-          const res = await enableWirelessAdbViaShizuku(5555);
-          await bridgeServer.refreshSelfCheck();
-          notifyAll();
-          return { type: "toast", text: res.message };
+          return { type: "toast", text: zh ? "状态已刷新" : "Status refreshed" };
         },
         "revoke-client": (_scope, event) => {
           const zh = !String(event?.locale || "zh").startsWith("en");
@@ -213,7 +133,7 @@ export function registerDshGoNativeUi(ctx, { authStore, bridgeServer, toolProxy 
           notifyAll();
           return {
             type: "toast",
-            text: ok ? (zh ? "已撤销该电脑授权并立即断开连接" : "Device revoked") : zh ? "该设备不存在" : "Device not found",
+            text: ok ? (zh ? "已撤销该电脑授权并立即断开" : "Device revoked") : zh ? "该设备不存在" : "Device not found",
           };
         },
         "revoke-all": (_scope, event) => {
@@ -222,7 +142,7 @@ export function registerDshGoNativeUi(ctx, { authStore, bridgeServer, toolProxy 
           notifyAll();
           return {
             type: "toast",
-            text: count > 0 ? (zh ? `已撤销全部 ${count} 台已授权设备` : `Revoked ${count} devices`) : zh ? "当前没有已授权设备" : "No authorized devices",
+            text: count > 0 ? (zh ? `已撤销全部 ${count} 台电脑` : `Revoked ${count} devices`) : zh ? "当前没有已授权电脑" : "No authorized PCs",
           };
         },
       },
@@ -243,7 +163,7 @@ export function registerDshGoNativeUi(ctx, { authStore, bridgeServer, toolProxy 
                 ? `PC 桥接 · ${total} 台已授权`
                 : `PC Bridge · ${total} paired`
               : zh
-                ? "PC 桥接 · 待配对"
+                ? "PC 桥接 · 就绪"
                 : "PC Bridge · Ready";
         emit({ text, icon: "link" });
       })

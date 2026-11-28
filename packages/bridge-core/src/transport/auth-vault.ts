@@ -2,7 +2,7 @@ import { execFileSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
-import type { StoredVaultEntry } from "../types.js";
+import type { DeviceFingerprint, StoredVaultEntry } from "../types.js";
 
 export interface VaultCipher {
   readonly scheme: string;
@@ -10,25 +10,29 @@ export interface VaultCipher {
   decrypt(ciphertext: string): string;
 }
 
+interface DiskVaultEntry {
+  bridgeInstanceId: string;
+  deviceName: string;
+  clientId: string;
+  encryptedToken: string;
+  createdAt: number;
+  expiresAt: number | null;
+  lastUsedAt: number;
+  androidId?: string;
+  roSerial?: string;
+  lastSerial?: string;
+  lastWlanIp?: string;
+  lastWirelessEndpoint?: string;
+  lastBridgePort?: number;
+  // Legacy v1 compatibility fields (read-only migration)
+  lastHost?: string;
+  lastAdbEndpoint?: string;
+}
+
 interface DiskVaultFile {
-  v: 1;
+  v: 1 | 2;
   cipher: string;
-  entries: Record<
-    string,
-    {
-      bridgeInstanceId: string;
-      deviceName: string;
-      clientId: string;
-      encryptedToken: string;
-      createdAt: number;
-      expiresAt: number | null;
-      lastUsedAt: number;
-      lastSerial?: string;
-      lastHost?: string;
-      lastBridgePort?: number;
-      lastAdbEndpoint?: string;
-    }
-  >;
+  entries: Record<string, DiskVaultEntry>;
 }
 
 /**
@@ -99,21 +103,22 @@ function createDefaultCipher(): VaultCipher {
   return new PlainFileCipher();
 }
 
-export interface TokenVaultOptions {
+export interface AuthVaultOptions {
   filePath?: string;
   cipher?: VaultCipher;
 }
 
 /**
- * Persistent auth token store indexed by phone's stable `bridgeInstanceId` so USB,
- * wireless ADB, and cross-network tunnel switches seamlessly reuse the same authorization.
+ * Persistent device fingerprint & auth token store (`androidId` / `roSerial` /
+ * `bridgeInstanceId` / `clientToken`). Supports seamless USB <-> wireless mDNS <->
+ * tcpip:5555 switching without ever re-pairing.
  */
-export class TokenVault {
+export class AuthVault {
   readonly filePath: string;
   private readonly cipher: VaultCipher;
   private cache: Map<string, StoredVaultEntry> | null = null;
 
-  constructor(options: TokenVaultOptions = {}) {
+  constructor(options: AuthVaultOptions = {}) {
     this.filePath = options.filePath ?? defaultVaultPath();
     this.cipher = options.cipher ?? createDefaultCipher();
   }
@@ -127,19 +132,23 @@ export class TokenVault {
     }
     try {
       const parsed = JSON.parse(readFileSync(this.filePath, "utf8")) as DiskVaultFile;
-      if (parsed?.v === 1 && parsed.entries && typeof parsed.entries === "object") {
-        const reader = parsed.cipher === this.cipher.scheme
-          ? this.cipher
-          : parsed.cipher === "plain-0600-v1"
-            ? new PlainFileCipher()
-            : parsed.cipher === "win-dpapi-v1" && process.platform === "win32"
-              ? new WindowsDpapiCipher()
-              : this.cipher;
+      if ((parsed?.v === 1 || parsed?.v === 2) && parsed.entries && typeof parsed.entries === "object") {
+        const reader =
+          parsed.cipher === this.cipher.scheme
+            ? this.cipher
+            : parsed.cipher === "plain-0600-v1"
+              ? new PlainFileCipher()
+              : parsed.cipher === "win-dpapi-v1" && process.platform === "win32"
+                ? new WindowsDpapiCipher()
+                : this.cipher;
+
         for (const [id, rec] of Object.entries(parsed.entries)) {
           if (!rec || typeof rec.encryptedToken !== "string") continue;
           try {
             const clientToken = reader.decrypt(rec.encryptedToken);
             if (!clientToken) continue;
+            const lastWlanIp = rec.lastWlanIp || rec.lastHost;
+            const lastWirelessEndpoint = rec.lastWirelessEndpoint || rec.lastAdbEndpoint;
             map.set(id, {
               bridgeInstanceId: rec.bridgeInstanceId || id,
               deviceName: rec.deviceName || "Android Phone",
@@ -148,13 +157,13 @@ export class TokenVault {
               createdAt: rec.createdAt,
               expiresAt: rec.expiresAt ?? null,
               lastUsedAt: rec.lastUsedAt ?? rec.createdAt,
+              ...(typeof rec.androidId === "string" && rec.androidId ? { androidId: rec.androidId } : {}),
+              ...(typeof rec.roSerial === "string" && rec.roSerial ? { roSerial: rec.roSerial } : {}),
               ...(typeof rec.lastSerial === "string" && rec.lastSerial ? { lastSerial: rec.lastSerial } : {}),
-              ...(typeof rec.lastHost === "string" && rec.lastHost ? { lastHost: rec.lastHost } : {}),
+              ...(typeof lastWlanIp === "string" && lastWlanIp ? { lastWlanIp } : {}),
+              ...(typeof lastWirelessEndpoint === "string" && lastWirelessEndpoint ? { lastWirelessEndpoint } : {}),
               ...(typeof rec.lastBridgePort === "number" && Number.isFinite(rec.lastBridgePort) && rec.lastBridgePort > 0
                 ? { lastBridgePort: rec.lastBridgePort }
-                : {}),
-              ...(typeof rec.lastAdbEndpoint === "string" && rec.lastAdbEndpoint
-                ? { lastAdbEndpoint: rec.lastAdbEndpoint }
                 : {}),
             });
           } catch {
@@ -173,7 +182,7 @@ export class TokenVault {
     const map = this.load();
     const dir = dirname(this.filePath);
     mkdirSync(dir, { recursive: true, mode: 0o700 });
-    const entries: DiskVaultFile["entries"] = {};
+    const entries: Record<string, DiskVaultEntry> = {};
     for (const [id, item] of map.entries()) {
       entries[id] = {
         bridgeInstanceId: item.bridgeInstanceId,
@@ -183,16 +192,18 @@ export class TokenVault {
         createdAt: item.createdAt,
         expiresAt: item.expiresAt,
         lastUsedAt: item.lastUsedAt,
+        ...(item.androidId ? { androidId: item.androidId } : {}),
+        ...(item.roSerial ? { roSerial: item.roSerial } : {}),
         ...(item.lastSerial ? { lastSerial: item.lastSerial } : {}),
-        ...(item.lastHost ? { lastHost: item.lastHost } : {}),
+        ...(item.lastWlanIp ? { lastWlanIp: item.lastWlanIp } : {}),
+        ...(item.lastWirelessEndpoint ? { lastWirelessEndpoint: item.lastWirelessEndpoint } : {}),
         ...(typeof item.lastBridgePort === "number" && item.lastBridgePort > 0
           ? { lastBridgePort: item.lastBridgePort }
           : {}),
-        ...(item.lastAdbEndpoint ? { lastAdbEndpoint: item.lastAdbEndpoint } : {}),
       };
     }
     const payload: DiskVaultFile = {
-      v: 1,
+      v: 2,
       cipher: this.cipher.scheme,
       entries,
     };
@@ -216,29 +227,64 @@ export class TokenVault {
     return { ...entry };
   }
 
+  findByFingerprint(fp: DeviceFingerprint, now = Date.now()): StoredVaultEntry | undefined {
+    if (fp.bridgeInstanceId) {
+      const direct = this.get(fp.bridgeInstanceId, now);
+      if (direct) return direct;
+    }
+    const all = this.list(now);
+    if (fp.androidId) {
+      const hit = all.find((e) => e.androidId && e.androidId === fp.androidId);
+      if (hit) return hit;
+    }
+    if (fp.roSerial) {
+      const hit = all.find((e) => e.roSerial && e.roSerial === fp.roSerial);
+      if (hit) return hit;
+    }
+    if (fp.serial) {
+      const hit = all.find(
+        (e) =>
+          (e.lastSerial && e.lastSerial === fp.serial) ||
+          (e.roSerial && e.roSerial === fp.serial) ||
+          (e.lastWirelessEndpoint && e.lastWirelessEndpoint === fp.serial)
+      );
+      if (hit) return hit;
+    }
+    return undefined;
+  }
+
+  getPrimary(now = Date.now()): StoredVaultEntry | undefined {
+    const entries = this.list(now).sort((a, b) => b.lastUsedAt - a.lastUsedAt);
+    return entries[0];
+  }
+
   set(entry: StoredVaultEntry): void {
     this.load().set(entry.bridgeInstanceId, { ...entry });
     this.save();
   }
 
-  markUsed(bridgeInstanceId: string, serial?: string, now = Date.now()): void {
-    this.updateConnectionHint(bridgeInstanceId, serial ? { lastSerial: serial } : {}, now);
-  }
-
-  updateConnectionHint(
+  updateMetadata(
     bridgeInstanceId: string,
-    hint: { lastSerial?: string; lastHost?: string; lastBridgePort?: number; lastAdbEndpoint?: string },
+    patch: Partial<
+      Pick<
+        StoredVaultEntry,
+        "deviceName" | "androidId" | "roSerial" | "lastSerial" | "lastWlanIp" | "lastWirelessEndpoint" | "lastBridgePort"
+      >
+    >,
     now = Date.now()
   ): void {
     const entry = this.load().get(bridgeInstanceId);
     if (!entry) return;
     entry.lastUsedAt = now;
-    if (hint.lastSerial) entry.lastSerial = hint.lastSerial;
-    if (hint.lastHost) entry.lastHost = hint.lastHost;
-    if (typeof hint.lastBridgePort === "number" && Number.isFinite(hint.lastBridgePort) && hint.lastBridgePort > 0) {
-      entry.lastBridgePort = hint.lastBridgePort;
+    if (patch.deviceName) entry.deviceName = patch.deviceName;
+    if (patch.androidId) entry.androidId = patch.androidId;
+    if (patch.roSerial) entry.roSerial = patch.roSerial;
+    if (patch.lastSerial) entry.lastSerial = patch.lastSerial;
+    if (patch.lastWlanIp) entry.lastWlanIp = patch.lastWlanIp;
+    if (patch.lastWirelessEndpoint) entry.lastWirelessEndpoint = patch.lastWirelessEndpoint;
+    if (typeof patch.lastBridgePort === "number" && Number.isFinite(patch.lastBridgePort) && patch.lastBridgePort > 0) {
+      entry.lastBridgePort = patch.lastBridgePort;
     }
-    if (hint.lastAdbEndpoint) entry.lastAdbEndpoint = hint.lastAdbEndpoint;
     this.save();
   }
 
@@ -248,8 +294,18 @@ export class TokenVault {
     return existed;
   }
 
-  list(): StoredVaultEntry[] {
-    return [...this.load().values()].map((e) => ({ ...e }));
+  list(now = Date.now()): StoredVaultEntry[] {
+    const map = this.load();
+    const out: StoredVaultEntry[] = [];
+    for (const [id, entry] of [...map.entries()]) {
+      if (entry.expiresAt !== null && now >= entry.expiresAt) {
+        map.delete(id);
+        this.save();
+        continue;
+      }
+      out.push({ ...entry });
+    }
+    return out;
   }
 
   reload(): void {
@@ -257,3 +313,5 @@ export class TokenVault {
     this.load();
   }
 }
+
+export { AuthVault as TokenVault };

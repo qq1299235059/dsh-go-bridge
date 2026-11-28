@@ -1,7 +1,7 @@
 {
   "name": "dsh-go-bridge",
-  "version": "0.1.0",
-  "description": "Bidirectional DSH Go bridge plugin bundle: native DSH Go mode, PhoneLlmAdapter in native model picker, zero-ADB Shizuku H.264 streaming, and Gemini-Web-style phone screen panel.",
+  "version": "0.2.0",
+  "description": "dsh-go-bridge v2: unified ADB + mDNS auto-reconnect, rock-solid 60fps scrcpy streaming, ReliableToolBus with native DSH ctx.attachments, and minimalist onboarding UI.",
   "license": "MIT",
   "repository": {
     "type": "git",
@@ -39,7 +39,10 @@
     "build": "pnpm --filter @dsh-go-bridge/core build && pnpm --filter dsh-plugin-go-bridge-pc build && node scripts/build-root-bundle.mjs",
     "typecheck": "pnpm --filter @dsh-go-bridge/core typecheck && pnpm --filter dsh-plugin-go-bridge-pc typecheck",
     "test": "pnpm --filter @dsh-go-bridge/core test && pnpm --filter dsh-plugin-go-bridge-phone test && pnpm --filter dsh-plugin-go-bridge-pc test",
+    "test:e2e": "node --test tests/e2e/virtual-dsh-e2e.test.mjs",
+    "test:avd": "node --test tests/e2e/android-avd-e2e.test.mjs",
     "pack:plugins": "node scripts/pack-plugins.mjs",
+    "install:local": "node scripts/install-local.mjs",
     "fetch:scrcpy": "node scripts/fetch-scrcpy-server.mjs"
   },
   "dependencies": {
