@@ -18,7 +18,14 @@ export interface BridgeToolHost {
     blocks?: Array<{ type: string; text?: string; mimeType?: string; data?: string }>;
     error?: { code: string; message: string };
   }>;
-  capturePhoneScreenshot(displayId?: number): Promise<{ base64Png: string; width: number; height: number; displayId: number }>;
+  capturePhoneScreenshot(displayId?: number): Promise<{
+    base64Png: string;
+    base64Data?: string;
+    mimeType?: string;
+    width: number;
+    height: number;
+    displayId: number;
+  }>;
   runAdbAction(action: "tap" | "swipe" | "text" | "keyevent" | "launch", params: Record<string, unknown>): Promise<{
     ok: boolean;
     code?: string;
@@ -289,12 +296,21 @@ export class RemoteToolRegistrar {
       output: {
         schema: { type: "object", additionalProperties: true },
         render: (_a: unknown, v: unknown) => {
-          const shot = v as { base64Png?: string; width?: number; height?: number; displayId?: number };
+          const shot = v as {
+            base64Data?: string;
+            base64Png?: string;
+            mimeType?: string;
+            width?: number;
+            height?: number;
+            displayId?: number;
+          };
+          const data = shot.base64Data || shot.base64Png;
+          const mimeType = shot.mimeType || "image/png";
           const blocks: Array<Record<string, unknown>> = [
-            { type: "text", text: `手机屏幕截图 (displayId=${shot.displayId ?? 0}, ${shot.width}x${shot.height})` },
+            { type: "text", text: `手机屏幕截图 (displayId=${shot.displayId ?? 0}, ${shot.width}x${shot.height}, ${mimeType})` },
           ];
-          if (shot.base64Png) {
-            blocks.push({ type: "image", mimeType: "image/png", data: shot.base64Png });
+          if (data) {
+            blocks.push({ type: "image", mimeType, data });
           }
           return blocks;
         },

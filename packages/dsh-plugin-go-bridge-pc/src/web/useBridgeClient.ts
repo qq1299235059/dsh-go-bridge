@@ -25,6 +25,7 @@ export type ConnectionPhase =
 export type ScreenTransportKind =
   | "shizuku-h264"
   | "shizuku-snapshot"
+  | "phone-tool-snapshot"
   | "adb-scrcpy"
   | "adb-snapshot";
 

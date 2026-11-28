@@ -19,6 +19,7 @@ export interface ScreenCanvasProps {
   phase: ConnectionPhase;
   hasConnection: boolean;
   errorMessage: string | null;
+  statusDetail?: string | null;
   lanPhones: LanPhoneItem[];
   busy: boolean;
   onQuickConnect: (input: string) => Promise<void>;
@@ -65,6 +66,8 @@ function formatTransportPill(
     base = `USB H.264 ${fps}fps`;
   } else if (activeTransport === "shizuku-snapshot") {
     base = "Shizuku 静帧";
+  } else if (activeTransport === "phone-tool-snapshot") {
+    base = "dsh-Go 静帧";
   } else if (activeTransport === "adb-snapshot") {
     base = "ADB 静帧";
   } else {
@@ -88,6 +91,7 @@ export function ScreenCanvas(props: ScreenCanvasProps) {
     phase,
     hasConnection,
     errorMessage,
+    statusDetail,
     lanPhones,
     busy,
     onQuickConnect,
@@ -185,7 +189,21 @@ export function ScreenCanvas(props: ScreenCanvasProps) {
       }
 
       if (kind === 3) {
-        const blob = new Blob([payload], { type: "image/png" });
+        const mime =
+          payload.byteLength >= 4 && payload[0] === 0xff && payload[1] === 0xd8
+            ? "image/jpeg"
+            : payload.byteLength >= 12 &&
+                payload[0] === 0x52 &&
+                payload[1] === 0x49 &&
+                payload[8] === 0x57 &&
+                payload[9] === 0x45
+              ? "image/webp"
+              : flags === 1
+                ? "image/jpeg"
+                : flags === 2
+                  ? "image/webp"
+                  : "image/png";
+        const blob = new Blob([payload], { type: mime });
         const nextUrl = URL.createObjectURL(blob);
         const oldUrl = snapshotUrlRef.current;
         snapshotUrlRef.current = nextUrl;
@@ -418,10 +436,10 @@ export function ScreenCanvas(props: ScreenCanvasProps) {
           {isStreamingConnecting ? (
             <>
               <div style={{ fontSize: 13.5, fontWeight: 500, color: "var(--dsw-alias-label-primary, #0f1115)" }}>
-                正在建立手机画面流…
+                {activeTransport === "phone-tool-snapshot" ? "正在获取手机静帧…" : "正在建立手机画面流…"}
               </div>
               <div style={{ fontSize: 12, color: "var(--dsw-alias-label-tertiary, #61666b)" }}>
-                等待视频首帧
+                {statusDetail || (activeTransport === "phone-tool-snapshot" ? "当前未检测到 rish，经 dsh-Go 通道按帧回传" : "等待视频首帧")}
               </div>
             </>
           ) : (

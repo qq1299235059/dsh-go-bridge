@@ -11,7 +11,8 @@ import {
 
 const TRANSPORT_LABELS: Record<ScreenTransportKind, string> = {
   "shizuku-h264": "Shizuku H.264 硬件流 (免 ADB)",
-  "shizuku-snapshot": "Shizuku 静帧轮询",
+  "shizuku-snapshot": "Shizuku rish 静帧轮询",
+  "phone-tool-snapshot": "dsh-Go 手机通道静帧（未配置 rish，非实时视频流）",
   "adb-scrcpy": "USB / ADB scrcpy 实时流",
   "adb-snapshot": "ADB 静帧兜底",
 };

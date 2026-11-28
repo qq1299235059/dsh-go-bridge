@@ -9,6 +9,7 @@ import {
   PhoneBridgeClient,
   ScreenStreamSession,
   TokenVault,
+  detectImageMimeAndSize,
   normalizePairingCode,
   parsePairUri,
   type AdbDeviceInfo,
@@ -769,22 +770,40 @@ export class PcBridgeController extends EventEmitter implements BridgeToolHost, 
 
   async capturePhoneScreenshot(displayId?: number) {
     const targetDisplay = displayId ?? this.activeDisplayId;
-    let png: Buffer;
+    let imgBuf: Buffer;
     if (this.activeSerial) {
-      png = await this.adb.captureScreenshotPng(this.activeSerial, targetDisplay);
+      imgBuf = await this.adb.captureScreenshotPng(this.activeSerial, targetDisplay);
     } else if (this.phoneClient && this.phase === "authorized") {
-      png = await this.phoneClient.fetchBridgeScreenshotPng(targetDisplay);
+      imgBuf = await this.phoneClient.fetchBridgeScreenshotPng(targetDisplay);
     } else {
       throw new Error("未连接任何 Android 设备");
     }
-    const width = png.byteLength >= 24 ? png.readUInt32BE(16) : 0;
-    const height = png.byteLength >= 24 ? png.readUInt32BE(20) : 0;
+    const info = detectImageMimeAndSize(imgBuf);
+    const b64 = imgBuf.toString("base64");
     return {
-      base64Png: png.toString("base64"),
-      width,
-      height,
+      base64Png: b64,
+      base64Data: b64,
+      mimeType: info.mimeType,
+      width: info.width,
+      height: info.height,
       displayId: targetDisplay,
     };
+  }
+
+  async refreshPhoneSelfCheck(): Promise<void> {
+    if (!this.phoneClient || this.phase !== "authorized") return;
+    try {
+      const res = await this.phoneClient.triggerSelfCheck(8000);
+      const nextSelfCheck = (res as { selfCheck?: PhoneHealth["selfCheck"] })?.selfCheck;
+      if (this.health && nextSelfCheck) {
+        this.health = { ...this.health, selfCheck: nextSelfCheck };
+      } else {
+        this.health = await this.phoneClient.getHealth(5000);
+      }
+      this.emitState();
+    } catch {
+      // Non-fatal; keep latest health.
+    }
   }
 
   async runAdbAction(action: "tap" | "swipe" | "text" | "keyevent" | "launch", params: Record<string, unknown>) {
@@ -919,7 +938,7 @@ export class PcBridgeController extends EventEmitter implements BridgeToolHost, 
         .filter((m) => m && typeof m.id === "string" && m.id.length > 0)
         .map((m) => ({
           ...m,
-          provider: PHONE_LLM_PROVIDER_ID,
+          provider: m.provider || PHONE_LLM_PROVIDER_ID,
           name: m.name || m.id,
         }));
       this.phoneLlmModels = normalized.length > 0 ? normalized : [DEFAULT_PHONE_LLM_MODEL];
@@ -943,13 +962,23 @@ export class PcBridgeController extends EventEmitter implements BridgeToolHost, 
         this.displays = [];
       }
     } else {
-      this.displays = [];
+      this.displays = [
+        {
+          id: 0,
+          name: "主屏",
+          width: 1080,
+          height: 2400,
+          isVirtual: false,
+          isDshBackground: false,
+        },
+      ];
     }
 
     const session = new ScreenStreamSession({
       ...(target.serial ? { adbManager: this.adb, serial: target.serial } : {}),
       ...(this.phoneClient ? { phoneClient: this.phoneClient } : {}),
       preferShizuku: !target.serial,
+      shizukuStreamReady: this.health?.selfCheck?.shizukuStreamReady,
       scrcpyServerPath: this.scrcpyServerPath,
       displayId: this.activeDisplayId,
       initialControlMode: this.controlMode,
@@ -963,7 +992,16 @@ export class PcBridgeController extends EventEmitter implements BridgeToolHost, 
 
     this.activeTransport = session.activeTransport;
 
-    session.on("frame", (pkt: VideoFramePacket) => this.emit("frame", pkt));
+    session.on("frame", (pkt: VideoFramePacket) => {
+      if ((pkt.kind === "snapshot" || pkt.kind === "scrcpy-config") && pkt.width > 0 && pkt.height > 0) {
+        const primary = this.displays.find((d) => d.id === pkt.displayId);
+        if (primary && (primary.width !== pkt.width || primary.height !== pkt.height)) {
+          primary.width = pkt.width;
+          primary.height = pkt.height;
+        }
+      }
+      this.emit("frame", pkt);
+    });
     session.on("transport-change", (transport: ScreenTransportKind | null) => {
       this.activeTransport = transport;
       this.emitState();
@@ -991,8 +1029,14 @@ export class PcBridgeController extends EventEmitter implements BridgeToolHost, 
     this.rttTimer = setInterval(async () => {
       if (!this.phoneClient || !this.screenSession) return;
       try {
-        const rtt = await this.phoneClient.pingRttMs(2500);
-        this.screenSession.adaptive.recordTelemetry({ rttMs: rtt });
+        const { rttMs, health } = await this.phoneClient.pingWithHealth(3000);
+        const prevChecked = this.health?.selfCheck?.checkedAt ?? 0;
+        const nextChecked = health?.selfCheck?.checkedAt ?? 0;
+        if (health && (nextChecked !== prevChecked || !this.health)) {
+          this.health = health;
+          this.emitState();
+        }
+        this.screenSession.adaptive.recordTelemetry({ rttMs });
       } catch {
         this.screenSession?.adaptive.recordTelemetry({ rttMs: 350 });
       }

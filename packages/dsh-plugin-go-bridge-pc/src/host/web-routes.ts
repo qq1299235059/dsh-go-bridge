@@ -83,6 +83,7 @@ export function mountPcBridgeWebRoutes(
   const wss = new WebSocketServer({ noServer: true });
   const clients = new Set<WebSocket>();
   let lastConfigFrame: Buffer | null = null;
+  let lastSnapshotFrame: Buffer | null = null;
   const disposers: Array<() => void> = [];
 
   const checkGuard = (req: http.IncomingMessage): number | undefined => {
@@ -100,7 +101,13 @@ export function mountPcBridgeWebRoutes(
 
   const broadcastFrame = (pkt: VideoFramePacket) => {
     const bin = encodeBinaryVideoFrame(pkt);
-    if (pkt.kind === "scrcpy-config") lastConfigFrame = bin;
+    if (pkt.kind === "scrcpy-config") {
+      lastConfigFrame = bin;
+      lastSnapshotFrame = null;
+    } else if (pkt.kind === "snapshot") {
+      lastSnapshotFrame = bin;
+      lastConfigFrame = null;
+    }
     for (const ws of clients) {
       // Backpressure guard: drop non-config delta frames if socket buffer is backed up
       if (ws.readyState === WebSocket.OPEN) {
@@ -117,6 +124,7 @@ export function mountPcBridgeWebRoutes(
     clients.add(ws);
     ws.send(JSON.stringify({ type: "state", state: controller.getState() }));
     if (lastConfigFrame) ws.send(lastConfigFrame);
+    else if (lastSnapshotFrame) ws.send(lastSnapshotFrame);
 
     ws.on("message", async (raw, isBinary) => {
       if (isBinary) return;
@@ -159,8 +167,14 @@ export function mountPcBridgeWebRoutes(
       }
 
       if (path === `${PREFIX}/api/refresh-devices` && req.method === "POST") {
-        const devices = await controller.adb.listDevices(true);
-        const displays = controller.getState().activeSerial ? await controller.refreshDisplays() : [];
+        let devices: unknown[] = [];
+        try {
+          devices = await controller.adb.listDevices(true);
+        } catch {
+          devices = [];
+        }
+        await controller.refreshPhoneSelfCheck();
+        const displays = controller.getState().activeSerial ? await controller.refreshDisplays() : controller.getState().displays;
         return sendJson(res, 200, { devices, displays, state: controller.getState() });
       }
 
@@ -270,13 +284,13 @@ export function mountPcBridgeWebRoutes(
       if (path === `${PREFIX}/api/screenshot.png` && req.method === "GET") {
         const dParam = url.searchParams.get("displayId");
         const shot = await controller.capturePhoneScreenshot(dParam !== null ? Number(dParam) : undefined);
-        const png = Buffer.from(shot.base64Png, "base64");
+        const imgBuf = Buffer.from(shot.base64Data || shot.base64Png, "base64");
         res.writeHead(200, {
-          "content-type": "image/png",
+          "content-type": shot.mimeType || "image/png",
           "cache-control": "no-store",
-          "content-length": png.byteLength,
+          "content-length": imgBuf.byteLength,
         });
-        res.end(png);
+        res.end(imgBuf);
         return;
       }
 

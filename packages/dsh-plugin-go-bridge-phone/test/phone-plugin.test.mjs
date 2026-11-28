@@ -339,10 +339,10 @@ test("ShizukuScreenStreamer supports H.264 stream, snapshot fallback, L2 gesture
 
   await streamer.stop();
 
-  // L3 fallback when rish is unavailable
+  // L3 fallback when rish is unavailable -> honestly reports phone-tool-snapshot
   useRish = false;
   await streamer.start();
-  assert.equal(streamer.getStatus().transport, "shizuku-snapshot");
+  assert.equal(streamer.getStatus().transport, "phone-tool-snapshot");
   const snapPng = await streamer.captureSnapshotPng(0);
   assert.equal(snapPng.readUInt32BE(16), 720);
 
@@ -623,7 +623,7 @@ test("phone plugin: 0.0.0.0 strict Bearer auth, pairing, LLM routes, screen rout
     );
     assert.equal(mockScreenWs.hasHandshake(), true);
     await new Promise((r) => setTimeout(r, 40));
-    assert.ok(mockScreenWs.frames.some((f) => f.json?.type === "screen_status" && f.json?.transport === "shizuku-snapshot"));
+    assert.ok(mockScreenWs.frames.some((f) => f.json?.type === "screen_status" && f.json?.transport === "phone-tool-snapshot"));
     assert.ok(mockScreenWs.frames.some((f) => f.opcode === 0x2 && f.binary[0] === 3));
 
     // Client JSON messages over screen WS (display, quality, control, ping)
@@ -708,4 +708,108 @@ test("loopback proxy guard hook admits only matching per-boot secret on loopback
     }),
     401
   );
+});
+
+test("dsh-mcp-client JPEG value.content extraction, single-flight snapshot dedup, and stale selfCheck refresh", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "dshgb-jpeg-"));
+  const disposers = [];
+  // Minimal valid JPEG with SOF0 marker encoding 585x1300
+  const fakeJpeg = Buffer.from([
+    0xff, 0xd8, // SOI
+    0xff, 0xc0, 0x00, 0x0b, 0x08, // SOF0, length=11, precision=8
+    0x05, 0x14, // height = 1300 (0x0514)
+    0x02, 0x49, // width = 585 (0x0249)
+    0x01, 0x01, 0x11, 0x00,
+    0xff, 0xd9, // EOI
+  ]);
+  let screenCalls = 0;
+
+  const mockTools = {
+    definitions: () => [
+      {
+        name: "mcp__phone__screen",
+        description: "Capture phone screen",
+        parameters: { type: "object", properties: {} },
+        // Mirrors real @deepseek-ai/dsh-mcp-client: output.render strips images to text placeholder
+        output: {
+          render: () => [{ type: "text", text: "屏幕 s377\n[image unavailable: image/jpeg; not admitted]" }],
+        },
+        execute: async () => {
+          screenCalls++;
+          await new Promise((r) => setTimeout(r, 35));
+          return {
+            content: [
+              { type: "text", text: "屏幕 s377 · DSH Go · 585×1300" },
+              { type: "image", mimeType: "image/jpeg", data: fakeJpeg.toString("base64") },
+            ],
+          };
+        },
+      },
+    ],
+  };
+
+  const ctx = {
+    get: (k) => (k === "tools" ? mockTools : undefined),
+    inject: () => {},
+    on: () => {},
+    effect: (fn) => disposers.push(fn()),
+    logger: { warn: () => {} },
+  };
+
+  const handle = apply(ctx, {
+    authStorePath: join(dir, "auth.json"),
+    port: 0,
+    bindHost: "0.0.0.0",
+    lanDiscovery: false,
+    autoEnableWirelessAdb: false,
+  });
+
+  try {
+    await handle.ready;
+    const bs = handle.bridgeServer;
+    handle.screenStreamer.findRish = () => null;
+
+    const pairing = handle.authStore.generatePairingCode();
+    const paired = await dispatchInProcessHttp(bs, "POST", "/bridge/v1/pair", {
+      body: { code: pairing.code, clientName: "Win-PC", platform: "win32" },
+    });
+    const authHeaders = { authorization: `Bearer ${paired.data.clientToken}` };
+
+    // 1. Tool execution preserves raw image/jpeg block from MCP value.content
+    const toolRes = await dispatchInProcessHttp(bs, "POST", "/bridge/v1/tools/execute", {
+      headers: authHeaders,
+      body: { name: "mcp__phone__screen", args: {} },
+    });
+    assert.equal(toolRes.status, 200);
+    assert.equal(toolRes.data.ok, true);
+    const imgBlock = toolRes.data.blocks.find((b) => b.type === "image");
+    assert.ok(imgBlock, "PhoneToolProxy must extract image block from value.content");
+    assert.equal(imgBlock.mimeType, "image/jpeg");
+
+    // 2. Concurrent /bridge/v1/screen/snapshot calls share single-flight capture & return real JPEG + dimensions
+    screenCalls = 0;
+    const [r1, r2] = await Promise.all([
+      dispatchInProcessHttp(bs, "GET", "/bridge/v1/screen/snapshot?displayId=0&fresh=1", { headers: authHeaders }),
+      dispatchInProcessHttp(bs, "GET", "/bridge/v1/screen/snapshot?displayId=0&fresh=1", { headers: authHeaders }),
+    ]);
+    assert.equal(screenCalls, 1, "Concurrent snapshot requests must deduplicate single-flight");
+    assert.equal(r1.status, 200);
+    assert.equal(r2.status, 200);
+    assert.equal(r1.headers["content-type"], "image/jpeg");
+    assert.equal(r1.headers["x-dsh-screen-width"], "585");
+    assert.equal(r1.headers["x-dsh-screen-height"], "1300");
+    assert.equal(r1.headers["x-dsh-screen-transport"], "phone-tool-snapshot");
+    assert.deepEqual(r1.raw, fakeJpeg);
+
+    // 3. Stale selfCheck (>30s old) automatically refreshes on GET /bridge/v1/health
+    const staleTs = Date.now() - 60_000;
+    bs.lastSelfCheck = { ...(bs.lastSelfCheck || {}), checkedAt: staleTs };
+    const healthRes = await dispatchInProcessHttp(bs, "GET", "/bridge/v1/health");
+    assert.equal(healthRes.status, 200);
+    assert.ok(healthRes.data.selfCheck.checkedAt > staleTs, "Stale selfCheck must refresh automatically");
+  } finally {
+    for (const d of disposers) d?.();
+    await handle.bridgeServer.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

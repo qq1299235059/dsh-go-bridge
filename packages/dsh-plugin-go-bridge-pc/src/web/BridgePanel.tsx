@@ -440,6 +440,7 @@ export function BridgePanel(_props: BridgePanelProps) {
           phase={state?.phase ?? "idle"}
           hasConnection={Boolean(state?.activeSerial || state?.activeHost)}
           errorMessage={state?.errorMessage ?? null}
+          statusDetail={state?.statusBanner?.message ?? null}
           lanPhones={lanPhones}
           busy={busy}
           onQuickConnect={(input) =>

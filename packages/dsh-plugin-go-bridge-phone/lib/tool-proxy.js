@@ -133,6 +133,7 @@ export class PhoneToolProxy {
 
     const execContext = {
       callId: options.callId || `pc_call_${randomUUID()}`,
+      caller: options.caller || "dsh-go-bridge",
       signal: controller.signal,
       ctx: this.ctx,
     };
@@ -145,23 +146,34 @@ export class PhoneToolProxy {
         return { ok: false, error: { code: "tool_not_executable", message: `工具 ${name} 缺少 execute 方法` } };
       }
 
+      const normalizeBlock = (b) => {
+        if (!isPlainObject(b)) return null;
+        if (b.type === "text" && typeof b.text === "string") return { type: "text", text: b.text };
+        if (b.type === "image" && typeof b.data === "string" && b.data.length > 0) {
+          return { type: "image", mimeType: b.mimeType || b.mediaType || "image/png", data: b.data };
+        }
+        if (b.type === "image" && isPlainObject(b.source) && typeof b.source.data === "string" && b.source.data.length > 0) {
+          return { type: "image", mimeType: b.source.media_type || b.source.mimeType || "image/png", data: b.source.data };
+        }
+        return null;
+      };
+
       let blocks = [];
-      if (def.output && typeof def.output.render === "function") {
+      // Prefer raw MCP `value.content` directly because `@deepseek-ai/dsh-mcp-client`'s
+      // `output.render()` replaces image blocks with `[image unavailable: ...]` text placeholders.
+      if (isPlainObject(value) && Array.isArray(value.content)) {
+        const extracted = value.content.map(normalizeBlock).filter(Boolean);
+        if (extracted.some((b) => b.type === "image") || extracted.length > 0) {
+          blocks = extracted;
+        }
+      }
+
+      if (blocks.length === 0 && def.output && typeof def.output.render === "function") {
         try {
           const rendered = def.output.render(args, value);
           if (Array.isArray(rendered)) {
             blocks = rendered
-              .map((b) => {
-                if (!isPlainObject(b)) return null;
-                if (b.type === "text" && typeof b.text === "string") return { type: "text", text: b.text };
-                if (b.type === "image" && typeof b.data === "string") {
-                  return { type: "image", mimeType: b.mimeType || "image/png", data: b.data };
-                }
-                if (b.type === "image" && b.source && typeof b.source.data === "string") {
-                  return { type: "image", mimeType: b.source.media_type || "image/png", data: b.source.data };
-                }
-                return { type: "text", text: JSON.stringify(b) };
-              })
+              .map((b) => normalizeBlock(b) ?? (isPlainObject(b) ? { type: "text", text: JSON.stringify(b) } : null))
               .filter(Boolean);
           }
         } catch {

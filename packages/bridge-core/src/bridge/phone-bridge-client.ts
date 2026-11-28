@@ -42,10 +42,11 @@ export interface BridgeEventMessage {
 }
 
 export interface PhoneScreenStreamStatus {
-  transport: "shizuku-h264" | "shizuku-snapshot";
+  transport: "shizuku-h264" | "shizuku-snapshot" | "phone-tool-snapshot";
   width?: number;
   height?: number;
   displayId?: number;
+  level?: "info" | "warn" | "error";
   detail?: string;
 }
 
@@ -107,13 +108,16 @@ export class PhoneScreenStreamHandle extends EventEmitter {
         const msg = JSON.parse(text) as Record<string, unknown>;
         if (
           (msg.type === "screen_status" || msg.type === "status" || msg.type === undefined) &&
-          (msg.transport === "shizuku-h264" || msg.transport === "shizuku-snapshot")
+          (msg.transport === "shizuku-h264" ||
+            msg.transport === "shizuku-snapshot" ||
+            msg.transport === "phone-tool-snapshot")
         ) {
           const status: PhoneScreenStreamStatus = {
             transport: msg.transport,
             ...(typeof msg.width === "number" ? { width: msg.width } : {}),
             ...(typeof msg.height === "number" ? { height: msg.height } : {}),
             ...(typeof msg.displayId === "number" ? { displayId: msg.displayId } : {}),
+            ...(msg.level === "info" || msg.level === "warn" || msg.level === "error" ? { level: msg.level } : {}),
             ...(typeof msg.detail === "string" ? { detail: msg.detail } : {}),
           };
           this.emit("status", status);
@@ -323,9 +327,9 @@ export class PhoneBridgeClient extends EventEmitter {
     return handle;
   }
 
-  async fetchBridgeScreenshotPng(displayId = 0, timeoutMs = 10_000): Promise<Buffer> {
-    const path = `/bridge/v1/screen/snapshot?displayId=${encodeURIComponent(String(displayId))}`;
-    return this.requestBuffer("GET", path, { auth: true, timeoutMs });
+  async fetchBridgeScreenshotPng(displayId = 0, timeoutMs = 15_000): Promise<Buffer> {
+    const path = `/bridge/v1/screen/snapshot?displayId=${encodeURIComponent(String(displayId))}&timeoutMs=${encodeURIComponent(String(timeoutMs))}`;
+    return this.requestBuffer("GET", path, { auth: true, timeoutMs: timeoutMs + 2000 });
   }
 
   async sendBridgeScreenControl(
@@ -475,11 +479,20 @@ export class PhoneBridgeClient extends EventEmitter {
     }
   }
 
+  /** Measure round-trip latency over the active bridge tunnel and return latest health snapshot. */
+  async pingWithHealth(timeoutMs = 3000): Promise<{ rttMs: number; health: PhoneHealth }> {
+    const t0 = performance.now();
+    const health = await this.getHealth(timeoutMs);
+    return {
+      rttMs: Math.max(1, Math.round(performance.now() - t0)),
+      health,
+    };
+  }
+
   /** Measure round-trip latency over the active bridge tunnel. */
   async pingRttMs(timeoutMs = 3000): Promise<number> {
-    const t0 = performance.now();
-    await this.getHealth(timeoutMs);
-    return Math.max(1, Math.round(performance.now() - t0));
+    const { rttMs } = await this.pingWithHealth(timeoutMs);
+    return rttMs;
   }
 
   /** Subscribe to live phone bridge events (`tools_changed`, `token_revoked`, `handoff_requested`). */

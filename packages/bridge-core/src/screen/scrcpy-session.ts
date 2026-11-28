@@ -36,6 +36,7 @@ export interface ScreenSessionOptions {
   serial?: string;
   phoneClient?: PhoneBridgeClient;
   preferShizuku?: boolean;
+  shizukuStreamReady?: boolean;
   scrcpyServerPath?: string;
   displayId?: number;
   initialControlMode?: ControlMode;
@@ -58,6 +59,7 @@ export class ScreenStreamSession extends EventEmitter {
   private readonly adbManager?: AdbManager;
   private readonly phoneClient?: PhoneBridgeClient;
   private readonly preferShizuku: boolean;
+  private readonly shizukuStreamReady?: boolean;
   private readonly scrcpyServerPath?: string;
   private displayId: number;
   private adbClient: Adb | null = null;
@@ -79,6 +81,7 @@ export class ScreenStreamSession extends EventEmitter {
     this.serial = options.serial;
     this.phoneClient = options.phoneClient;
     this.preferShizuku = Boolean(options.preferShizuku);
+    this.shizukuStreamReady = options.shizukuStreamReady;
     this.scrcpyServerPath = options.scrcpyServerPath;
     this.displayId = options.displayId ?? 0;
     this.inputGate = new InputGate(options.initialControlMode ?? "view-only");
@@ -273,7 +276,11 @@ export class ScreenStreamSession extends EventEmitter {
   private startPhoneScreenStream(state: AdaptiveStreamState): void {
     if (!this.phoneClient) return;
     const initialTransport: ScreenTransportKind =
-      state.activePreset === "snapshot" ? "shizuku-snapshot" : "shizuku-h264";
+      this.shizukuStreamReady === false
+        ? "phone-tool-snapshot"
+        : state.activePreset === "snapshot"
+          ? "shizuku-snapshot"
+          : "shizuku-h264";
     this.setActiveTransport(initialTransport);
 
     const stream = this.phoneClient.openScreenStream({
@@ -293,7 +300,9 @@ export class ScreenStreamSession extends EventEmitter {
       if (pkt.kind === "scrcpy-config" || pkt.kind === "scrcpy-frame") {
         this.setActiveTransport("shizuku-h264");
       } else if (pkt.kind === "snapshot") {
-        this.setActiveTransport("shizuku-snapshot");
+        if (this._activeTransport !== "phone-tool-snapshot" && this._activeTransport !== "shizuku-snapshot") {
+          this.setActiveTransport(this.shizukuStreamReady === false ? "phone-tool-snapshot" : "shizuku-snapshot");
+        }
       }
       this.emit("frame", pkt);
     });
@@ -304,15 +313,25 @@ export class ScreenStreamSession extends EventEmitter {
         this.videoWidth = st.width;
         this.videoHeight = st.height;
       }
-      if (st.transport === "shizuku-h264" || st.transport === "shizuku-snapshot") {
+      if (
+        st.transport === "shizuku-h264" ||
+        st.transport === "shizuku-snapshot" ||
+        st.transport === "phone-tool-snapshot"
+      ) {
         this.setActiveTransport(st.transport);
       }
+      const defaultMsg =
+        st.transport === "shizuku-h264"
+          ? "Shizuku H.264 投屏已连接"
+          : st.transport === "phone-tool-snapshot"
+            ? "当前经 dsh-Go 手机通道静帧回传（未配置 rish，非流畅 H.264 流）"
+            : "Shizuku 静态帧预览已连接";
       this.emit("status", {
-        level: "info",
+        level: st.level ?? "info",
         transport: st.transport,
         width: st.width,
         height: st.height,
-        message: st.detail ?? (st.transport === "shizuku-h264" ? "Shizuku H.264 投屏已连接" : "Shizuku 静态帧预览已连接"),
+        message: st.detail ?? defaultMsg,
       });
     });
 

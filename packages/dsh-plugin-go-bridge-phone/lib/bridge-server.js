@@ -190,6 +190,7 @@ export class PhoneBridgeServer {
     this.server = null;
     this.port = null;
     this.lastSelfCheck = null;
+    this.selfCheckPromise = null;
     /** clientId -> Set<net.Socket> for instant revocation disconnect */
     this.clientSockets = new Map();
     /** Active screen stream WebSocket clients */
@@ -219,15 +220,33 @@ export class PhoneBridgeServer {
   }
 
   async refreshSelfCheck() {
-    this.lastSelfCheck = await runAdbShizukuSelfCheck({
-      dshPort: this.getDshPort(),
-      bridgePort: this.port ?? this.preferredPort,
+    if (this.selfCheckPromise) return this.selfCheckPromise;
+    this.selfCheckPromise = (async () => {
+      this.lastSelfCheck = await runAdbShizukuSelfCheck({
+        dshPort: this.getDshPort(),
+        bridgePort: this.port ?? this.preferredPort,
+      });
+      if (this.lastSelfCheck.deviceModel) {
+        this.authStore.setDeviceName(this.lastSelfCheck.deviceModel);
+      }
+      this.broadcastToAuthorized({ type: "selfcheck_updated", selfCheck: this.lastSelfCheck });
+      this.onStateChange?.();
+      return this.lastSelfCheck;
+    })().finally(() => {
+      this.selfCheckPromise = null;
     });
-    if (this.lastSelfCheck.deviceModel) {
-      this.authStore.setDeviceName(this.lastSelfCheck.deviceModel);
+    return this.selfCheckPromise;
+  }
+
+  async ensureFreshSelfCheck(maxAgeMs = 30_000) {
+    const checkedAt = this.lastSelfCheck?.checkedAt ?? 0;
+    if (!this.lastSelfCheck || Date.now() - checkedAt >= maxAgeMs) {
+      try {
+        await this.refreshSelfCheck();
+      } catch {
+        // Keep lastSelfCheck if probe fails transiently.
+      }
     }
-    this.broadcastToAuthorized({ type: "selfcheck_updated", selfCheck: this.lastSelfCheck });
-    this.onStateChange?.();
     return this.lastSelfCheck;
   }
 
@@ -345,8 +364,10 @@ export class PhoneBridgeServer {
     const path = url.pathname;
 
     try {
-      // 1. Unauthenticated discovery health (no secrets)
+      // 1. Unauthenticated discovery health (no secrets; auto-refreshes stale selfCheck > 30s)
       if (path === "/bridge/v1/health" && req.method === "GET") {
+        const forceRefresh = url.searchParams.get("refresh") === "1";
+        await this.ensureFreshSelfCheck(forceRefresh ? 0 : 30_000);
         const secret = await resolveDshCookieSecret(this.ctx);
         const authModes = [];
         if (secret) authModes.push("direct-cookie");
@@ -481,20 +502,45 @@ export class PhoneBridgeServer {
         return sendJson(res, 200, out);
       }
 
-      // Zero-PC-ADB Shizuku screen & control routes
+      // Zero-PC-ADB Shizuku / dsh-Go screen & control routes
       if (path === "/bridge/v1/screen/snapshot" && req.method === "GET") {
         if (!this.screenStreamer) {
-          return sendJson(res, 503, { error: { code: "screen_unavailable", message: "Screen streamer unavailable" } });
+          return sendJson(res, 503, {
+            error: {
+              code: "screen_unavailable",
+              message: "Screen streamer unavailable",
+              shizukuStatus: this.lastSelfCheck?.shizukuStatus ?? "unavailable",
+            },
+          });
         }
         const displayId = Number(url.searchParams.get("displayId") ?? 0) || 0;
-        const png = await this.screenStreamer.captureSnapshotPng(displayId);
+        const fresh = url.searchParams.get("fresh") === "1";
+        const timeoutRaw = url.searchParams.get("timeoutMs");
+        const timeoutMs = timeoutRaw !== null ? Number(timeoutRaw) : undefined;
+        const shot = await this.screenStreamer.captureSnapshot(displayId, {
+          fresh,
+          ...(Number.isFinite(timeoutMs) ? { timeoutMs } : {}),
+        });
+        if (!shot || !Buffer.isBuffer(shot.buffer) || shot.buffer.byteLength === 0) {
+          return sendJson(res, 502, {
+            error: {
+              code: "snapshot_empty",
+              message: "截屏源未返回有效图像数据",
+              transport: this.screenStreamer.transport,
+              shizukuStatus: this.lastSelfCheck?.shizukuStatus ?? "unavailable",
+            },
+          });
+        }
         res.writeHead(200, {
-          "content-type": "image/png",
+          "content-type": shot.mimeType || "image/png",
           "cache-control": "no-store",
           "x-content-type-options": "nosniff",
-          "content-length": png.byteLength,
+          "x-dsh-screen-width": String(shot.width || 0),
+          "x-dsh-screen-height": String(shot.height || 0),
+          "x-dsh-screen-transport": String(shot.transport || this.screenStreamer.transport),
+          "content-length": shot.buffer.byteLength,
         });
-        res.end(png);
+        res.end(shot.buffer);
         return;
       }
 
@@ -505,6 +551,9 @@ export class PhoneBridgeServer {
         const body = await readJsonBody(req);
         const cmd = body && typeof body.command === "object" && body.command !== null ? body.command : body;
         const result = await this.screenStreamer.sendControl(cmd);
+        if (result?.ok !== false && cmd?.type !== "touch-down" && cmd?.type !== "touch-move") {
+          this.screenStreamer.triggerPostControlRefresh?.();
+        }
         return sendJson(res, 200, { ok: result?.ok !== false, ...result });
       }
 
@@ -672,6 +721,8 @@ export class PhoneBridgeServer {
           } else {
             if (this.screenStreamer.lastConfigFrame) {
               sendWsBinary(socket, this.screenStreamer.lastConfigFrame);
+            } else if (this.screenStreamer.lastSnapshot?.binaryFrame) {
+              sendWsBinary(socket, this.screenStreamer.lastSnapshot.binaryFrame);
             }
             sendWsText(socket, { type: "screen_status", ...this.screenStreamer.getStatus() });
           }
@@ -696,7 +747,12 @@ export class PhoneBridgeServer {
             } else if (msg.type === "display") {
               void this.screenStreamer?.setDisplay(Number(msg.displayId ?? 0));
             } else if (msg.type === "control") {
-              void this.screenStreamer?.sendControl(msg.command || msg.cmd || msg);
+              const cmd = msg.command || msg.cmd || msg;
+              void this.screenStreamer?.sendControl(cmd).then((r) => {
+                if (r?.ok !== false && cmd?.type !== "touch-down" && cmd?.type !== "touch-move") {
+                  this.screenStreamer?.triggerPostControlRefresh?.();
+                }
+              });
             }
           } catch {
             // Ignore malformed client control frames.

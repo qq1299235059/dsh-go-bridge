@@ -8,7 +8,12 @@ export type EndpointMode = "pc" | "phone";
 
 export type ToolScopeMode = "phone-only" | "collaborate";
 
-export type ScreenTransportKind = "shizuku-h264" | "shizuku-snapshot" | "adb-scrcpy" | "adb-snapshot";
+export type ScreenTransportKind =
+  | "shizuku-h264"
+  | "shizuku-snapshot"
+  | "phone-tool-snapshot"
+  | "adb-scrcpy"
+  | "adb-snapshot";
 
 export interface PhoneLlmReasoningEffort {
   id: string;
@@ -240,7 +245,7 @@ export type VideoFramePacket =
     }
   | {
       kind: "snapshot";
-      mimeType: "image/png" | "image/jpeg";
+      mimeType: "image/png" | "image/jpeg" | "image/webp";
       width: number;
       height: number;
       displayId: number;
