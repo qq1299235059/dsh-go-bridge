@@ -284,7 +284,7 @@ export function BridgePanel(_props: BridgePanelProps) {
               disabled={busy}
               onClick={() => {
                 void runAction(async () => {
-                  await endPhoneRun("completed");
+                  await endPhoneRun("other");
                   showNotice("已通知手机端关闭控制悬浮条");
                 });
                 setMenuOpen(false);

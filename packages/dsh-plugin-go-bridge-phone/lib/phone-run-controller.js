@@ -112,16 +112,22 @@ async function sendRelayJsonRpcBatch({ relayScriptPath, bridgeConfigPath, reques
 
 /**
  * Manages the lifecycle of PC-initiated `mcp__phone__*` tool runs on Android `dsh-Go`:
- * 1. Supplies a consistent `phoneCaller = { sessionId, runId, runLifecycle: 1 }` so
- *    `mcp__phone__diagnostics` and native phone control hooks work properly.
- * 2. Proactively closes `dsh-Go`'s native floating control overlay (`悬浮条`) via:
- *    - explicit `endRun()` triggered by PC turn completion / `dshgo_end_phone_control` / disconnect
- *    - automatic short idle timer (`idleEndMs`, default 1800ms) after the last in-flight phone tool finishes
+ * 1. Supplies a consistent `phoneCaller = { sessionId, runId, runLifecycle: 1 }` across all
+ *    steps of a multi-step PC turn so `mcp__phone__diagnostics` and native phone control hooks
+ *    work properly without burning through `dsh-Go`'s per-engine lifecycle slot limit.
+ * 2. Proactively closes `dsh-Go`'s native floating control overlay (`悬浮条`) ONLY when the
+ *    entire PC turn ends (via explicit `endRun()` from PC `turn/end` / `agent/status: idle` /
+ *    `dshgo_end_phone_control` / disconnect), NEVER via a short mid-turn timer between LLM steps.
+ * 3. Sends `completion: "other"` by default (instead of `"completed"`), which instructs `dsh-Go`
+ *    (`McpServer` -> `PhoneTasks`) to close the floating overlay and seal the task cleanly
+ *    WITHOUT triggering `returnToApp` (bringing `dsh-Go` to the foreground over the target app).
  */
 export class PhoneRunController {
   constructor(ctx, options = {}) {
     this.ctx = ctx;
-    this.idleEndMs = typeof options.idleEndMs === "number" && options.idleEndMs >= 0 ? options.idleEndMs : 1800;
+    // Disabled by default (0): PC drives `endRun()` on real turn completion so slow LLM thinking
+    // between multi-step phone calls NEVER prematurely terminates the active screen session.
+    this.idleEndMs = typeof options.idleEndMs === "number" && options.idleEndMs >= 0 ? options.idleEndMs : 0;
     this.resolveHostPath = typeof options.resolveHostPath === "function" ? options.resolveHostPath : defaultResolveHostPath;
     this.relayScriptPath = options.relayScriptPath || DEFAULT_RELAY_SCRIPT;
     this.bridgeConfigPath = options.bridgeConfigPath || DEFAULT_BRIDGE_CONFIG;
@@ -177,7 +183,7 @@ export class PhoneRunController {
       this.idleTimer = setTimeout(() => {
         this.idleTimer = null;
         if (this.inFlight === 0 && this.activeRun) {
-          void this.endRun({ completion: "completed" });
+          void this.endRun({ completion: "other" });
         }
       }, this.idleEndMs);
       this.idleTimer.unref?.();
@@ -190,8 +196,13 @@ export class PhoneRunController {
       this.idleTimer = null;
     }
 
+    // Use `"other"` by default so dsh-Go closes its floating control overlay WITHOUT invoking
+    // `returnToApp` (which would yank dsh-Go to foreground over the target app).
+    // Only pass `"completed"` when the caller explicitly opts into `returnToApp: true`.
+    const requestedCompletion =
+      typeof options.completion === "string" && options.completion.trim() ? options.completion.trim() : "other";
     const completion =
-      typeof options.completion === "string" && options.completion.trim() ? options.completion.trim() : "completed";
+      requestedCompletion === "completed" && options.returnToApp !== true ? "other" : requestedCompletion;
 
     const target = this.activeRun
       ? { ...this.activeRun }

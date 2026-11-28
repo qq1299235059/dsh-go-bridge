@@ -518,17 +518,34 @@ test("Regressions (P0 missing jar diagnostics, P1 lossless JSON status, P3 live 
     assert.equal("transientUndefinedField" in statusOut, false);
     assert.equal(statusOut.badFloat, null);
 
-    // Overlay auto-dismiss on PC turn-end event after calling mcp__phone__tap
+    // Multi-step phone calls stay open across LLM thinking pauses (NO premature mid-turn endPhoneRun!)
     await scopedTools.get("dshgo__mcp__phone__tap").execute({});
-    ctxEmitter.emit("session/event", { type: "assistant/message", blocks: [{ type: "text", text: "完成！" }] });
+    // Intermediate assistant/message WITH tool-call must NOT end the run
+    ctxEmitter.emit("session/event", {}, {
+      type: "assistant/message",
+      data: { message: { content: [{ type: "tool-call", name: "dshgo__mcp__phone__tap" }] } },
+    });
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(endRunCalls.length, 0, "Intermediate tool-call step must NOT prematurely close phone run");
+
+    // Authoritative DSH turn/end closes the overlay with completion="other" (no foreground hijack)
+    ctxEmitter.emit("session/event", {}, { type: "turn/end", data: { turn: 1 } });
     await new Promise((r) => setTimeout(r, 20));
     assert.equal(endRunCalls.length, 1);
-    assert.equal(endRunCalls[0].completion, "completed");
+    assert.equal(endRunCalls[0].completion, "other");
 
-    // Static tool dshgo_end_phone_control works explicitly
+    // agent/status: idle also closes an active run cleanly with completion="other"
+    await scopedTools.get("dshgo__mcp__phone__tap").execute({});
+    ctxEmitter.emit("agent/status", { status: "idle" });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(endRunCalls.length, 2);
+    assert.equal(endRunCalls[1].completion, "other");
+
+    // Static tool dshgo_end_phone_control works explicitly with completion="other"
     const manualEnd = await scopedTools.get("dshgo_end_phone_control").execute({});
     assert.equal(manualEnd.ok, true);
-    assert.equal(endRunCalls.length, 2);
+    assert.equal(endRunCalls.length, 3);
+    assert.equal(endRunCalls[2].completion, "other");
   } finally {
     handle.dispose();
   }

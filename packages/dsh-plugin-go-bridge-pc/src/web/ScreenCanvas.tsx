@@ -207,11 +207,16 @@ export function ScreenCanvas(props: ScreenCanvasProps) {
         }
 
         // Cache independent copy of SPS/PPS configuration
+        const prevCfg = lastConfigBufRef.current;
         const configCopy = payload.slice();
+        const configChanged =
+          !prevCfg ||
+          prevCfg.byteLength !== configCopy.byteLength ||
+          prevCfg.some((b, i) => b !== configCopy[i]);
         lastConfigBufRef.current = configCopy;
 
-        // Proactively rebuild WebCodecs decoder on orientation/resolution change
-        if (sizeChanged || !decoderRef.current) {
+        // Proactively rebuild WebCodecs decoder on orientation/resolution OR FPS/encoder config change
+        if (sizeChanged || configChanged || !decoderRef.current) {
           destroyDecoder();
           createDecoder();
         }

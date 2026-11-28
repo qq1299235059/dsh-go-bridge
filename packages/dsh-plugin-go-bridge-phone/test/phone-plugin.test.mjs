@@ -384,7 +384,6 @@ test("PhoneRunController & PhoneToolProxy: injects phoneCaller, auto-dismisses d
   };
 
   const runCtrl = new PhoneRunController(ctx, {
-    idleEndMs: 60,
     relayDispatcher: async (requests) => {
       relayBatches.push(requests);
     },
@@ -392,22 +391,17 @@ test("PhoneRunController & PhoneToolProxy: injects phoneCaller, auto-dismisses d
   const proxy = new PhoneToolProxy(ctx, { phoneRunController: runCtrl });
 
   try {
-    // 1. Diagnostics receives valid phoneCaller { sessionId, runId, runLifecycle: 1 }
+    // 1. Default idleEndMs is 0: multi-step calls NEVER fire premature mid-turn phone-run-end
+    assert.equal(runCtrl.idleEndMs, 0);
     const diagRes = await proxy.executeTool("mcp__phone__diagnostics", {}, { sessionId: "sess-1", runId: "run-1" });
     assert.equal(diagRes.ok, true);
     assert.deepEqual(capturedDiagCaller, { sessionId: "sess-1", runId: "run-1", runLifecycle: 1 });
 
-    // 2. Idle timer automatically closes overlay after 60ms
-    await new Promise((r) => setTimeout(r, 110));
-    assert.equal(emitted.length, 1);
-    assert.equal(emitted[0].ev, "dsh-go/phone-run-end");
-    assert.equal(emitted[0].payload.sessionId, "sess-1");
-    assert.equal(relayBatches.length, 1);
-    assert.equal(relayBatches[0][0].method, "dsh-go/phone-run-end");
-    assert.equal(relayBatches[0][1].method, "dsh-go/phone-skills");
-    assert.equal(relayBatches[0][1].params.op, "finish");
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(emitted.length, 0, "Must NOT prematurely end run between multi-step LLM tool calls");
+    assert.equal(relayBatches.length, 0);
 
-    // 3. Tool hint enrichments (android_shell disabled, apps empty/DSH, tap unchanged)
+    // 2. Tool hint enrichments (android_shell disabled, apps empty/DSH, tap unchanged) keep same run active
     const shellRes = await proxy.executeTool("mcp__phone__android_shell", { command: "id" });
     assert.ok(shellRes.blocks.some((b) => b.type === "text" && b.text.includes("Shizuku")));
 
@@ -416,11 +410,26 @@ test("PhoneRunController & PhoneToolProxy: injects phoneCaller, auto-dismisses d
 
     const tapRes = await proxy.executeTool("mcp__phone__tap", { text: "确定" });
     assert.ok(tapRes.blocks.some((b) => b.type === "text" && b.text.includes("dshgo_screenshot")));
+    assert.equal(emitted.length, 0);
 
-    // 4. Explicit endPhoneRun closes immediately without waiting for idle timer
+    // 3. Explicit endPhoneRun closes overlay with completion="other" (prevents dsh-Go returnToApp foreground hijack)
     const endRes = await proxy.endPhoneRun({ completion: "completed" });
     assert.equal(endRes.ended, true);
-    assert.equal(emitted.length, 2);
+    assert.equal(endRes.completion, "other");
+    assert.equal(emitted.length, 1);
+    assert.equal(emitted[0].ev, "dsh-go/phone-run-end");
+    assert.equal(emitted[0].payload.sessionId, "sess-1");
+    assert.equal(emitted[0].payload.completion, "other");
+    assert.equal(relayBatches.length, 1);
+    assert.equal(relayBatches[0][0].method, "dsh-go/phone-run-end");
+    assert.equal(relayBatches[0][0].params.completion, "other");
+    assert.equal(relayBatches[0][1].method, "dsh-go/phone-skills");
+    assert.equal(relayBatches[0][1].params.op, "finish");
+
+    // 4. Opt-in returnToApp: true preserves completion="completed"
+    await proxy.executeTool("mcp__phone__diagnostics", {}, { sessionId: "sess-2", runId: "run-2" });
+    const endReturn = await proxy.endPhoneRun({ completion: "completed", returnToApp: true });
+    assert.equal(endReturn.completion, "completed");
   } finally {
     proxy.dispose();
   }

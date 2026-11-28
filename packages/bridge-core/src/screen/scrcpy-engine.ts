@@ -93,6 +93,7 @@ export class ScrcpyEngine extends EventEmitter {
   private running = false;
   private streaming = false;
   private pipelineStarting = false;
+  private pendingRestartReason: string | null = null;
   private videoWidth = 1080;
   private videoHeight = 2400;
   private lastConfigPacket: Extract<VideoFramePacket, { kind: "scrcpy-config" }> | null = null;
@@ -350,8 +351,14 @@ export class ScrcpyEngine extends EventEmitter {
   }
 
   private async restartPipeline(reason: string): Promise<void> {
-    if (!this.running || this.pipelineStarting) return;
+    if (!this.running) return;
+    if (this.pipelineStarting) {
+      this.pendingRestartReason = reason;
+      return;
+    }
     this.restartCount += 1;
+    this.lastConfigPacket = null;
+    this.lastKeyframePacket = null;
     this.emit("status", { level: "info", message: `正在重建投屏管线 (${reason})…` });
     await this.stopPipeline();
     if (this.running) {
@@ -405,7 +412,9 @@ export class ScrcpyEngine extends EventEmitter {
         powerOffOnClose: false,
         stayAwake: false,
         tunnelForward: true,
-        cleanup: true,
+        // Keep scrcpy-server.jar cached in /data/local/tmp across quality/FPS/display restarts
+        // so switching 60fps <-> 30fps <-> 15fps never fails with missing remote jar.
+        cleanup: false,
       });
 
       const client = this.startScrcpyClientFn
@@ -438,6 +447,7 @@ export class ScrcpyEngine extends EventEmitter {
       this.consumeVideoStream(client, video.stream);
     } catch (err) {
       this.streaming = false;
+      this.serverPushed = false;
       this.emit("status", {
         level: "warn",
         message: `Scrcpy 启动失败，准备自动重试：${err instanceof Error ? err.message : String(err)}`,
@@ -445,6 +455,11 @@ export class ScrcpyEngine extends EventEmitter {
       this.scheduleSelfHeal();
     } finally {
       this.pipelineStarting = false;
+      const queuedReason = this.pendingRestartReason;
+      this.pendingRestartReason = null;
+      if (queuedReason && this.running) {
+        void this.restartPipeline(queuedReason);
+      }
     }
   }
 

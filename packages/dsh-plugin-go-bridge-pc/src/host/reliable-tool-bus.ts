@@ -340,6 +340,7 @@ export class ReliableToolBus {
   private staticDisposers: Array<() => void> = [];
   private dynamicDisposers: Array<() => void> = [];
   private lifecycleDisposers: Array<() => void> = [];
+  private watchedEventTargets = new WeakSet<object>();
   private promptDisposer: (() => void) | null = null;
   private synced: SyncedProxyToolInfo[] = [];
   private writeQueue: Promise<unknown> = Promise.resolve();
@@ -366,7 +367,9 @@ export class ReliableToolBus {
     this.include = Array.isArray(options.include) && options.include.length > 0 ? options.include : null;
     this.exclude = new Set(Array.isArray(options.exclude) ? options.exclude : []);
     this.waitReadyTimeoutMs = options.waitReadyTimeoutMs ?? 8000;
-    this.phoneRunIdleEndMs = typeof options.phoneRunIdleEndMs === "number" ? options.phoneRunIdleEndMs : 2200;
+    // Disabled by default (0): NEVER cut off an active multi-step Agent turn while the LLM is thinking.
+    // Turn-end listeners (`turn/end`, `agent/status: idle`, final `assistant/message`) close the overlay immediately.
+    this.phoneRunIdleEndMs = typeof options.phoneRunIdleEndMs === "number" ? options.phoneRunIdleEndMs : 0;
   }
 
   private clearPhoneRunIdleTimer(): void {
@@ -382,13 +385,13 @@ export class ReliableToolBus {
     this.phoneRunIdleTimer = setTimeout(() => {
       this.phoneRunIdleTimer = null;
       if (this.phoneControlActive && this.phoneInFlight === 0) {
-        void this.endActivePhoneControl("completed");
+        void this.endActivePhoneControl("other");
       }
     }, this.phoneRunIdleEndMs);
     this.phoneRunIdleTimer.unref?.();
   }
 
-  async endActivePhoneControl(completion = "completed"): Promise<{ ok: boolean; ended: boolean; reason?: string }> {
+  async endActivePhoneControl(completion = "other"): Promise<{ ok: boolean; ended: boolean; reason?: string }> {
     this.clearPhoneRunIdleTimer();
     const target = this.activePhoneRun;
     this.phoneControlActive = false;
@@ -407,47 +410,88 @@ export class ReliableToolBus {
     }
   }
 
-  private installTurnEndListeners(): void {
-    if (this.lifecycleDisposers.length > 0) return;
+  private attachEventTarget(target: { on?: (event: string, listener: (...args: unknown[]) => void) => unknown } | undefined): void {
+    if (!target || typeof target !== "object" || typeof target.on !== "function") return;
+    if (this.watchedEventTargets.has(target)) return;
+    this.watchedEventTargets.add(target);
+
     const onSessionEvent = (...args: unknown[]) => {
       if (!this.phoneControlActive || this.phoneInFlight > 0) return;
       const evt = (args.length > 1 ? args[1] : args[0]) as Record<string, unknown> | undefined;
       if (!evt || typeof evt !== "object") return;
       const type = typeof evt.type === "string" ? evt.type : "";
       if (type === "turn/end" || type === "run/end" || type === "agent/idle" || type === "session/idle") {
-        void this.endActivePhoneControl("completed");
+        void this.endActivePhoneControl("other");
         return;
       }
       if (type === "assistant/message" || type === "message/assistant") {
+        const dataObj = evt.data as Record<string, unknown> | undefined;
+        const msgObj = (dataObj?.message ?? evt.message) as Record<string, unknown> | undefined;
         const blocks = Array.isArray(evt.blocks)
           ? evt.blocks
-          : Array.isArray((evt.message as Record<string, unknown> | undefined)?.content)
-            ? ((evt.message as Record<string, unknown>).content as unknown[])
+          : Array.isArray(msgObj?.content)
+            ? (msgObj.content as unknown[])
             : [];
         const hasToolCall = blocks.some(
-          (b) => b && typeof b === "object" && ((b as Record<string, unknown>).type === "tool-call" || (b as Record<string, unknown>).type === "tool_use")
+          (b) =>
+            b &&
+            typeof b === "object" &&
+            ((b as Record<string, unknown>).type === "tool-call" || (b as Record<string, unknown>).type === "tool_use")
         );
         if (!hasToolCall) {
-          void this.endActivePhoneControl("completed");
+          void this.endActivePhoneControl("other");
         }
       }
     };
 
-    const register = (target: { on?: (event: string, listener: (...args: unknown[]) => void) => unknown } | undefined, ev: string) => {
-      if (!target || typeof target.on !== "function") return;
+    const onAgentStatus = (...args: unknown[]) => {
+      if (!this.phoneControlActive || this.phoneInFlight > 0) return;
+      const payload = (args.length > 1 ? args[1] : args[0]) as Record<string, unknown> | undefined;
+      if (payload && typeof payload === "object" && payload.status === "idle") {
+        void this.endActivePhoneControl("other");
+      }
+    };
+
+    const onAgentCreated = (payload: unknown) => {
+      const agent = (payload as { agent?: { ctx?: { on?: (event: string, listener: (...args: unknown[]) => void) => unknown } } } | undefined)?.agent;
+      if (agent?.ctx) {
+        this.attachEventTarget(agent.ctx);
+      }
+    };
+
+    const register = (ev: string, fn: (...args: unknown[]) => void) => {
       try {
-        const d = target.on(ev, onSessionEvent);
+        const d = target.on!(ev, fn);
         if (typeof d === "function") this.lifecycleDisposers.push(d as () => void);
       } catch {
         // Ignore unsupported host event names.
       }
     };
 
-    register(this.ctx, "session/event");
-    register(this.ctx, "agent/idle");
+    register("session/event", onSessionEvent);
+    register("agent/status", onAgentStatus);
+    register("agent/idle", () => {
+      if (this.phoneControlActive && this.phoneInFlight === 0) {
+        void this.endActivePhoneControl("other");
+      }
+    });
+    register("agent/created", onAgentCreated);
+  }
+
+  private installTurnEndListeners(): void {
+    this.attachEventTarget(this.ctx);
     if (this.ctx.root && this.ctx.root !== this.ctx) {
-      register(this.ctx.root, "session/event");
-      register(this.ctx.root, "agent/idle");
+      this.attachEventTarget(this.ctx.root);
+    }
+    try {
+      const agentsSvc = this.ctx.get?.("agents") as { list?: () => Array<{ ctx?: { on?: (event: string, listener: (...args: unknown[]) => void) => unknown } }> } | undefined;
+      if (agentsSvc && typeof agentsSvc.list === "function") {
+        for (const agent of agentsSvc.list()) {
+          if (agent?.ctx) this.attachEventTarget(agent.ctx);
+        }
+      }
+    } catch {
+      // Ignore if host has no agents registry.
     }
   }
 
@@ -542,18 +586,34 @@ export class ReliableToolBus {
           ? def.parameters
           : { type: "object", properties: {} };
 
-      const runInvocation = async (args: Record<string, unknown>, exec?: { signal?: AbortSignal; sessionId?: string; runId?: string }) => {
+      const runInvocation = async (
+        args: Record<string, unknown>,
+        exec?: {
+          signal?: AbortSignal;
+          sessionId?: string;
+          runId?: string;
+          session?: { id?: string };
+          agent?: { session?: { id?: string }; ctx?: { on?: (event: string, listener: (...args: unknown[]) => void) => unknown } };
+        }
+      ) => {
+        if (exec?.agent?.ctx) {
+          this.attachEventTarget(exec.agent.ctx);
+        }
         const isPhoneControl = def.name.startsWith("mcp__phone__");
         if (isPhoneControl) {
           this.clearPhoneRunIdleTimer();
           this.phoneInFlight += 1;
           this.phoneControlActive = true;
-          const sid = typeof exec?.sessionId === "string" && exec.sessionId.trim()
-            ? exec.sessionId.trim()
-            : this.activePhoneRun?.sessionId || `pc_bridge_${randomUUID().slice(0, 8)}`;
-          const rid = typeof exec?.runId === "string" && exec.runId.trim()
-            ? exec.runId.trim()
-            : this.activePhoneRun?.runId || `run_${randomUUID().slice(0, 8)}`;
+          const sidCandidate =
+            (typeof exec?.sessionId === "string" && exec.sessionId.trim()) ||
+            (typeof exec?.session?.id === "string" && exec.session.id.trim()) ||
+            (typeof exec?.agent?.session?.id === "string" && exec.agent.session.id.trim()) ||
+            "";
+          const sid = sidCandidate || this.activePhoneRun?.sessionId || `pc_bridge_${randomUUID().slice(0, 8)}`;
+          const rid =
+            (typeof exec?.runId === "string" && exec.runId.trim()) ||
+            this.activePhoneRun?.runId ||
+            `run_${randomUUID().slice(0, 8)}`;
           this.activePhoneRun = { sessionId: sid, runId: rid };
         }
 
@@ -778,11 +838,11 @@ export class ReliableToolBus {
 
     reg({
       name: "dshgo_end_phone_control",
-      description: "主动结束手机端 dsh-Go 当前操控状态并关闭手机屏幕上的控制悬浮条（通常在手机工具调用结束后会自动关闭，也可调用此工具立即关闭）。",
+      description: "主动结束手机端 dsh-Go 当前操控状态并关闭手机屏幕上的控制悬浮条，同时保持当前目标应用在前台（默认在整轮对话结束时自动关闭，也可手动立即关闭）。",
       parameters: {
         type: "object",
         properties: {
-          completion: { type: "string", description: "可选：结束原因，默认 completed" },
+          completion: { type: "string", description: "可选：结束原因，默认 other（关闭悬浮条且不切回 DSH Go 前台）" },
         },
       },
       output: {
@@ -791,7 +851,11 @@ export class ReliableToolBus {
       },
       isConcurrencySafe: () => true,
       execute: async (args: { completion?: string }) =>
-        sanitizeLosslessJson(await this.endActivePhoneControl(typeof args?.completion === "string" && args.completion.trim() ? args.completion.trim() : "completed")),
+        sanitizeLosslessJson(
+          await this.endActivePhoneControl(
+            typeof args?.completion === "string" && args.completion.trim() ? args.completion.trim() : "other"
+          )
+        ),
     });
 
     reg({

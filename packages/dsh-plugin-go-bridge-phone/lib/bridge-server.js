@@ -487,7 +487,8 @@ export class PhoneBridgeServer {
         const outcome = await this.toolProxy.endPhoneRun?.({
           sessionId: typeof body.sessionId === "string" ? body.sessionId : undefined,
           runId: typeof body.runId === "string" ? body.runId : undefined,
-          completion: typeof body.completion === "string" ? body.completion : "completed",
+          completion: typeof body.completion === "string" ? body.completion : "other",
+          returnToApp: body.returnToApp === true,
         });
         return sendJson(res, 200, { ok: true, ...(outcome || { ended: false }) });
       }

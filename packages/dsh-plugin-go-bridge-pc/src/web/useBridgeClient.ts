@@ -270,7 +270,7 @@ export function useBridgeClient(options: UseBridgeClientOptions = {}) {
     return next;
   }, []);
 
-  const endPhoneRun = useCallback(async (completion = "completed") => {
+  const endPhoneRun = useCallback(async (completion = "other") => {
     return apiPost<{ ok: boolean; ended?: boolean; reason?: string }>("/phone-run-end", { completion });
   }, []);
 

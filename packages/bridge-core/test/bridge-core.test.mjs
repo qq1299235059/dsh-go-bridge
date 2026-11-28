@@ -363,6 +363,13 @@ test("ScrcpyEngine: caches SPS/PPS, emits 1-byte heartbeat, falls back from virt
   assert.equal(ok.ok, true);
   assert.equal(sentTouches.length, 1);
 
+  // Switch quality (60fps -> 30fps) keeps cleanup=false, clears stale cache, and restarts pipeline cleanly
+  await engine.setQuality("balanced");
+  assert.equal(engine.currentQuality, "balanced");
+  assert.equal(engine.getCachedConfig(), null);
+  assert.equal(engine.getCachedKeyframe(), null);
+  assert.ok(startCount >= 2);
+
   // Switch to virtual display 4 without feeding frames -> auto-falls back to displayId=0 after virtualDisplayTimeoutMs
   await engine.setDisplayId(4);
   assert.equal(engine.currentDisplayId, 4);
