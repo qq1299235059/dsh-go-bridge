@@ -2,9 +2,8 @@
     - id: dsh-go-bridge-pc
       name: 'dsh-plugin-go-bridge-pc'
       config:
-        defaultEndpointMode: 'pc'
+        defaultToolScope: 'phone-only'
         defaultControlMode: 'view-only'
         defaultQualityMode: 'auto'
         toolPrefix: 'dshgo__'
-        enableReverseApiRelay: false
         autoConnect: true

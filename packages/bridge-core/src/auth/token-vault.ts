@@ -24,6 +24,9 @@ interface DiskVaultFile {
       expiresAt: number | null;
       lastUsedAt: number;
       lastSerial?: string;
+      lastHost?: string;
+      lastBridgePort?: number;
+      lastAdbEndpoint?: string;
     }
   >;
 }
@@ -145,7 +148,14 @@ export class TokenVault {
               createdAt: rec.createdAt,
               expiresAt: rec.expiresAt ?? null,
               lastUsedAt: rec.lastUsedAt ?? rec.createdAt,
-              lastSerial: rec.lastSerial,
+              ...(typeof rec.lastSerial === "string" && rec.lastSerial ? { lastSerial: rec.lastSerial } : {}),
+              ...(typeof rec.lastHost === "string" && rec.lastHost ? { lastHost: rec.lastHost } : {}),
+              ...(typeof rec.lastBridgePort === "number" && Number.isFinite(rec.lastBridgePort) && rec.lastBridgePort > 0
+                ? { lastBridgePort: rec.lastBridgePort }
+                : {}),
+              ...(typeof rec.lastAdbEndpoint === "string" && rec.lastAdbEndpoint
+                ? { lastAdbEndpoint: rec.lastAdbEndpoint }
+                : {}),
             });
           } catch {
             // Skip unreadable entry rather than corrupting other devices.
@@ -174,6 +184,11 @@ export class TokenVault {
         expiresAt: item.expiresAt,
         lastUsedAt: item.lastUsedAt,
         ...(item.lastSerial ? { lastSerial: item.lastSerial } : {}),
+        ...(item.lastHost ? { lastHost: item.lastHost } : {}),
+        ...(typeof item.lastBridgePort === "number" && item.lastBridgePort > 0
+          ? { lastBridgePort: item.lastBridgePort }
+          : {}),
+        ...(item.lastAdbEndpoint ? { lastAdbEndpoint: item.lastAdbEndpoint } : {}),
       };
     }
     const payload: DiskVaultFile = {
@@ -207,10 +222,23 @@ export class TokenVault {
   }
 
   markUsed(bridgeInstanceId: string, serial?: string, now = Date.now()): void {
+    this.updateConnectionHint(bridgeInstanceId, serial ? { lastSerial: serial } : {}, now);
+  }
+
+  updateConnectionHint(
+    bridgeInstanceId: string,
+    hint: { lastSerial?: string; lastHost?: string; lastBridgePort?: number; lastAdbEndpoint?: string },
+    now = Date.now()
+  ): void {
     const entry = this.load().get(bridgeInstanceId);
     if (!entry) return;
     entry.lastUsedAt = now;
-    if (serial) entry.lastSerial = serial;
+    if (hint.lastSerial) entry.lastSerial = hint.lastSerial;
+    if (hint.lastHost) entry.lastHost = hint.lastHost;
+    if (typeof hint.lastBridgePort === "number" && Number.isFinite(hint.lastBridgePort) && hint.lastBridgePort > 0) {
+      entry.lastBridgePort = hint.lastBridgePort;
+    }
+    if (hint.lastAdbEndpoint) entry.lastAdbEndpoint = hint.lastAdbEndpoint;
     this.save();
   }
 

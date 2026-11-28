@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { copyFileSync, mkdirSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 
 const root = resolve(import.meta.dirname, "..");
@@ -8,6 +8,7 @@ const phonePkgDir = join(root, "packages", "dsh-plugin-go-bridge-phone");
 const rootLibDir = join(root, "lib");
 
 mkdirSync(rootLibDir, { recursive: true });
+rmSync(join(rootLibDir, "studio-bundle.js"), { force: true });
 
 const esbuildBin = join(
   pcPkgDir,
@@ -24,8 +25,9 @@ function runEsbuild(args, cwd) {
   });
 }
 
-// 1. Copy compiled PC host bundle into root lib/pc-host.js
+// 1. Copy compiled PC host & preset-tools bundles into root lib/
 copyFileSync(join(pcPkgDir, "lib", "index.js"), join(rootLibDir, "pc-host.js"));
+copyFileSync(join(pcPkgDir, "lib", "preset-tools.js"), join(rootLibDir, "preset-tools.js"));
 
 // 2. Bundle phone host (zero external deps) into root lib/phone-host.js
 runEsbuild(
@@ -69,10 +71,7 @@ execFileSync(
   { cwd: root, stdio: "inherit" }
 );
 
-// 4. Copy minified studio bundle into root lib/studio-bundle.js
-copyFileSync(join(pcPkgDir, "lib", "studio-bundle.js"), join(rootLibDir, "studio-bundle.js"));
-
-// 5. Write universal dual-platform host dispatcher at root lib/index.js
+// 4. Write universal dual-platform host dispatcher at root lib/index.js
 const dispatcher = `// Auto-generated universal entry for dsh-go-bridge (PC & Android dsh-Go)
 import { apply as applyPcHost } from "./pc-host.js";
 import { apply as applyPhoneHost } from "./phone-host.js";

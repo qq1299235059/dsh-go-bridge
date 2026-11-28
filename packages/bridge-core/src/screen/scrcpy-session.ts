@@ -12,12 +12,18 @@ import {
   ScrcpyPointerId,
 } from "@yume-chan/scrcpy";
 import { ReadableStream } from "@yume-chan/stream-extra";
-import type { AdbManager } from "../adb/adb-manager.js";
+import { classifyTransport, type AdbManager } from "../adb/adb-manager.js";
+import type {
+  PhoneBridgeClient,
+  PhoneScreenStreamHandle,
+  PhoneScreenStreamStatus,
+} from "../bridge/phone-bridge-client.js";
 import type {
   AdaptiveStreamState,
   ControlMode,
   QualityMode,
   ScreenControlCommand,
+  ScreenTransportKind,
   VideoFramePacket,
 } from "../types.js";
 import { AdaptiveStreamController, QUALITY_PROFILES } from "./adaptive-stream.js";
@@ -26,8 +32,10 @@ import { InputGate } from "./input-gate.js";
 const REMOTE_SERVER_PATH = "/data/local/tmp/dsh-bridge-scrcpy-server.jar";
 
 export interface ScreenSessionOptions {
-  adbManager: AdbManager;
-  serial: string;
+  adbManager?: AdbManager;
+  serial?: string;
+  phoneClient?: PhoneBridgeClient;
+  preferShizuku?: boolean;
   scrcpyServerPath?: string;
   displayId?: number;
   initialControlMode?: ControlMode;
@@ -35,23 +43,31 @@ export interface ScreenSessionOptions {
 }
 
 /**
- * Manages live Android screen streaming (Scrcpy H.264 OR ADB Snapshot fallback)
- * paired with a zero-flicker `InputGate` so toggling `view-only` <-> `takeover`
- * NEVER restarts scrcpy-server or causes black screen flicker.
+ * Manages live Android screen streaming across 4 adaptive transports:
+ *   1. `adb-scrcpy` (USB 60fps L1)
+ *   2. `shizuku-h264` (zero-PC-ADB phone-side H.264 stream over PhoneBridgeClient WS)
+ *   3. `shizuku-snapshot` (phone-side Shizuku screencap/tool snapshot fallback)
+ *   4. `adb-snapshot` (ADB screencap fallback)
+ * paired with a zero-flicker `InputGate` (`view-only` <-> `takeover`).
  */
 export class ScreenStreamSession extends EventEmitter {
-  readonly serial: string;
+  readonly serial?: string;
   readonly inputGate: InputGate;
   readonly adaptive: AdaptiveStreamController;
 
-  private readonly adbManager: AdbManager;
+  private readonly adbManager?: AdbManager;
+  private readonly phoneClient?: PhoneBridgeClient;
+  private readonly preferShizuku: boolean;
   private readonly scrcpyServerPath?: string;
   private displayId: number;
   private adbClient: Adb | null = null;
   private scrcpyClient: AdbScrcpyClient<AdbScrcpyOptions3_2<true>> | null = null;
+  private phoneScreenStream: PhoneScreenStreamHandle | null = null;
   private snapshotTimer: NodeJS.Timeout | null = null;
   private running = false;
   private restarting = false;
+  private suppressAdaptiveRestart = false;
+  private _activeTransport: ScreenTransportKind | null = null;
   private videoWidth = 1080;
   private videoHeight = 2400;
   private firstFrameTimer: NodeJS.Timeout | null = null;
@@ -61,6 +77,8 @@ export class ScreenStreamSession extends EventEmitter {
     super();
     this.adbManager = options.adbManager;
     this.serial = options.serial;
+    this.phoneClient = options.phoneClient;
+    this.preferShizuku = Boolean(options.preferShizuku);
     this.scrcpyServerPath = options.scrcpyServerPath;
     this.displayId = options.displayId ?? 0;
     this.inputGate = new InputGate(options.initialControlMode ?? "view-only");
@@ -68,9 +86,12 @@ export class ScreenStreamSession extends EventEmitter {
 
     this.adaptive.on("change", (state: AdaptiveStreamState) => {
       this.emit("quality-change", state);
-      if (this.running) {
-        void this.restartTransport();
+      if (!this.running || this.suppressAdaptiveRestart) return;
+      if (this.phoneScreenStream && !this.shouldPreferUsbScrcpy(state)) {
+        this.phoneScreenStream.setQuality(state.activePreset);
+        return;
       }
+      void this.restartTransport();
     });
     this.inputGate.on("mode-changed", (mode: ControlMode) => {
       this.emit("control-mode-change", mode);
@@ -81,12 +102,30 @@ export class ScreenStreamSession extends EventEmitter {
     return this.displayId;
   }
 
+  get activeTransport(): ScreenTransportKind | null {
+    return this._activeTransport;
+  }
+
   get dimensions(): { width: number; height: number } {
     return { width: this.videoWidth, height: this.videoHeight };
   }
 
+  private setActiveTransport(next: ScreenTransportKind | null): void {
+    if (this._activeTransport === next) return;
+    this._activeTransport = next;
+    this.emit("transport-change", next);
+  }
+
+  private shouldPreferUsbScrcpy(state: AdaptiveStreamState): boolean {
+    if (this.preferShizuku) return false;
+    if (!this.adbManager || !this.serial) return false;
+    if (this.serial.startsWith("direct:") || classifyTransport(this.serial) !== "usb") return false;
+    const hasServer = Boolean(this.scrcpyServerPath && existsSync(this.scrcpyServerPath));
+    return state.profile.transport === "scrcpy" && hasServer;
+  }
+
   /**
-   * Silky 0ms mode toggle (`view-only` <-> `takeover`): never restarts scrcpy-server;
+   * Silky 0ms mode toggle (`view-only` <-> `takeover`): never restarts underlying transport;
    * automatically flushes `touch-up` for any active pointers when leaving `takeover`.
    */
   setControlMode(mode: ControlMode): ControlMode {
@@ -106,6 +145,10 @@ export class ScreenStreamSession extends EventEmitter {
     this.displayId = displayId;
     this.emit("display-change", displayId);
     if (this.running) {
+      if (this.phoneScreenStream) {
+        this.phoneScreenStream.setDisplay(displayId);
+        return;
+      }
       await this.restartTransport();
     }
   }
@@ -120,6 +163,7 @@ export class ScreenStreamSession extends EventEmitter {
     this.running = false;
     this.inputGate.resetPointers();
     await this.stopActiveTransport();
+    this.setActiveTransport(null);
     if (this.adbClient) {
       try {
         await this.adbClient.close();
@@ -137,8 +181,8 @@ export class ScreenStreamSession extends EventEmitter {
       return { ok: false, code: verdict.code, message: verdict.message };
     }
     await this.dispatchControlToTransport(command);
-    // In snapshot mode, trigger an immediate fresh frame right after input.
-    if (this.adaptive.getState().profile.transport === "snapshot" && this.running) {
+    // In ADB snapshot mode, trigger an immediate fresh frame right after input.
+    if (this.adaptive.getState().profile.transport === "snapshot" && this.running && !this.phoneScreenStream) {
       setTimeout(() => {
         if (this.running) void this.captureAndEmitSnapshot();
       }, 180);
@@ -162,24 +206,136 @@ export class ScreenStreamSession extends EventEmitter {
   private async startActiveTransport(): Promise<void> {
     const state = this.adaptive.getState();
     const hasServer = Boolean(this.scrcpyServerPath && existsSync(this.scrcpyServerPath));
-    if (state.profile.transport === "scrcpy" && hasServer) {
+
+    // (a) USB device + scrcpy-server.jar + scrcpy preset + !preferShizuku -> 60fps USB scrcpy
+    if (this.shouldPreferUsbScrcpy(state)) {
       try {
+        this.setActiveTransport("adb-scrcpy");
         await this.startScrcpy(state.profile);
         return;
       } catch (err) {
         this.emit("status", {
           level: "warn",
-          message: `Scrcpy 启动失败，自动切换为静态帧兜底：${err instanceof Error ? err.message : String(err)}`,
+          message: `Scrcpy 启动失败，自动切换兜底通道：${err instanceof Error ? err.message : String(err)}`,
         });
-        this.adaptive.recordTelemetry({ rttMs: state.lastRttMs ?? 999, scrcpyFailed: true });
+        this.suppressAdaptiveRestart = true;
+        try {
+          this.adaptive.recordTelemetry({ rttMs: state.lastRttMs ?? 999, scrcpyFailed: true });
+        } finally {
+          this.suppressAdaptiveRestart = false;
+        }
       }
-    } else if (state.profile.transport === "scrcpy" && !hasServer) {
+    }
+
+    // (b) PhoneBridgeClient direct Shizuku H.264 / snapshot WebSocket stream
+    if (this.phoneClient) {
+      this.startPhoneScreenStream(this.adaptive.getState());
+      return;
+    }
+
+    // (c) Fallback to ADB scrcpy (wireless/remote) or ADB snapshot
+    if (this.adbManager && this.serial) {
+      if (state.profile.transport === "scrcpy" && hasServer) {
+        try {
+          this.setActiveTransport("adb-scrcpy");
+          await this.startScrcpy(state.profile);
+          return;
+        } catch (err) {
+          this.emit("status", {
+            level: "warn",
+            message: `Scrcpy 启动失败，自动切换为静态帧兜底：${err instanceof Error ? err.message : String(err)}`,
+          });
+          this.suppressAdaptiveRestart = true;
+          try {
+            this.adaptive.recordTelemetry({ rttMs: state.lastRttMs ?? 999, scrcpyFailed: true });
+          } finally {
+            this.suppressAdaptiveRestart = false;
+          }
+        }
+      } else if (state.profile.transport === "scrcpy" && !hasServer) {
+        this.emit("status", {
+          level: "info",
+          message: "未检测到 scrcpy-server.jar，已自动启用静态帧模式（可运行 pnpm fetch:scrcpy 获取 60fps 投屏组件）",
+        });
+      }
+      this.setActiveTransport("adb-snapshot");
+      this.startSnapshotLoop(QUALITY_PROFILES.snapshot.snapshotIntervalMs ?? 800);
+      return;
+    }
+
+    this.setActiveTransport(null);
+    this.emit("status", {
+      level: "warn",
+      message: "无可用投屏通道（缺少 ADB 设备或直连客户端）",
+    });
+  }
+
+  private startPhoneScreenStream(state: AdaptiveStreamState): void {
+    if (!this.phoneClient) return;
+    const initialTransport: ScreenTransportKind =
+      state.activePreset === "snapshot" ? "shizuku-snapshot" : "shizuku-h264";
+    this.setActiveTransport(initialTransport);
+
+    const stream = this.phoneClient.openScreenStream({
+      quality: state.activePreset,
+      displayId: this.displayId,
+    });
+    this.phoneScreenStream = stream;
+
+    stream.on("frame", (pkt: VideoFramePacket) => {
+      if (!this.running || this.phoneScreenStream !== stream) return;
+      if (pkt.kind === "scrcpy-config" || pkt.kind === "snapshot") {
+        if (pkt.width > 0 && pkt.height > 0) {
+          this.videoWidth = pkt.width;
+          this.videoHeight = pkt.height;
+        }
+      }
+      if (pkt.kind === "scrcpy-config" || pkt.kind === "scrcpy-frame") {
+        this.setActiveTransport("shizuku-h264");
+      } else if (pkt.kind === "snapshot") {
+        this.setActiveTransport("shizuku-snapshot");
+      }
+      this.emit("frame", pkt);
+    });
+
+    stream.on("status", (st: PhoneScreenStreamStatus) => {
+      if (!this.running || this.phoneScreenStream !== stream) return;
+      if (typeof st.width === "number" && st.width > 0 && typeof st.height === "number" && st.height > 0) {
+        this.videoWidth = st.width;
+        this.videoHeight = st.height;
+      }
+      if (st.transport === "shizuku-h264" || st.transport === "shizuku-snapshot") {
+        this.setActiveTransport(st.transport);
+      }
       this.emit("status", {
         level: "info",
-        message: "未检测到 scrcpy-server.jar，已自动启用静态帧模式（可运行 pnpm fetch:scrcpy 获取 60fps 投屏组件）",
+        transport: st.transport,
+        width: st.width,
+        height: st.height,
+        message: st.detail ?? (st.transport === "shizuku-h264" ? "Shizuku H.264 投屏已连接" : "Shizuku 静态帧预览已连接"),
       });
-    }
-    this.startSnapshotLoop(QUALITY_PROFILES.snapshot.snapshotIntervalMs ?? 800);
+    });
+
+    stream.on("revoked", (msg) => {
+      if (this.phoneScreenStream !== stream) return;
+      this.phoneScreenStream = null;
+      this.emit("status", {
+        level: "warn",
+        message: "手机端授权已撤销，投屏流已断开",
+      });
+      this.emit("revoked", msg);
+    });
+
+    stream.on("close", (code: number) => {
+      if (this.phoneScreenStream !== stream) return;
+      this.phoneScreenStream = null;
+      if (this.running && !this.restarting) {
+        this.emit("status", {
+          level: "warn",
+          message: `Shizuku 投屏流已断开 (${code})`,
+        });
+      }
+    });
   }
 
   private async stopActiveTransport(): Promise<void> {
@@ -190,6 +346,16 @@ export class ScreenStreamSession extends EventEmitter {
     if (this.snapshotTimer) {
       clearInterval(this.snapshotTimer);
       this.snapshotTimer = null;
+    }
+    if (this.phoneScreenStream) {
+      const ps = this.phoneScreenStream;
+      this.phoneScreenStream = null;
+      try {
+        ps.removeAllListeners();
+        ps.close();
+      } catch {
+        // Ignore.
+      }
     }
     if (this.scrcpyClient) {
       const client = this.scrcpyClient;
@@ -204,6 +370,7 @@ export class ScreenStreamSession extends EventEmitter {
 
   private async startScrcpy(profile: (typeof QUALITY_PROFILES)[keyof typeof QUALITY_PROFILES]): Promise<void> {
     if (!this.scrcpyServerPath) throw new Error("Missing scrcpy-server.jar");
+    if (!this.adbManager || !this.serial) throw new Error("Missing ADB device");
     if (!this.adbClient) {
       this.adbClient = await this.adbManager.createAdbClient(this.serial);
     }
@@ -320,7 +487,7 @@ export class ScreenStreamSession extends EventEmitter {
 
   private snapshotBusy = false;
   private async captureAndEmitSnapshot(): Promise<void> {
-    if (this.snapshotBusy || !this.running) return;
+    if (this.snapshotBusy || !this.running || !this.adbManager || !this.serial) return;
     this.snapshotBusy = true;
     try {
       const png = await this.adbManager.captureScreenshotPng(this.serial, this.displayId);
@@ -353,9 +520,21 @@ export class ScreenStreamSession extends EventEmitter {
   }
 
   private async dispatchControlToTransport(command: ScreenControlCommand): Promise<void> {
+    if (this.phoneScreenStream) {
+      this.phoneScreenStream.sendControl(command);
+      return;
+    }
+
     const controller = this.scrcpyClient?.controller;
     if (command.type === "adb-action") {
-      await this.adbManager.runInputCommand(this.serial, command.action, command.params, this.displayId);
+      if (this.adbManager && this.serial) {
+        await this.adbManager.runInputCommand(this.serial, command.action, command.params, this.displayId);
+        return;
+      }
+      if (this.phoneClient) {
+        await this.phoneClient.sendBridgeScreenControl(command);
+        return;
+      }
       return;
     }
 
@@ -454,15 +633,22 @@ export class ScreenStreamSession extends EventEmitter {
       }
     }
 
-    // Snapshot / ADB fallback control path
-    if (command.type === "touch-up") {
-      await this.adbManager.runInputCommand(this.serial, "tap", { x: command.x, y: command.y }, this.displayId);
-    } else if (command.type === "key") {
-      await this.adbManager.runInputCommand(this.serial, "keyevent", { keyCode: command.keyCode }, this.displayId);
-    } else if (command.type === "text") {
-      await this.adbManager.runInputCommand(this.serial, "text", { text: command.text }, this.displayId);
-    } else if (command.type === "screen-power") {
-      await this.adbManager.runInputCommand(this.serial, "keyevent", { keyCode: "KEYCODE_POWER" }, this.displayId);
+    if (this.phoneClient) {
+      await this.phoneClient.sendBridgeScreenControl(command);
+      return;
+    }
+
+    if (this.adbManager && this.serial) {
+      // Snapshot / ADB fallback control path
+      if (command.type === "touch-up") {
+        await this.adbManager.runInputCommand(this.serial, "tap", { x: command.x, y: command.y }, this.displayId);
+      } else if (command.type === "key") {
+        await this.adbManager.runInputCommand(this.serial, "keyevent", { keyCode: command.keyCode }, this.displayId);
+      } else if (command.type === "text") {
+        await this.adbManager.runInputCommand(this.serial, "text", { text: command.text }, this.displayId);
+      } else if (command.type === "screen-power") {
+        await this.adbManager.runInputCommand(this.serial, "keyevent", { keyCode: "KEYCODE_POWER" }, this.displayId);
+      }
     }
   }
 }

@@ -15,6 +15,7 @@ interface RawBeacon {
   adbTcpPort?: number | null;
   bridgePort?: number;
   dshPort?: number;
+  shizukuStreamReady?: boolean;
 }
 
 /**
@@ -102,6 +103,7 @@ export class LanDiscoveryListener extends EventEmitter {
       bridgePort: typeof data.bridgePort === "number" && data.bridgePort > 0 ? data.bridgePort : 3089,
       dshPort: typeof data.dshPort === "number" && data.dshPort > 0 ? data.dshPort : 3080,
       lastSeenAt: now,
+      ...(typeof data.shizukuStreamReady === "boolean" ? { shizukuStreamReady: data.shizukuStreamReady } : {}),
     };
     this.devices.set(entry.bridgeInstanceId, entry);
     this.emit("change", this.list());

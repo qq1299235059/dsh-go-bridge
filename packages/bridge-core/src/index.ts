@@ -6,5 +6,6 @@ export * from "./adb/lan-discovery.js";
 export * from "./adb/adb-manager.js";
 export * from "./screen/input-gate.js";
 export * from "./screen/adaptive-stream.js";
+export * from "./screen/video-frame.js";
 export * from "./screen/scrcpy-session.js";
 export * from "./bridge/phone-bridge-client.js";

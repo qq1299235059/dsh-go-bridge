@@ -1,7 +1,7 @@
 {
   "name": "dsh-plugin-go-bridge-pc",
   "version": "0.1.0",
-  "description": "PC-side DSH / dsh web bridge plugin for dsh-Go: dual PC/Phone API endpoint switching, full phone tool proxying, Mist Glass sidebar panel, adaptive ADB/scrcpy streaming, and zero-flicker View-Only/Takeover modes.",
+  "description": "PC-side DSH / dsh web bridge plugin for dsh-Go: native DSH Go preset, PhoneLlmAdapter, Shizuku/scrcpy screen streaming, zero-flicker View-Only/Takeover modes, and Gemini-Web-style panel.",
   "type": "module",
   "main": "lib/index.js",
   "engines": {
@@ -20,6 +20,7 @@
   "exports": {
     ".": "./lib/index.js",
     "./client": "./lib/client.js",
+    "./preset-tools": "./lib/preset-tools.js",
     "./cordis.patch.yml": "./cordis.patch.yml",
     "./package.json": "./package.json"
   },
@@ -30,8 +31,8 @@
     "README.md"
   ],
   "scripts": {
-    "build:host": "esbuild src/host/index.ts --bundle --format=esm --platform=node --target=node22 --external:@yume-chan/* --external:ws --outfile=lib/index.js",
-    "build:client": "esbuild src/web/client-entry.tsx --bundle --minify --format=iife --global-name=__DshGoBridgeClientBundle --platform=browser --target=es2022 --external:react --external:react/jsx-runtime --outfile=lib/client.raw.js && node scripts/wrap-dsh-client.mjs && esbuild src/web/studio-entry.tsx --bundle --minify --format=iife --platform=browser --target=es2022 --outfile=lib/studio-bundle.js",
+    "build:host": "esbuild src/host/index.ts --bundle --format=esm --platform=node --target=node22 --external:@yume-chan/* --external:ws --outfile=lib/index.js && esbuild src/host/preset-tools.ts --bundle --format=esm --platform=node --target=node22 --external:@yume-chan/* --external:ws --outfile=lib/preset-tools.js",
+    "build:client": "esbuild src/web/client-entry.tsx --bundle --minify --format=iife --global-name=__DshGoBridgeClientBundle --platform=browser --target=es2022 --external:react --external:react/jsx-runtime --outfile=lib/client.raw.js && node scripts/wrap-dsh-client.mjs",
     "build": "pnpm run build:host && pnpm run build:client",
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.web.json --noEmit",
     "test": "node --test test/*.test.mjs"

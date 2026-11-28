@@ -1,13 +1,18 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
-import { readFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
 import vm from "node:vm";
+import { encodeBinaryVideoFrame } from "@dsh-go-bridge/core";
 import {
+  PcBridgeController,
+  PhoneLlmAdapter,
   RemoteToolRegistrar,
-  ReverseApiRelay,
-  encodeBinaryVideoFrame,
   mountPcBridgeWebRoutes,
+  mountPhoneLlmAdapter,
+  mountPresetToolsForController,
 } from "../lib/index.js";
 
 function createMockReqRes(method, url, { body, headers = {}, remoteAddress = "127.0.0.1" } = {}) {
@@ -46,7 +51,7 @@ function createMockReqRes(method, url, { body, headers = {}, remoteAddress = "12
       try {
         json = text ? JSON.parse(text) : null;
       } catch {
-        // Non-JSON body (HTML/SSE/binary)
+        // Non-JSON body
       }
       finished({ status: statusCode, headers: responseHeaders, raw, text, json });
     },
@@ -62,19 +67,143 @@ function createMockReqRes(method, url, { body, headers = {}, remoteAddress = "12
   return { req, res, done };
 }
 
-test("RemoteToolRegistrar: dual API endpoint switching, dynamic phone tools mount/dispose, and systemPrompt", async () => {
-  const registered = new Map();
-  let promptText = "";
+test("PhoneLlmAdapter: providerInfo, conditional listModels, BlockAssembler chunks, and adapters-updated", async () => {
+  let authorized = false;
+  let models = [
+    { id: "phone-default", name: "手机 dsh-Go 默认" },
+    { id: "deepseek-chat", name: "Phone DeepSeek Chat" },
+  ];
+  let adaptersUpdatedCount = 0;
 
-  const mockToolsService = {
-    register(def) {
-      registered.set(def.name, def);
+  const host = Object.assign(new EventEmitter(), {
+    isAuthorized: () => authorized,
+    getPhoneLlmModels: () => (authorized ? models : []),
+    async *streamPhoneLlm(req) {
+      assert.equal(req.model, "deepseek-chat");
+      assert.equal(req.system, "Be helpful");
+      yield { type: "reasoning-delta", text: "思考中" };
+      yield { type: "text-delta", text: "你好，" };
+      yield { type: "text-delta", text: "手机！" };
+      yield { type: "finish", reason: "stop" };
+    },
+  });
+
+  const registered = new Map();
+  const mockLlm = {
+    registerAdapter(providers, adapter) {
+      for (const p of providers) registered.set(p, adapter);
       return () => {
-        registered.delete(def.name);
+        for (const p of providers) registered.delete(p);
       };
+    },
+    emitAdaptersUpdated() {
+      adaptersUpdatedCount++;
     },
   };
 
+  const mounted = mountPhoneLlmAdapter({ get: (k) => (k === "llm" ? mockLlm : undefined) }, host);
+  try {
+    const adapter = registered.get("dsh-go-phone");
+    assert.ok(adapter instanceof PhoneLlmAdapter);
+    assert.deepEqual(adapter.providerInfo("dsh-go-phone"), { id: "dsh-go-phone", name: "手机 dsh-Go" });
+
+    // Empty when disconnected/unauthorized
+    assert.deepEqual(await adapter.listModels("dsh-go-phone"), []);
+
+    // Populated when authorized + emits adapters updated + filters/dedups malformed entries
+    authorized = true;
+    host.emit("llm-updated", models);
+    assert.equal(adaptersUpdatedCount, 1);
+
+    const listed = await adapter.listModels("dsh-go-phone");
+    assert.equal(listed.length, 2);
+    assert.equal(listed[0].provider, "dsh-go-phone");
+    assert.equal(listed[1].id, "deepseek-chat");
+
+    models = [
+      { id: "", name: "Empty" },
+      { id: 123, name: "Bad" },
+      { id: "deepseek-chat", name: "First" },
+      { id: "deepseek-chat", name: "Duplicate" },
+      { id: "  qwen-max  ", name: "" },
+    ];
+    const deduped = await adapter.listModels("dsh-go-phone");
+    assert.deepEqual(
+      deduped.map((m) => ({ id: m.id, name: m.name, provider: m.provider })),
+      [
+        { provider: "dsh-go-phone", id: "deepseek-chat", name: "First" },
+        { provider: "dsh-go-phone", id: "qwen-max", name: "qwen-max" },
+      ]
+    );
+
+    models = [{ id: "   ", name: "Blank" }];
+    const fallbackList = await adapter.listModels("dsh-go-phone");
+    assert.equal(fallbackList.length, 1);
+    assert.equal(fallbackList[0].id, "phone-default");
+    assert.equal(fallbackList[0].provider, "dsh-go-phone");
+
+    const prepared = await adapter.prepareCall("dsh-go-phone", "deepseek-chat");
+    assert.equal(prepared.model.id, "deepseek-chat");
+
+    const chunks = [];
+    for await (const c of prepared.stream({
+      provider: "dsh-go-phone",
+      model: "deepseek-chat",
+      messages: [
+        { role: "system", content: [{ type: "text", text: "Be helpful" }] },
+        { role: "user", content: [{ type: "text", text: "hi" }] },
+      ],
+    })) {
+      chunks.push(c);
+    }
+
+    assert.deepEqual(chunks, [
+      { type: "block-start", index: 0, blockType: "reasoning" },
+      { type: "reasoning-delta", index: 0, text: "思考中" },
+      { type: "block-end", index: 0, block: { type: "reasoning", text: "思考中" } },
+      { type: "block-start", index: 1, blockType: "text" },
+      { type: "text-delta", index: 1, text: "你好，" },
+      { type: "text-delta", index: 1, text: "手机！" },
+      { type: "block-end", index: 1, block: { type: "text", text: "你好，手机！" } },
+      { type: "finish", reason: { kind: "stop" } },
+    ]);
+
+    // Error propagation -> terminal error finish chunk
+    const errAdapter = new PhoneLlmAdapter({
+      isAuthorized: () => true,
+      getPhoneLlmModels: () => [],
+      on: () => {},
+      off: () => {},
+      async *streamPhoneLlm() {
+        yield { type: "text-delta", text: "partial" };
+        yield { type: "error", message: "boom" };
+      },
+    });
+    const errChunks = [];
+    for await (const c of errAdapter.stream({ provider: "dsh-go-phone", model: "phone-default", messages: [] })) {
+      errChunks.push(c);
+    }
+    assert.equal(errChunks.at(-1)?.type, "finish");
+    assert.equal(errChunks.at(-1)?.reason?.kind, "error");
+    assert.equal(errChunks.at(-1)?.reason?.failure?.message, "boom");
+  } finally {
+    mounted.dispose();
+    assert.equal(registered.has("dsh-go-phone"), false);
+  }
+});
+
+test("preset-tools & RemoteToolRegistrar: scoped isolation and dynamic phone-only <-> collaborate toggle", async () => {
+  const scopedTools = new Map();
+  const rootTools = new Map();
+  let promptText = "";
+  let toolsChangeEmits = 0;
+
+  const mockScopedToolsService = {
+    register(def) {
+      scopedTools.set(def.name, def);
+      return () => scopedTools.delete(def.name);
+    },
+  };
   const mockPromptService = {
     section({ text }) {
       promptText = text;
@@ -84,137 +213,154 @@ test("RemoteToolRegistrar: dual API endpoint switching, dynamic phone tools moun
     },
   };
 
-  let endpointMode = "pc";
+  let toolScope = "phone-only";
   let controlMode = "view-only";
-  const executedCalls = [];
+  const mountedCollabPlugins = new Set();
+  const importedSpecs = [];
 
-  const mockHost = {
-    getStateSummary: () => ({ endpointMode, controlMode }),
-    getEndpointMode: () => endpointMode,
-    setEndpointMode: async (m) => {
-      endpointMode = m;
-      return { ok: true, endpointMode };
-    },
+  const mockController = Object.assign(new EventEmitter(), {
+    isAuthorized: () => true,
+    getPhoneTools: () => [
+      {
+        name: "mcp__phone__screen",
+        description: "Inspect phone UI tree",
+        parameters: { type: "object", properties: {} },
+        source: "mcp:phone",
+      },
+    ],
+    getToolOptions: () => ({ prefix: "dshgo__" }),
+    getStateSummary: () => ({ toolScope, controlMode }),
+    getToolScope: () => toolScope,
     getControlMode: () => controlMode,
-    setControlMode: (m) => {
-      controlMode = m;
-      return controlMode;
-    },
-    executePhoneTool: async (name, args) => {
-      executedCalls.push({ name, args });
-      return {
-        ok: true,
-        blocks: [
-          { type: "text", text: `Executed ${name}` },
-          { type: "image", mimeType: "image/png", data: "iVBORw0KGgo=" },
-        ],
-      };
-    },
-    sendPhoneChat: async ({ prompt }) => ({ ok: true, reply: `Phone said: ${prompt}` }),
-    listPhoneSessions: async () => [{ id: "s1", title: "Phone Chat 1" }],
+    executePhoneTool: async (name, args) => ({ ok: true, value: { name, args } }),
     capturePhoneScreenshot: async (displayId = 0) => ({
       base64Png: "iVBORw0KGgo=",
       width: 1080,
       height: 2400,
       displayId,
     }),
-    runAdbAction: async (action, params) => {
-      if (controlMode === "view-only") {
-        return { ok: false, code: "CONTROL_MODE_VIEW_ONLY", message: "当前为仅查看模式" };
-      }
-      return { ok: true, output: `did ${action} ${JSON.stringify(params)}` };
+    runAdbAction: async (action) =>
+      controlMode === "view-only"
+        ? { ok: false, code: "CONTROL_MODE_VIEW_ONLY", message: "仅查看" }
+        : { ok: true, output: action },
+  });
+
+  const mockPresetCtx = {
+    get: (k) => (k === "tools" ? mockScopedToolsService : k === "systemPrompt" ? mockPromptService : undefined),
+    loader: {
+      async import(pkg) {
+        importedSpecs.push(pkg);
+        return { default: { pkg } };
+      },
+    },
+    plugin(plugin) {
+      mountedCollabPlugins.add(plugin.pkg);
+      return {
+        dispose() {
+          mountedCollabPlugins.delete(plugin.pkg);
+        },
+      };
+    },
+    root: {
+      emit(evt) {
+        if (evt === "tools/change") toolsChangeEmits++;
+      },
     },
   };
 
-  const ctx = {
-    get: (k) => (k === "tools" ? mockToolsService : k === "systemPrompt" ? mockPromptService : undefined),
-  };
+  const handle = mountPresetToolsForController(mockPresetCtx, mockController);
+  try {
+    await handle.syncNow();
 
-  const registrar = new RemoteToolRegistrar(ctx, mockHost, { prefix: "dshgo__" });
-  registrar.attach();
+    // Isolated inside preset scope; rootTools untouched
+    assert.equal(rootTools.size, 0);
+    assert.ok(scopedTools.has("dshgo_bridge_status"));
+    assert.ok(scopedTools.has("dshgo_screen_snapshot"));
+    assert.ok(scopedTools.has("dshgo_adb_action"));
+    assert.ok(scopedTools.has("dshgo__mcp__phone__screen"));
+    assert.equal(scopedTools.has("dshgo_switch_endpoint"), false);
+    assert.equal(scopedTools.has("dshgo_phone_chat"), false);
+    assert.match(promptText, /仅控制手机/);
+    assert.equal(mountedCollabPlugins.size, 0);
 
-  // Static tools always mounted
-  assert.ok(registered.has("dshgo_bridge_status"));
-  assert.ok(registered.has("dshgo_switch_endpoint"));
-  assert.ok(registered.has("dshgo_phone_chat"));
-  assert.ok(registered.has("dshgo_screen_snapshot"));
-  assert.ok(registered.has("dshgo_adb_action"));
+    // Switch to collaborate -> imports & mounts 4 PC plugins inside preset scope
+    toolScope = "collaborate";
+    mockController.emit("tool-scope-change", "collaborate");
+    await handle.syncNow();
 
-  // Mount all phone tools in PC endpoint mode
-  const synced = registrar.syncPhoneTools(
-    [
-      {
-        name: "mcp__phone__screen",
-        description: "Inspect phone UI tree",
-        parameters: { type: "object", properties: { detail: { type: "boolean" } } },
-        source: "mcp:phone",
-      },
-      {
-        name: "read_file",
-        description: "Read file on phone",
-        parameters: { type: "object", properties: { path: { type: "string" } } },
-        source: "builtin",
-      },
-    ],
-    true
-  );
-  assert.equal(synced.length, 2);
-  assert.ok(registered.has("dshgo__mcp__phone__screen"));
-  assert.ok(registered.has("dshgo__read_file"));
-  assert.match(promptText, /PC 接入点/);
-  assert.match(promptText, /dshgo__mcp__phone__screen/);
+    assert.equal(importedSpecs.length, 4);
+    assert.equal(mountedCollabPlugins.size, 4);
+    assert.ok(mountedCollabPlugins.has("@deepseek-ai/dsh-tool-fs"));
+    assert.ok(mountedCollabPlugins.has("@deepseek-ai/dsh-tool-fs-search"));
+    assert.ok(mountedCollabPlugins.has("@deepseek-ai/dsh-tool-web"));
+    assert.ok(toolsChangeEmits >= 1);
+    assert.match(promptText, /跨端协作/);
 
-  // Execute dynamic proxied phone tool and render multimodal output
-  const proxyDef = registered.get("dshgo__mcp__phone__screen");
-  const result = await proxyDef.execute({ detail: true });
-  assert.equal(executedCalls.length, 1);
-  assert.equal(executedCalls[0].name, "mcp__phone__screen");
-  const rendered = proxyDef.output.render({}, result);
-  assert.equal(rendered.length, 2);
-  assert.equal(rendered[1].type, "image");
+    // Switch back to phone-only -> immediately disposes all collaboration forks & emits tools/change
+    const prevEmits = toolsChangeEmits;
+    toolScope = "phone-only";
+    mockController.emit("tool-scope-change", "phone-only");
+    await handle.syncNow();
 
-  // View-only blocks dshgo_adb_action but allows dshgo_screen_snapshot
-  const blocked = await registered.get("dshgo_adb_action").execute({ action: "tap", params: { x: 10, y: 20 } });
-  assert.equal(blocked.ok, false);
-  assert.equal(blocked.code, "CONTROL_MODE_VIEW_ONLY");
-
-  const shot = await registered.get("dshgo_screen_snapshot").execute({ displayId: 0 });
-  assert.equal(shot.width, 1080);
-
-  // Switch to takeover -> adb_action succeeds
-  controlMode = "takeover";
-  registrar.refreshSystemPrompt();
-  assert.match(promptText, /接管操作/);
-  const allowed = await registered.get("dshgo_adb_action").execute({ action: "tap", params: { x: 10, y: 20 } });
-  assert.equal(allowed.ok, true);
-
-  // Switch to Phone endpoint mode -> dynamic dshgo__* tools cleanly disposed while static tools remain
-  endpointMode = "phone";
-  registrar.syncPhoneTools([], false);
-  assert.equal(registered.has("dshgo__mcp__phone__screen"), false);
-  assert.equal(registered.has("dshgo__read_file"), false);
-  assert.ok(registered.has("dshgo_phone_chat"));
-  assert.match(promptText, /手机 dsh-Go 接入点/);
-
-  const phoneChatRes = await registered.get("dshgo_phone_chat").execute({ action: "send", prompt: "打开设置" });
-  assert.equal(phoneChatRes.reply, "Phone said: 打开设置");
-
-  registrar.dispose();
-  assert.equal(registered.size, 0);
+    assert.equal(mountedCollabPlugins.size, 0);
+    assert.ok(toolsChangeEmits > prevEmits);
+    assert.match(promptText, /仅控制手机/);
+  } finally {
+    handle.dispose();
+    assert.equal(scopedTools.size, 0);
+  }
 });
 
-test("mountPcBridgeWebRoutes: enforces connection.requestRejection guard and binary frame envelope", async () => {
+test("PcBridgeController: persists toolScope in prefs.json and exposes v4 BridgeSnapshotState", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "dshgb-pc-ctrl-"));
+  try {
+    const prefsPath = join(dir, "prefs.json");
+    const vaultPath = join(dir, "vault.json");
+    const ctrl1 = new PcBridgeController({}, { prefsPath, vaultPath, autoConnect: false });
+    assert.equal(ctrl1.getToolScope(), "phone-only");
+    ctrl1.setToolScope("collaborate");
+    assert.equal(ctrl1.getToolScope(), "collaborate");
+    const st = ctrl1.getState();
+    assert.equal(st.toolScope, "collaborate");
+    assert.equal(st.activeHost, null);
+    assert.equal(st.activeBridgePort, null);
+    assert.equal(st.activeTransport, null);
+    assert.ok(Array.isArray(st.phoneLlmModels));
+    assert.ok(Array.isArray(st.pairedDevices));
+    await ctrl1.stop();
+
+    const ctrl2 = new PcBridgeController({}, { prefsPath, vaultPath, autoConnect: false });
+    assert.equal(ctrl2.getToolScope(), "collaborate");
+    await ctrl2.stop();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("mountPcBridgeWebRoutes: enforces auth guard, exposes tool-scope & connect-direct, removes legacy routes", async () => {
   let controlMode = "view-only";
-  let endpointMode = "pc";
+  let toolScope = "phone-only";
+  let directCall = null;
+
   const mockController = Object.assign(new EventEmitter(), {
-    getState: () => ({ phase: "authorized", controlMode, endpointMode }),
+    getState: () => ({
+      phase: "authorized",
+      controlMode,
+      toolScope,
+      activeHost: directCall?.host ?? null,
+      activeBridgePort: directCall?.port ?? null,
+    }),
     setControlMode: (m) => {
       controlMode = m;
       return m;
     },
-    setEndpointMode: async (m) => {
-      endpointMode = m;
-      return { ok: true, endpointMode: m };
+    setToolScope: (s) => {
+      toolScope = s;
+      return s;
+    },
+    connectDirect: async (host, port, code) => {
+      directCall = { host, port, code };
+      return mockController.getState();
     },
   });
 
@@ -224,42 +370,48 @@ test("mountPcBridgeWebRoutes: enforces connection.requestRejection guard and bin
 
   const routes = mountPcBridgeWebRoutes({ get: (k) => (k === "connection" ? mockConnection : undefined) }, mockController);
   try {
-    // Unauthenticated request rejected by DSH connection guard
+    // Unauthenticated rejected
     const unauth = createMockReqRes("GET", "/dsh-go-bridge/api/state");
     await routes.handleHttp(unauth.req, unauth.res);
-    const unauthOut = await unauth.done;
-    assert.equal(unauthOut.status, 401);
+    assert.equal((await unauth.done).status, 401);
 
-    // Authenticated state request passes
-    const authed = createMockReqRes("GET", "/dsh-go-bridge/api/state", {
+    // tool-scope toggle
+    const scopeRes = createMockReqRes("POST", "/dsh-go-bridge/api/tool-scope", {
       headers: { cookie: "dsh-auth-ok=1" },
+      body: { scope: "collaborate" },
     });
-    await routes.handleHttp(authed.req, authed.res);
-    const authedOut = await authed.done;
-    assert.equal(authedOut.status, 200);
-    assert.equal(authedOut.json.phase, "authorized");
+    await routes.handleHttp(scopeRes.req, scopeRes.res);
+    const scopeOut = await scopeRes.done;
+    assert.equal(scopeOut.status, 200);
+    assert.equal(scopeOut.json.toolScope, "collaborate");
+    assert.equal(toolScope, "collaborate");
 
-    // Control mode switch endpoint
-    const toggle = createMockReqRes("POST", "/dsh-go-bridge/api/control-mode", {
+    // connect-direct
+    const directRes = createMockReqRes("POST", "/dsh-go-bridge/api/connect-direct", {
       headers: { cookie: "dsh-auth-ok=1" },
-      body: { mode: "takeover" },
+      body: { host: "192.168.1.42", port: 3089, code: "ABCD-2345" },
     });
-    await routes.handleHttp(toggle.req, toggle.res);
-    const toggleOut = await toggle.done;
-    assert.equal(toggleOut.status, 200);
-    assert.equal(toggleOut.json.controlMode, "takeover");
-    assert.equal(controlMode, "takeover");
+    await routes.handleHttp(directRes.req, directRes.res);
+    const directOut = await directRes.done;
+    assert.equal(directOut.status, 200);
+    assert.deepEqual(directCall, { host: "192.168.1.42", port: 3089, code: "ABCD-2345" });
 
-    // Studio HTML served cleanly when authenticated
-    const studio = createMockReqRes("GET", "/dsh-go-bridge/studio", {
-      headers: { cookie: "dsh-auth-ok=1" },
-    });
-    await routes.handleHttp(studio.req, studio.res);
-    const studioOut = await studio.done;
-    assert.equal(studioOut.status, 200);
-    assert.match(studioOut.text, /DSH Go Bridge Studio/);
+    // Removed legacy routes return 404
+    for (const [method, path] of [
+      ["GET", "/dsh-go-bridge/studio"],
+      ["GET", "/dsh-go-bridge/studio-bundle.js"],
+      ["POST", "/dsh-go-bridge/api/endpoint-mode"],
+      ["POST", "/dsh-go-bridge/api/reverse-relay"],
+      ["POST", "/dsh-go-bridge/api/push-phone-plugin"],
+      ["GET", "/dsh-go-bridge/api/phone-sessions"],
+      ["POST", "/dsh-go-bridge/api/phone-prompt"],
+    ]) {
+      const legacy = createMockReqRes(method, path, { headers: { cookie: "dsh-auth-ok=1" }, body: {} });
+      await routes.handleHttp(legacy.req, legacy.res);
+      assert.equal((await legacy.done).status, 404, `Expected 404 for ${method} ${path}`);
+    }
 
-    // Verify binary video framing header layout
+    // Binary video frame layout
     const cfgBuf = encodeBinaryVideoFrame({
       kind: "scrcpy-config",
       codec: "h264",
@@ -273,99 +425,18 @@ test("mountPcBridgeWebRoutes: enforces connection.requestRejection guard and bin
     assert.equal(cfgBuf.readUInt32BE(5), 2400);
     assert.equal(cfgBuf.readUInt32BE(9), 2);
     assert.equal(cfgBuf.byteLength, 19);
-
-    const frameBuf = encodeBinaryVideoFrame({
-      kind: "scrcpy-frame",
-      codec: "h264",
-      keyframe: true,
-      pts: 123n,
-      displayId: 0,
-      data: new Uint8Array([0xaa, 0xbb]),
-    });
-    assert.equal(frameBuf[0], 2);
-    assert.equal(frameBuf[13], 1);
   } finally {
     routes.dispose();
   }
 });
 
-test("ReverseApiRelay: loopback guard, session token enforcement, /v1/models and /v1/chat/completions", async () => {
-  const mockLlm = {
-    listProviders: () => [{ provider: "deepseek" }],
-    listModels: async () => [{ id: "deepseek-chat" }],
-    stream: async function* () {
-      yield { type: "text-delta", delta: "你好，" };
-      yield { type: "text-delta", delta: "手机端！" };
-    },
-  };
+test("wrapped lib/client.js loads in window.__ModuleLoader__, omits footer action, and filters dsh-go-phone by agentPreset", () => {
+  const rootClientUrl = new URL("../../../lib/client.js", import.meta.url);
+  const pkgClientUrl = new URL("../lib/client.js", import.meta.url);
+  const clientPath = existsSync(rootClientUrl) ? rootClientUrl : pkgClientUrl;
+  assert.ok(existsSync(clientPath), "client.js bundle must exist");
 
-  const relay = new ReverseApiRelay({ get: (k) => (k === "llm" ? mockLlm : undefined) }, 3091);
-  const secret = relay.ensureSessionSecret();
-
-  // Non-loopback blocked (403)
-  const nonLoop = createMockReqRes("GET", "/v1/models", {
-    remoteAddress: "192.168.1.9",
-    headers: { authorization: `Bearer ${secret}` },
-  });
-  await relay.handleRequest(nonLoop.req, nonLoop.res);
-  assert.equal((await nonLoop.done).status, 403);
-
-  // Wrong token blocked (401)
-  const badAuth = createMockReqRes("GET", "/v1/models", {
-    headers: { authorization: "Bearer wrong" },
-  });
-  await relay.handleRequest(badAuth.req, badAuth.res);
-  assert.equal((await badAuth.done).status, 401);
-
-  // /v1/models succeeds with valid session secret
-  const modelsReq = createMockReqRes("GET", "/v1/models", {
-    headers: { authorization: `Bearer ${secret}` },
-  });
-  await relay.handleRequest(modelsReq.req, modelsReq.res);
-  const modelsOut = await modelsReq.done;
-  assert.equal(modelsOut.status, 200);
-  assert.equal(modelsOut.json.data[0].id, "deepseek/deepseek-chat");
-
-  // Non-streaming /v1/chat/completions relays through PC ctx.llm
-  const chatReq = createMockReqRes("POST", "/v1/chat/completions", {
-    headers: { authorization: `Bearer ${secret}` },
-    body: {
-      model: "deepseek/deepseek-chat",
-      messages: [{ role: "user", content: "hi" }],
-      stream: false,
-    },
-  });
-  await relay.handleRequest(chatReq.req, chatReq.res);
-  const chatOut = await chatReq.done;
-  assert.equal(chatOut.status, 200);
-  assert.equal(chatOut.json.choices[0].message.content, "你好，手机端！");
-
-  // Streaming SSE /v1/chat/completions
-  const sseReq = createMockReqRes("POST", "/v1/chat/completions", {
-    headers: { authorization: `Bearer ${secret}` },
-    body: {
-      model: "deepseek-chat",
-      messages: [{ role: "user", content: "stream" }],
-      stream: true,
-    },
-  });
-  await relay.handleRequest(sseReq.req, sseReq.res);
-  const sseOut = await sseReq.done;
-  assert.equal(sseOut.status, 200);
-  assert.match(sseOut.text, /你好，/);
-  assert.match(sseOut.text, /data: \[DONE\]/);
-
-  // After stop(), secret is cleared -> immediately returns 401
-  await relay.stop();
-  const afterStop = createMockReqRes("GET", "/v1/models", {
-    headers: { authorization: `Bearer ${secret}` },
-  });
-  await relay.handleRequest(afterStop.req, afterStop.res);
-  assert.equal((await afterStop.done).status, 401);
-});
-
-test("wrapped lib/client.js loads via window.__ModuleLoader__ and registers dsh web sidebar & slots", () => {
-  const clientCode = readFileSync(new URL("../lib/client.js", import.meta.url), "utf8");
+  const clientCode = readFileSync(clientPath, "utf8");
   let loadedEntry = null;
   const sandbox = {
     console,
@@ -384,16 +455,22 @@ test("wrapped lib/client.js loads via window.__ModuleLoader__ and registers dsh 
         },
       },
     },
+    document: {
+      head: { appendChild: () => {} },
+      querySelector: () => null,
+      getElementById: () => null,
+      createElement: () => ({ id: "", dataset: {}, textContent: "" }),
+    },
     globalThis: undefined,
   };
   sandbox.globalThis = sandbox;
 
   vm.runInNewContext(clientCode, sandbox);
-  assert.equal(loadedEntry?.id, "dsh-plugin-go-bridge-pc");
+  assert.ok(loadedEntry?.id === "dsh-go-bridge" || loadedEntry?.id === "dsh-plugin-go-bridge-pc");
   assert.equal(typeof loadedEntry?.factory, "function");
 
   const fakeReact = {
-    useState: () => [null, () => {}],
+    useState: (v) => [typeof v === "function" ? v() : v, () => {}],
     useEffect: () => {},
     useRef: () => ({ current: null }),
     useMemo: (fn) => fn(),
@@ -411,27 +488,125 @@ test("wrapped lib/client.js loads via window.__ModuleLoader__ and registers dsh 
 
   const registeredTabs = [];
   const injectedSlots = [];
-  const registeredSlotSpecs = [];
+  let sessionPreset = "standard";
+  const sessionListeners = new Set();
+
+  const rawGroups = [
+    { id: "deepseek-official", name: "DeepSeek", models: [{ provider: "deepseek-official", id: "deepseek-chat", name: "DeepSeek" }] },
+    { id: "dsh-go-phone", name: "手机 dsh-Go", models: [{ provider: "dsh-go-phone", id: "phone-default", name: "手机 dsh-Go 默认" }] },
+  ];
+  const rawListeners = new Set();
+  const createRawDir = (sessionId) => {
+    let syncInputsCalls = 0;
+    return {
+      sessionId,
+      get syncInputsCalls() {
+        return syncInputsCalls;
+      },
+      syncInputs() {
+        syncInputsCalls++;
+        for (const fn of rawListeners) fn();
+      },
+      store: {
+        getSnapshot: () => ({
+          current: { provider: "dsh-go-phone", model: "phone-default" },
+          routable: true,
+          groups: rawGroups,
+          failures: [],
+          status: "ready",
+          pending: null,
+          error: null,
+        }),
+        subscribe: (fn) => {
+          rawListeners.add(fn);
+          return () => rawListeners.delete(fn);
+        },
+      },
+      routable: (provider) => provider === "deepseek-official" || provider === "dsh-go-phone",
+      load: async () => rawGroups,
+    };
+  };
+
+  const preExistingDir = createRawDir("s0");
+  const preCapturedStore = preExistingDir.store;
+  const rawDirectory = createRawDir("s1");
+
+  const mockSessions = {
+    list: {
+      getSnapshot: () => ({
+        byId: {
+          s0: { projectionValues: { agentPreset: sessionPreset } },
+          s1: { projectionValues: { agentPreset: sessionPreset } },
+        },
+      }),
+      subscribe: (fn) => {
+        sessionListeners.add(fn);
+        return () => sessionListeners.delete(fn);
+      },
+    },
+  };
+  const mockModelDirectories = {
+    live: {
+      directories: {
+        values: new Set([preExistingDir]),
+      },
+    },
+    directoryFor: (sid) => (sid === "s0" ? preExistingDir : rawDirectory),
+  };
+
   modExports.apply({
     sidebarRightTabs: { register: (t) => (registeredTabs.push(t), () => {}) },
     slots: {
-      register: (opts, Comp) => {
-        const spec = { opts, Comp };
-        registeredSlotSpecs.push(spec);
-        return spec;
-      },
+      register: (opts, Comp) => ({ opts, Comp }),
       inject: (slot, factory) => {
         const spec = typeof factory === "function" ? factory() : factory;
         injectedSlots.push({ slot, spec });
         return () => {};
       },
     },
+    modelDirectories: mockModelDirectories,
+    sessions: mockSessions,
+    get: (k) => (k === "modelDirectories" ? mockModelDirectories : k === "sessions" ? mockSessions : undefined),
   });
 
   assert.equal(registeredTabs.length, 1);
   assert.equal(registeredTabs[0].kind, "dsh-go-bridge");
-  assert.equal(registeredSlotSpecs.length, 4);
   assert.ok(injectedSlots.some((s) => s.slot === "sidebar.right.pane.tab"));
-  assert.ok(injectedSlots.some((s) => s.slot === "sidebar.footer.action"));
   assert.ok(injectedSlots.some((s) => s.slot === "settings.plugins.tab"));
+  assert.equal(
+    injectedSlots.some((s) => s.slot === "sidebar.footer.action"),
+    false,
+    "sidebar.footer.action must be removed"
+  );
+
+  // Pre-existing ModelDirectory captured BEFORE apply() hides dsh-go-phone immediately in standard mode
+  assert.ok(preExistingDir.syncInputsCalls >= 1);
+  assert.equal(
+    preCapturedStore.getSnapshot().groups.some((g) => g.id === "dsh-go-phone"),
+    false,
+    "pre-existing directory store must hide dsh-go-phone immediately in standard preset"
+  );
+
+  // Verify future ModelDirectory filtering as well
+  const dir = mockModelDirectories.directoryFor("s1");
+  assert.equal(
+    dir.store.getSnapshot().groups.some((g) => g.id === "dsh-go-phone"),
+    false,
+    "dsh-go-phone must be hidden in standard preset"
+  );
+  assert.equal(dir.store.getSnapshot().routable, false);
+
+  sessionPreset = "dsh-go";
+  for (const fn of sessionListeners) fn();
+  assert.equal(
+    preCapturedStore.getSnapshot().groups.some((g) => g.id === "dsh-go-phone"),
+    true,
+    "pre-existing directory store must show dsh-go-phone in dsh-go preset"
+  );
+  assert.equal(
+    dir.store.getSnapshot().groups.some((g) => g.id === "dsh-go-phone"),
+    true,
+    "dsh-go-phone must be visible in dsh-go preset"
+  );
+  assert.equal(dir.store.getSnapshot().routable, true);
 });

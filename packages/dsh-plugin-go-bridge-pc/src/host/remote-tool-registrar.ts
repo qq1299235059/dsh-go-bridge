@@ -1,4 +1,4 @@
-import type { ControlMode, EndpointMode, PhoneToolDefinition } from "@dsh-go-bridge/core";
+import type { ControlMode, PhoneToolDefinition, ToolScopeMode } from "@dsh-go-bridge/core";
 
 export interface DshToolsLike {
   register: (definition: Record<string, unknown>) => () => void;
@@ -10,18 +10,14 @@ export interface DshSystemPromptLike {
 
 export interface BridgeToolHost {
   getStateSummary(): Record<string, unknown>;
-  getEndpointMode(): EndpointMode;
-  setEndpointMode(mode: EndpointMode): Promise<Record<string, unknown>>;
+  getToolScope(): ToolScopeMode;
   getControlMode(): ControlMode;
-  setControlMode(mode: ControlMode): ControlMode;
   executePhoneTool(name: string, args: Record<string, unknown>, signal?: AbortSignal): Promise<{
     ok: boolean;
     value?: unknown;
     blocks?: Array<{ type: string; text?: string; mimeType?: string; data?: string }>;
     error?: { code: string; message: string };
   }>;
-  sendPhoneChat(input: { sessionId?: string; prompt: string }): Promise<Record<string, unknown>>;
-  listPhoneSessions(): Promise<unknown[]>;
   capturePhoneScreenshot(displayId?: number): Promise<{ base64Png: string; width: number; height: number; displayId: number }>;
   runAdbAction(action: "tap" | "swipe" | "text" | "keyevent" | "launch", params: Record<string, unknown>): Promise<{
     ok: boolean;
@@ -38,9 +34,40 @@ export interface SyncedProxyToolInfo {
   description: string;
 }
 
+export function filterAndProjectPhoneTools(
+  tools: PhoneToolDefinition[],
+  options: { prefix?: string; include?: string[]; exclude?: string[] } = {}
+): Array<{ def: PhoneToolDefinition; info: SyncedProxyToolInfo }> {
+  const prefix = options.prefix ?? "dshgo__";
+  const include = Array.isArray(options.include) && options.include.length > 0 ? options.include : null;
+  const exclude = new Set(Array.isArray(options.exclude) ? options.exclude : []);
+
+  const result: Array<{ def: PhoneToolDefinition; info: SyncedProxyToolInfo }> = [];
+  for (const def of tools) {
+    if (exclude.has(def.name)) continue;
+    if (
+      include &&
+      !include.some((pat) => (pat.endsWith("*") ? def.name.startsWith(pat.slice(0, -1)) : def.name === pat))
+    ) {
+      continue;
+    }
+    const proxyName = `${prefix}${def.name}`.replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 64);
+    result.push({
+      def,
+      info: {
+        originalName: def.name,
+        proxyName,
+        source: def.source || "phone",
+        description: def.description,
+      },
+    });
+  }
+  return result;
+}
+
 /**
- * Dynamically mounts & disposes phone `dsh-Go` agent tools inside PC DSH (`ctx.tools`)
- * when in `PC 接入点模式`, plus permanent bridge control tools across both modes.
+ * Dynamically mounts & disposes phone `dsh-Go` agent tools (`dshgo__*`) and
+ * bridge control tools ONLY inside the `preset-dsh-go` scope (`ctx.tools` & `ctx.systemPrompt`).
  */
 export class RemoteToolRegistrar {
   private readonly ctx: {
@@ -75,10 +102,11 @@ export class RemoteToolRegistrar {
     return [...this.synced];
   }
 
-  attach(): void {
+  attach(onReady?: () => void): void {
     const mountTools = (tools: DshToolsLike) => {
       this.toolsService = tools;
       this.registerStaticTools();
+      onReady?.();
     };
     const mountPrompt = (sp: DshSystemPromptLike) => {
       this.systemPromptService = sp;
@@ -100,25 +128,22 @@ export class RemoteToolRegistrar {
     }
   }
 
-  /** Sync dynamic proxy registrations for all phone dsh-Go tools (only active in `pc` endpoint mode). */
-  syncPhoneTools(tools: PhoneToolDefinition[], active: boolean): SyncedProxyToolInfo[] {
+  /** Sync dynamic proxy registrations for all phone dsh-Go tools inside this preset scope. */
+  syncPhoneTools(tools: PhoneToolDefinition[], active = true): SyncedProxyToolInfo[] {
     this.clearDynamicTools();
     if (!active || !this.toolsService) {
       this.refreshSystemPrompt();
       return [];
     }
 
-    const mounted: SyncedProxyToolInfo[] = [];
-    for (const def of tools) {
-      if (this.exclude.has(def.name)) continue;
-      if (
-        this.include &&
-        !this.include.some((pat) => (pat.endsWith("*") ? def.name.startsWith(pat.slice(0, -1)) : def.name === pat))
-      ) {
-        continue;
-      }
+    const projected = filterAndProjectPhoneTools(tools, {
+      prefix: this.prefix,
+      include: this.include ?? undefined,
+      exclude: [...this.exclude],
+    });
 
-      const proxyName = `${this.prefix}${def.name}`.replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 64);
+    const mounted: SyncedProxyToolInfo[] = [];
+    for (const { def, info } of projected) {
       const parameters =
         def.parameters && typeof def.parameters === "object"
           ? def.parameters
@@ -126,8 +151,8 @@ export class RemoteToolRegistrar {
 
       try {
         const dispose = this.toolsService.register({
-          name: proxyName,
-          description: `[手机 dsh-Go 工具 · ${def.source || "phone"}] ${def.description}`,
+          name: info.proxyName,
+          description: `[手机 dsh-Go 工具 · ${info.source}] ${def.description}`,
           parameters,
           output: {
             schema: { type: "object", additionalProperties: true },
@@ -156,12 +181,7 @@ export class RemoteToolRegistrar {
           },
         });
         this.dynamicDisposers.push(dispose);
-        mounted.push({
-          originalName: def.name,
-          proxyName,
-          source: def.source || "phone",
-          description: def.description,
-        });
+        mounted.push(info);
       } catch {
         // Skip duplicate or invalid tool definition gracefully.
       }
@@ -195,28 +215,28 @@ export class RemoteToolRegistrar {
     }
     if (!this.systemPromptService) return;
 
-    const mode = this.host.getEndpointMode();
+    const toolScope = this.host.getToolScope();
     const ctrl = this.host.getControlMode();
     const lines = [
       "## DSH Go 手机桥接能力",
-      `- 当前接入点模式：**${mode === "pc" ? "PC 接入点（使用电脑 DSH 已配置的模型直接调用手机全部工具，手机无需配置 API）" : "手机 dsh-Go 接入点（任务可委托手机端 dsh-Go 自身模型与会话执行）"}**。`,
-      `- 当前 ADB 屏幕控制模式：**${ctrl === "takeover" ? "接管操作 (takeover)" : "仅查看 (view-only，已拦截写入型 ADB 操控，仅允许看屏与只读查询)"}**。`,
+      `- 当前工具协作范围：**${toolScope === "collaborate" ? "跨端协作 (collaborate：同时开放手机工具与 PC 本地文件/终端/联网工具)" : "仅控制手机 (phone-only：仅挂载手机端工具，隔离 PC 本地工具)"}**。`,
+      `- 当前屏幕操控模式：**${ctrl === "takeover" ? "接管操作 (takeover)" : "仅查看 (view-only，已拦截写入型屏幕操控，仅允许看屏与只读查询)"}**。`,
     ];
-    if (mode === "pc" && this.synced.length > 0) {
+    if (this.synced.length > 0) {
       const sample = this.synced
         .slice(0, 12)
         .map((t) => `\`${t.proxyName}\``)
         .join("、");
       lines.push(
-        `- 已动态同步 ${this.synced.length} 个手机 dsh-Go 工具（前缀 \`${this.prefix}\`）：${sample}${this.synced.length > 12 ? " 等" : ""}。操控手机优先使用 \`${this.prefix}mcp__phone__*\` 工具，它们保留手机端原生 SafetyGate 与后台虚拟屏。`
+        `- 已同步 ${this.synced.length} 个手机 dsh-Go 工具（前缀 \`${this.prefix}\`）：${sample}${this.synced.length > 12 ? " 等" : ""}。操控手机优先使用 \`${this.prefix}mcp__phone__*\` 工具，它们保留手机端原生 SafetyGate 与后台虚拟屏。`
       );
-    } else if (mode === "phone") {
-      lines.push("- 当前为手机接入点模式：请使用 `dshgo_phone_chat` 将任务委托给手机端 `dsh-Go` 的模型和会话执行，或调用 `dshgo_switch_endpoint` 切回 PC 接入点模式。");
+    } else {
+      lines.push("- 手机端尚未授权或尚未同步工具，请先在「设置 -> 插件 -> DSH Go」或右侧手机屏幕面板完成一次性配对。");
     }
 
     try {
       this.promptDisposer = this.systemPromptService.section({
-        name: "plugin:dsh-go-bridge-pc",
+        name: "plugin:dsh-go-bridge-preset",
         order: 10160,
         text: lines.join("\n"),
         interpolate: false,
@@ -247,7 +267,7 @@ export class RemoteToolRegistrar {
 
     reg({
       name: "dshgo_bridge_status",
-      description: "查看当前连接的手机设备、dsh-Go 引擎状态、已同步工具数量、接入点模式(pc/phone)与 ADB 屏幕模式(view-only/takeover)。",
+      description: "查看当前连接的手机设备、Shizuku/ADB 传输通道、已同步工具数量、协作范围(phone-only/collaborate)与屏幕模式(view-only/takeover)。",
       parameters: { type: "object", properties: {} },
       output: {
         schema: { type: "object", additionalProperties: true },
@@ -258,52 +278,8 @@ export class RemoteToolRegistrar {
     });
 
     reg({
-      name: "dshgo_switch_endpoint",
-      description: "切换 DSH Go 桥接的 API 接入点模式：'pc' 使用电脑 DSH 已配模型直接调用手机全部工具（手机免配 API）；'phone' 切换为使用手机 dsh-Go 自身的接入点与会话。",
-      parameters: {
-        type: "object",
-        properties: {
-          mode: { type: "string", enum: ["pc", "phone"], description: "目标接入点模式：pc 或 phone" },
-        },
-        required: ["mode"],
-      },
-      output: {
-        schema: { type: "object", additionalProperties: true },
-        render: (_a: unknown, v: unknown) => [{ type: "text", text: JSON.stringify(v, null, 2) }],
-      },
-      isConcurrencySafe: () => false,
-      execute: async (args: { mode: EndpointMode }) => this.host.setEndpointMode(args.mode),
-    });
-
-    reg({
-      name: "dshgo_phone_chat",
-      description: "使用手机 dsh-Go 自身的接入点发送对话或查看手机历史会话（适合手机接入点模式，或希望复用手机端历史对话与记忆时）。",
-      parameters: {
-        type: "object",
-        properties: {
-          action: { type: "string", enum: ["send", "list_sessions"], description: "send 发送消息，list_sessions 列出手机会话" },
-          sessionId: { type: "string", description: "可选：继续已有手机会话的 ID；不填则新建会话" },
-          prompt: { type: "string", description: "action=send 时要发给手机 dsh-Go 的消息内容" },
-        },
-        required: ["action"],
-      },
-      output: {
-        schema: { type: "object", additionalProperties: true },
-        render: (_a: unknown, v: unknown) => [{ type: "text", text: JSON.stringify(v, null, 2) }],
-      },
-      isConcurrencySafe: () => false,
-      execute: async (args: { action: "send" | "list_sessions"; sessionId?: string; prompt?: string }) => {
-        if (args.action === "list_sessions") {
-          const sessions = await this.host.listPhoneSessions();
-          return { ok: true, sessions };
-        }
-        return this.host.sendPhoneChat({ sessionId: args.sessionId, prompt: args.prompt || "" });
-      },
-    });
-
-    reg({
       name: "dshgo_screen_snapshot",
-      description: "通过 ADB 截取当前手机主屏或 dsh-Go 后台虚拟屏画面（只读操作，仅查看模式也可用）。",
+      description: "截取当前手机主屏或 dsh-Go 后台虚拟屏画面（支持 ADB 或 Shizuku 桥接直连，只读操作，仅查看模式也可用）。",
       parameters: {
         type: "object",
         properties: {
@@ -329,7 +305,7 @@ export class RemoteToolRegistrar {
 
     reg({
       name: "dshgo_adb_action",
-      description: "通过 ADB 直接向手机发送点击、滑动、输入、按键或启动应用指令。注意：仅在「接管操作 (takeover)」模式下允许执行，处于「仅查看」模式时将被安全门拦截。",
+      description: "向手机发送点击、滑动、输入、按键或启动应用指令（支持 ADB 与 Shizuku 桥接）。仅在「接管操作 (takeover)」模式下允许执行，处于「仅查看」模式时将被安全门拦截。",
       parameters: {
         type: "object",
         properties: {

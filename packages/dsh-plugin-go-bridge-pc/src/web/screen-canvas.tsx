@@ -6,6 +6,7 @@ import {
   WebGLVideoFrameRenderer,
 } from "@yume-chan/scrcpy-decoder-webcodecs";
 import type { ControlMode, ScreenControlCommand } from "@dsh-go-bridge/core";
+import type { ConnectionPhase, LanPhoneItem, ScreenTransportKind } from "./useBridgeClient.js";
 
 export interface ScreenCanvasProps {
   registerFrameHandler: (fn: (buf: ArrayBuffer) => void) => () => void;
@@ -13,10 +14,15 @@ export interface ScreenCanvasProps {
   onSendControl: (cmd: ScreenControlCommand) => void;
   onRequestTakeover?: () => void;
   activeDisplayId: number;
-  qualityLabel: string;
+  activeTransport: ScreenTransportKind | null;
   rttMs: number | null;
-  hasDevice: boolean;
-  phase: string;
+  phase: ConnectionPhase;
+  hasConnection: boolean;
+  errorMessage: string | null;
+  lanPhones: LanPhoneItem[];
+  busy: boolean;
+  onQuickConnect: (input: string) => Promise<void>;
+  onConnectLanPhone: (phone: LanPhoneItem) => Promise<void>;
 }
 
 interface DecoderHandle {
@@ -26,6 +32,50 @@ interface DecoderHandle {
   disposeSizeListener?: () => void;
 }
 
+function MonochromePhoneIcon({ size = 28 }: { size?: number }) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.5"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <rect x="6.5" y="2.5" width="11" height="19" rx="2.5" />
+      <line x1="10.5" y1="18.2" x2="13.5" y2="18.2" />
+    </svg>
+  );
+}
+
+function formatTransportPill(
+  activeTransport: ScreenTransportKind | null,
+  rendererKind: "h264" | "snapshot",
+  fps: number,
+  rttMs: number | null,
+  activeDisplayId: number
+): string {
+  let base: string;
+  if (activeTransport === "shizuku-h264") {
+    base = `Shizuku H.264 ${fps}fps`;
+  } else if (activeTransport === "adb-scrcpy") {
+    base = `USB H.264 ${fps}fps`;
+  } else if (activeTransport === "shizuku-snapshot") {
+    base = "Shizuku 静帧";
+  } else if (activeTransport === "adb-snapshot") {
+    base = "ADB 静帧";
+  } else {
+    base = rendererKind === "h264" ? `H.264 ${fps}fps` : "静帧";
+  }
+  const parts = [base];
+  if (rttMs !== null) parts.push(`${rttMs}ms`);
+  if (activeDisplayId !== 0) parts.push(`虚拟屏 #${activeDisplayId}`);
+  return parts.join(" · ");
+}
+
 export function ScreenCanvas(props: ScreenCanvasProps) {
   const {
     registerFrameHandler,
@@ -33,10 +83,15 @@ export function ScreenCanvas(props: ScreenCanvasProps) {
     onSendControl,
     onRequestTakeover,
     activeDisplayId,
-    qualityLabel,
+    activeTransport,
     rttMs,
-    hasDevice,
     phase,
+    hasConnection,
+    errorMessage,
+    lanPhones,
+    busy,
+    onQuickConnect,
+    onConnectLanPhone,
   } = props;
 
   const stageRef = useRef<HTMLDivElement | null>(null);
@@ -50,9 +105,9 @@ export function ScreenCanvas(props: ScreenCanvasProps) {
 
   const [rendererKind, setRendererKind] = useState<"none" | "h264" | "snapshot">("none");
   const [snapshotUrl, setSnapshotUrl] = useState<string | null>(null);
-  const [resolution, setResolution] = useState<{ width: number; height: number } | null>(null);
   const [fps, setFps] = useState<number>(0);
   const [viewOnlyHint, setViewOnlyHint] = useState<boolean>(false);
+  const [quickInput, setQuickInput] = useState<string>("");
   const hintTimerRef = useRef<number | null>(null);
 
   const destroyDecoder = () => {
@@ -91,7 +146,6 @@ export function ScreenCanvas(props: ScreenCanvasProps) {
       const disposeSizeListener = decoder.sizeChanged(({ width, height }) => {
         if (width > 0 && height > 0) {
           videoSizeRef.current = { width, height };
-          setResolution({ width, height });
         }
       });
       const writer = decoder.writable.getWriter();
@@ -120,10 +174,8 @@ export function ScreenCanvas(props: ScreenCanvasProps) {
 
       if (width > 0 && height > 0) {
         videoSizeRef.current = { width, height };
-        setResolution((prev) => (prev && prev.width === width && prev.height === height ? prev : { width, height }));
       }
 
-      // FPS tracker
       const now = performance.now();
       fpsCounterRef.current.count += 1;
       if (now - fpsCounterRef.current.lastMark >= 1000) {
@@ -133,7 +185,6 @@ export function ScreenCanvas(props: ScreenCanvasProps) {
       }
 
       if (kind === 3) {
-        // Snapshot PNG frame
         const blob = new Blob([payload], { type: "image/png" });
         const nextUrl = URL.createObjectURL(blob);
         const oldUrl = snapshotUrlRef.current;
@@ -178,14 +229,25 @@ export function ScreenCanvas(props: ScreenCanvasProps) {
     };
   }, [registerFrameHandler]);
 
-  // Clear local active pointer cleanly when switching back to view-only
+  useEffect(() => {
+    if (phase === "idle" || phase === "revoked") {
+      destroyDecoder();
+      setRendererKind("none");
+      setSnapshotUrl(null);
+      setFps(0);
+    }
+  }, [phase]);
+
   useEffect(() => {
     if (controlMode === "view-only") {
       activePointerRef.current = null;
     }
   }, [controlMode]);
 
-  const mapPointer = (clientX: number, clientY: number): { x: number; y: number; width: number; height: number } | null => {
+  const mapPointer = (
+    clientX: number,
+    clientY: number
+  ): { x: number; y: number; width: number; height: number } | null => {
     const el = stageRef.current;
     if (!el) return null;
     const rect = el.getBoundingClientRect();
@@ -210,7 +272,7 @@ export function ScreenCanvas(props: ScreenCanvasProps) {
   };
 
   const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (e.button !== 0) return;
+    if (rendererKind === "none" || e.button !== 0) return;
     if (controlMode !== "takeover") {
       flashViewOnlyHint();
       return;
@@ -261,7 +323,7 @@ export function ScreenCanvas(props: ScreenCanvasProps) {
   };
 
   const handleWheel = (e: React.WheelEvent<HTMLDivElement>) => {
-    if (controlMode !== "takeover") return;
+    if (rendererKind === "none" || controlMode !== "takeover") return;
     const mapped = mapPointer(e.clientX, e.clientY);
     if (!mapped) return;
     e.preventDefault();
@@ -273,14 +335,33 @@ export function ScreenCanvas(props: ScreenCanvasProps) {
     });
   };
 
+  const isStreamingConnecting = phase === "authorized" || (hasConnection && phase === "connecting");
+
+  const onboardingTitle =
+    phase === "needs-pairing"
+      ? "输入配对码完成授权"
+      : phase === "revoked"
+        ? "手机端已撤销授权"
+        : phase === "plugin-missing"
+          ? "未检测到手机端桥接"
+          : phase === "error"
+            ? "连接未能建立"
+            : "连接手机 dsh-Go";
+
+  const onboardingHint =
+    errorMessage ||
+    (phase === "needs-pairing"
+      ? "输入手机 dsh-Go 中显示的 8 位一次性配对码"
+      : "选择局域网设备，或输入配对码 / ip:3089");
+
   return (
     <div
       ref={stageRef}
-      className={`dshgb-screen-stage ${controlMode === "takeover" ? "takeover" : "view-only"}`}
+      className={`dshgb-screen-stage ${controlMode === "takeover" ? "takeover" : ""}`}
       style={{
-        cursor: controlMode === "takeover" ? "pointer" : "default",
-        userSelect: "none",
-        touchAction: "none",
+        cursor: rendererKind === "none" ? "default" : controlMode === "takeover" ? "pointer" : "default",
+        userSelect: rendererKind === "none" ? "auto" : "none",
+        touchAction: rendererKind === "none" ? "auto" : "none",
       }}
       onPointerDown={handlePointerDown}
       onPointerMove={handlePointerMove}
@@ -300,11 +381,11 @@ export function ScreenCanvas(props: ScreenCanvasProps) {
         }}
       />
 
-      {/* Seamless PNG Snapshot Fallback Image */}
+      {/* PNG Snapshot Fallback Image */}
       {rendererKind === "snapshot" && snapshotUrl && (
         <img
           src={snapshotUrl}
-          alt="Phone Screen"
+          alt="手机屏幕"
           draggable={false}
           style={{
             width: "100%",
@@ -315,126 +396,122 @@ export function ScreenCanvas(props: ScreenCanvasProps) {
         />
       )}
 
-      {/* Empty / Connecting Placeholder */}
+      {/* Quiet Centered Onboarding / Connecting Block (disappears once streaming) */}
       {rendererKind === "none" && (
         <div
           style={{
+            display: "flex",
+            flexDirection: "column",
+            alignItems: "center",
             textAlign: "center",
-            padding: "24px 18px",
-            color: "rgba(230,233,240,0.72)",
-            maxWidth: 280,
+            gap: 12,
+            padding: "24px 20px",
+            width: "100%",
+            maxWidth: 300,
+            color: "var(--dsw-alias-label-secondary, #4f5562)",
           }}
         >
-          <div style={{ fontSize: 28, marginBottom: 8, opacity: 0.85 }}>📱</div>
-          <div style={{ fontWeight: 600, fontSize: 13.5, marginBottom: 6 }}>
-            {hasDevice ? "正在建立手机屏幕流…" : "等待连接 Android 设备"}
+          <div style={{ color: "var(--dsw-alias-label-tertiary, #61666b)" }}>
+            <MonochromePhoneIcon size={28} />
           </div>
-          <div style={{ fontSize: 12, color: "rgba(182,187,197,0.75)" }}>
-            {hasDevice
-              ? `阶段：${phase}，若未检测到 scrcpy-server 将自动降级至静帧投屏`
-              : "插入 USB 或在上方输入一次性配对码 / 无线 ADB 地址即可开始看屏"}
-          </div>
+
+          {isStreamingConnecting ? (
+            <>
+              <div style={{ fontSize: 13.5, fontWeight: 500, color: "var(--dsw-alias-label-primary, #0f1115)" }}>
+                正在建立手机画面流…
+              </div>
+              <div style={{ fontSize: 12, color: "var(--dsw-alias-label-tertiary, #61666b)" }}>
+                等待视频首帧
+              </div>
+            </>
+          ) : (
+            <>
+              <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                <div style={{ fontSize: 13.5, fontWeight: 500, color: "var(--dsw-alias-label-primary, #0f1115)" }}>
+                  {onboardingTitle}
+                </div>
+                <div
+                  style={{
+                    fontSize: 12,
+                    color:
+                      phase === "error" || phase === "revoked"
+                        ? "var(--dsw-alias-state-error-primary, #ec1313)"
+                        : "var(--dsw-alias-label-tertiary, #61666b)",
+                  }}
+                >
+                  {onboardingHint}
+                </div>
+              </div>
+
+              {lanPhones.length > 0 && (
+                <div style={{ display: "flex", flexWrap: "wrap", justifyContent: "center", gap: 6 }}>
+                  {lanPhones.map((phone) => (
+                    <button
+                      key={phone.bridgeInstanceId}
+                      type="button"
+                      className="dshgb-chip"
+                      disabled={busy}
+                      onClick={() => void onConnectLanPhone(phone)}
+                    >
+                      <span>{phone.name}</span>
+                      <span style={{ color: "var(--dsw-alias-label-tertiary, #61666b)", fontSize: 11 }}>
+                        {phone.lanIp}
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              )}
+
+              <form
+                style={{ display: "flex", gap: 6, width: "100%" }}
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  const trimmed = quickInput.trim();
+                  if (!trimmed || busy) return;
+                  void onQuickConnect(trimmed).then(() => setQuickInput(""));
+                }}
+              >
+                <input
+                  className="dshgb-input"
+                  placeholder="配对码 / dshbridge:// / ip:3089"
+                  value={quickInput}
+                  onChange={(e) => setQuickInput(e.target.value)}
+                />
+                <button type="submit" className="dshgb-btn-primary" disabled={busy || !quickInput.trim()}>
+                  连接
+                </button>
+              </form>
+            </>
+          )}
         </div>
       )}
 
-      {/* Top-Left Live Telemetry HUD */}
-      <div
-        style={{
-          position: "absolute",
-          top: 10,
-          left: 10,
-          display: "flex",
-          gap: 6,
-          alignItems: "center",
-          pointerEvents: "none",
-        }}
-      >
-        <span
-          style={{
-            padding: "2px 8px",
-            borderRadius: 999,
-            fontSize: 11,
-            fontWeight: 600,
-            background: "rgba(15, 19, 28, 0.68)",
-            color: "#E6E9F0",
-            backdropFilter: "blur(10px)",
-            border: "1px solid rgba(255,255,255,0.12)",
-          }}
-        >
-          {rendererKind === "h264" ? `H.264 ${fps}fps` : rendererKind === "snapshot" ? "静态帧" : "待机"}
-          {resolution ? ` · ${resolution.width}×${resolution.height}` : ""}
-          {activeDisplayId !== 0 ? ` · 虚拟屏#${activeDisplayId}` : ""}
-        </span>
-        {rttMs !== null && (
-          <span
-            style={{
-              padding: "2px 7px",
-              borderRadius: 999,
-              fontSize: 11,
-              background: "rgba(15, 19, 28, 0.68)",
-              color: rttMs < 80 ? "#7BD8A8" : rttMs < 180 ? "#F0C36D" : "#E69089",
-              backdropFilter: "blur(10px)",
-              border: "1px solid rgba(255,255,255,0.12)",
-            }}
-          >
-            {rttMs}ms · {qualityLabel}
-          </span>
-        )}
-      </div>
+      {/* Hover-Only Whisper-Quiet Technical Pill */}
+      {rendererKind !== "none" && (
+        <div className="dshgb-tech-pill">
+          {formatTransportPill(activeTransport, rendererKind, fps, rttMs, activeDisplayId)}
+        </div>
+      )}
 
-      {/* Top-Right Mode Badge */}
-      <div
-        style={{
-          position: "absolute",
-          top: 10,
-          right: 10,
-          pointerEvents: "none",
-        }}
-      >
-        <span
-          style={{
-            padding: "3px 9px",
-            borderRadius: 999,
-            fontSize: 11,
-            fontWeight: 600,
-            background:
-              controlMode === "takeover" ? "var(--dshgb-primary)" : "rgba(15, 19, 28, 0.68)",
-            color: controlMode === "takeover" ? "var(--dshgb-on-primary)" : "#C9D0DE",
-            border: "1px solid rgba(255,255,255,0.14)",
-            backdropFilter: "blur(10px)",
-          }}
-        >
-          {controlMode === "takeover" ? "接管中" : "仅查看"}
-        </span>
-      </div>
-
-      {/* Subtle View-Only Click Hint */}
-      {viewOnlyHint && controlMode === "view-only" && (
+      {/* Transient View-Only Click Hint */}
+      {viewOnlyHint && controlMode === "view-only" && rendererKind !== "none" && (
         <div
+          className="dshgb-stage-overlay"
           style={{
-            position: "absolute",
-            bottom: 14,
             left: "50%",
+            right: "auto",
             transform: "translateX(-50%)",
-            display: "flex",
-            alignItems: "center",
-            gap: 8,
-            padding: "6px 12px",
-            borderRadius: 999,
-            background: "rgba(15, 19, 28, 0.82)",
-            color: "#F0F3FA",
-            fontSize: 12,
-            border: "1px solid rgba(255,255,255,0.15)",
-            backdropFilter: "blur(12px)",
-            whiteSpace: "nowrap",
+            width: "max-content",
+            maxWidth: "calc(100% - 24px)",
+            padding: "5px 10px",
           }}
         >
-          <span>当前为「仅查看」模式，已拦截误触（Ctrl+Shift+T 切接管）</span>
+          <span style={{ color: "var(--dsw-alias-label-secondary, #4f5562)" }}>当前为仅查看模式</span>
           {onRequestTakeover && (
             <button
               type="button"
-              className="dshgb-btn dshgb-btn-primary"
-              style={{ padding: "2px 9px", fontSize: 11, borderRadius: 999 }}
+              className="dshgb-btn-primary"
+              style={{ height: 24, padding: "0 9px", fontSize: 11.5 }}
               onClick={(ev) => {
                 ev.stopPropagation();
                 setViewOnlyHint(false);

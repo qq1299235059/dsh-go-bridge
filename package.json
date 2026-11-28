@@ -1,7 +1,7 @@
 {
   "name": "dsh-go-bridge",
   "version": "0.1.0",
-  "description": "Bidirectional DSH Go bridge plugin bundle: install directly from GitHub on PC (dsh/dsh web) or Android (dsh-Go) for one-time pairing, dual PC/Phone API endpoint switching, full phone tool proxying, Mist Glass UI, and adaptive ADB/scrcpy screen streaming.",
+  "description": "Bidirectional DSH Go bridge plugin bundle: native DSH Go mode, PhoneLlmAdapter in native model picker, zero-ADB Shizuku H.264 streaming, and Gemini-Web-style phone screen panel.",
   "license": "MIT",
   "repository": {
     "type": "git",
@@ -25,12 +25,12 @@
   "exports": {
     ".": "./lib/index.js",
     "./client": "./lib/client.js",
+    "./preset-tools": "./lib/preset-tools.js",
     "./cordis.patch.yml": "./cordis.patch.yml",
     "./package.json": "./package.json"
   },
   "files": [
     "lib",
-    "resources",
     "cordis.patch.yml",
     "README.md"
   ],

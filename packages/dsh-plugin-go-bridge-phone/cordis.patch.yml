@@ -3,8 +3,10 @@
       name: 'dsh-plugin-go-bridge-phone'
       config:
         port: 3089
+        bindHost: '0.0.0.0'
         enabled: true
         allowProxyFallback: true
         lanDiscovery: true
+        autoEnableWirelessAdb: true
         tokenTtlDays: 0
         exposeAllTools: true

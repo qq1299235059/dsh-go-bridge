@@ -1,9 +1,10 @@
 import { readFileSync } from "node:fs";
-import { LanBeaconBroadcaster } from "./adb-shizuku-check.js";
+import { ensureWirelessAdbOnStartup, LanBeaconBroadcaster } from "./adb-shizuku-check.js";
 import { PhoneAuthStore } from "./auth-store.js";
 import { PhoneBridgeServer } from "./bridge-server.js";
 import { installLoopbackProxyGuardHook } from "./dsh-cookie.js";
 import { registerDshGoNativeUi } from "./native-ui.js";
+import { ShizukuScreenStreamer } from "./shizuku-screen-streamer.js";
 import { PhoneToolProxy } from "./tool-proxy.js";
 
 export const name = "dsh-plugin-go-bridge-phone";
@@ -16,13 +17,19 @@ export function apply(ctx, config = {}) {
 
   let uiNotifier = { notifyAll: () => {} };
   let bridgeServer = null;
+  let screenStreamer = null;
 
   const authStore = new PhoneAuthStore({
     filePath: opts.authStorePath,
     tokenTtlDays: opts.tokenTtlDays ?? 0,
     deviceName: opts.deviceName,
     onChange: () => uiNotifier.notifyAll(),
-    onRevoke: (clientIds) => bridgeServer?.kickClients(clientIds),
+    onRevoke: (clientIds) => {
+      bridgeServer?.kickClients(clientIds);
+      if (authStore.state.clients.length === 0) {
+        void screenStreamer?.stop();
+      }
+    },
   });
 
   const toolProxy = new PhoneToolProxy(ctx, {
@@ -36,6 +43,12 @@ export function apply(ctx, config = {}) {
     onHandoff: (payload) => {
       bridgeServer?.broadcastToAuthorized({ type: "handoff_requested", ...payload });
     },
+  });
+
+  screenStreamer = new ShizukuScreenStreamer({
+    toolProxy,
+    logger: ctx.logger,
+    rishPath: opts.rishPath,
   });
 
   const proxyHook = opts.allowProxyFallback !== false ? installLoopbackProxyGuardHook(ctx) : null;
@@ -55,11 +68,15 @@ export function apply(ctx, config = {}) {
     return opts.dshOrigin || null;
   };
 
+  const bindHost = typeof opts.bindHost === "string" && opts.bindHost.trim() ? opts.bindHost.trim() : "0.0.0.0";
+
   bridgeServer = new PhoneBridgeServer({
     ctx,
     authStore,
     toolProxy,
     proxyHook,
+    screenStreamer,
+    bindHost,
     pluginVersion: PKG_VERSION,
     preferredPort: Number.isInteger(opts.port) ? opts.port : 3089,
     allowProxyFallback: opts.allowProxyFallback !== false,
@@ -82,6 +99,8 @@ export function apply(ctx, config = {}) {
             adbTcpPort: sc.adbTcpPort,
             bridgePort: bridgeServer.port,
             dshPort: bridgeServer.getDshPort() ?? 3080,
+            shizukuStreamReady: Boolean(sc.shizukuStreamReady),
+            phoneNativeControlReady: Boolean(sc.phoneNativeControlReady),
           };
         })
       : null;
@@ -94,6 +113,17 @@ export function apply(ctx, config = {}) {
     .then(() => {
       beacon?.start();
       uiNotifier.notifyAll();
+      if (opts.autoEnableWirelessAdb !== false) {
+        void ensureWirelessAdbOnStartup(5555)
+          .then((res) => {
+            if (res?.ok && !res?.alreadyListening) {
+              return bridgeServer.refreshSelfCheck();
+            }
+          })
+          .catch(() => {
+            // Non-fatal startup helper.
+          });
+      }
     })
     .catch((err) => {
       ctx.logger?.warn?.(`[dsh-plugin-go-bridge-phone] failed to start bridge server: ${err?.message || err}`);
@@ -102,9 +132,10 @@ export function apply(ctx, config = {}) {
   ctx.effect?.(() => () => {
     beacon?.stop();
     proxyHook?.dispose();
+    void screenStreamer.stop();
     void bridgeServer.stop();
   }, "dsh-plugin-go-bridge-phone: lifecycle");
 
   // Expose handle for unit tests
-  return { authStore, toolProxy, bridgeServer, proxyHook, ready: startPromise };
+  return { authStore, toolProxy, bridgeServer, screenStreamer, proxyHook, ready: startPromise };
 }

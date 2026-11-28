@@ -6,6 +6,24 @@ export type QualityMode = "auto" | QualityPreset;
 
 export type EndpointMode = "pc" | "phone";
 
+export type ToolScopeMode = "phone-only" | "collaborate";
+
+export type ScreenTransportKind = "shizuku-h264" | "shizuku-snapshot" | "adb-scrcpy" | "adb-snapshot";
+
+export interface PhoneLlmModelInfo {
+  id: string;
+  name: string;
+  provider?: string;
+  description?: string;
+  inputModalities?: string[];
+}
+
+export type PhoneLlmStreamChunk =
+  | { type: "text-delta"; text: string }
+  | { type: "reasoning-delta"; text: string }
+  | { type: "finish"; reason?: string }
+  | { type: "error"; message: string };
+
 export interface AdbDeviceInfo {
   serial: string;
   state: "device" | "unauthorized" | "offline" | string;
@@ -37,6 +55,7 @@ export interface LanDiscoveredPhone {
   bridgePort: number;
   dshPort: number;
   lastSeenAt: number;
+  shizukuStreamReady?: boolean;
 }
 
 export interface PairUriPayload {
@@ -61,6 +80,8 @@ export interface AdbShizukuSelfCheck {
   shizukuDetail: string;
   dshPort: number | null;
   bridgePort: number;
+  shizukuStreamReady?: boolean;
+  phoneNativeControlReady?: boolean;
 }
 
 export interface PhoneHealth {
@@ -99,6 +120,9 @@ export interface StoredVaultEntry {
   expiresAt: number | null;
   lastUsedAt: number;
   lastSerial?: string;
+  lastHost?: string;
+  lastBridgePort?: number;
+  lastAdbEndpoint?: string;
 }
 
 export interface PhoneToolDefinition {

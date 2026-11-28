@@ -1,8 +1,13 @@
-import { existsSync, readFileSync } from "node:fs";
 import type http from "node:http";
 import { STATUS_CODES } from "node:http";
-import { join, resolve } from "node:path";
-import type { ControlMode, EndpointMode, QualityMode, ScreenControlCommand, VideoFramePacket } from "@dsh-go-bridge/core";
+import {
+  encodeBinaryVideoFrame,
+  type ControlMode,
+  type QualityMode,
+  type ScreenControlCommand,
+  type ToolScopeMode,
+  type VideoFramePacket,
+} from "@dsh-go-bridge/core";
 import { WebSocket, WebSocketServer } from "ws";
 import type { PcBridgeController } from "./bridge-controller.js";
 
@@ -61,51 +66,7 @@ function readJsonBody(req: http.IncomingMessage): Promise<Record<string, unknown
   });
 }
 
-/**
- * Compact binary video packet envelope (14-byte header + raw H.264/PNG bytes):
- *   byte 0: kind (1 = scrcpy-config, 2 = scrcpy-frame, 3 = snapshot-png)
- *   bytes 1..4: width (uint32 BE)
- *   bytes 5..8: height (uint32 BE)
- *   bytes 9..12: displayId (uint32 BE)
- *   byte 13: flags (bit 0 = keyframe)
- */
-export function encodeBinaryVideoFrame(pkt: VideoFramePacket): Buffer {
-  const header = Buffer.alloc(14);
-  if (pkt.kind === "scrcpy-config") {
-    header[0] = 1;
-    header.writeUInt32BE(pkt.width >>> 0, 1);
-    header.writeUInt32BE(pkt.height >>> 0, 5);
-    header.writeUInt32BE(pkt.displayId >>> 0, 9);
-    header[13] = 0;
-  } else if (pkt.kind === "scrcpy-frame") {
-    header[0] = 2;
-    header.writeUInt32BE(0, 1);
-    header.writeUInt32BE(0, 5);
-    header.writeUInt32BE(pkt.displayId >>> 0, 9);
-    header[13] = pkt.keyframe ? 1 : 0;
-  } else {
-    header[0] = 3;
-    header.writeUInt32BE(pkt.width >>> 0, 1);
-    header.writeUInt32BE(pkt.height >>> 0, 5);
-    header.writeUInt32BE(pkt.displayId >>> 0, 9);
-    header[13] = 0;
-  }
-  return Buffer.concat([header, Buffer.from(pkt.data.buffer, pkt.data.byteOffset, pkt.data.byteLength)]);
-}
-
-const STUDIO_HTML = `<!doctype html>
-<html lang="zh-CN">
-<head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>DSH Go Bridge Studio</title>
-  <style>html,body,#root{margin:0;padding:0;width:100%;height:100%;overflow:hidden;}</style>
-</head>
-<body>
-  <div id="root"></div>
-  <script src="/dsh-go-bridge/studio-bundle.js"></script>
-</body>
-</html>`;
+export { encodeBinaryVideoFrame };
 
 /**
  * Mounts `/dsh-go-bridge/*` HTTP + WebSocket routes on PC `dsh web`.
@@ -119,11 +80,6 @@ export function mountPcBridgeWebRoutes(
   },
   controller: PcBridgeController
 ): { handleHttp: (req: http.IncomingMessage, res: http.ServerResponse) => Promise<void>; dispose: () => void } {
-  const pkgLibDir = existsSync(join(import.meta.dirname, "studio-bundle.js"))
-    ? import.meta.dirname
-    : existsSync(join(import.meta.dirname, "..", "package.json"))
-      ? import.meta.dirname
-      : resolve(import.meta.dirname, "..");
   const wss = new WebSocketServer({ noServer: true });
   const clients = new Set<WebSocket>();
   let lastConfigFrame: Buffer | null = null;
@@ -146,7 +102,7 @@ export function mountPcBridgeWebRoutes(
     const bin = encodeBinaryVideoFrame(pkt);
     if (pkt.kind === "scrcpy-config") lastConfigFrame = bin;
     for (const ws of clients) {
-      // Backpressure guard: drop non-config delta frames if socket buffer is backed up (prevents lag buildup)
+      // Backpressure guard: drop non-config delta frames if socket buffer is backed up
       if (ws.readyState === WebSocket.OPEN) {
         if (pkt.kind === "scrcpy-frame" && !pkt.keyframe && ws.bufferedAmount > 512 * 1024) continue;
         ws.send(bin);
@@ -198,28 +154,6 @@ export function mountPcBridgeWebRoutes(
     const path = url.pathname;
 
     try {
-      if (path === `${PREFIX}/studio` && req.method === "GET") {
-        res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
-        res.end(STUDIO_HTML);
-        return;
-      }
-
-      if (path === `${PREFIX}/studio-bundle.js` && req.method === "GET") {
-        const bundlePath = join(pkgLibDir, "studio-bundle.js");
-        if (!existsSync(bundlePath)) {
-          sendJson(res, 404, { error: { code: "bundle_missing", message: "Studio bundle not built" } });
-          return;
-        }
-        const js = readFileSync(bundlePath);
-        res.writeHead(200, {
-          "content-type": "application/javascript; charset=utf-8",
-          "cache-control": "no-store",
-          "content-length": js.byteLength,
-        });
-        res.end(js);
-        return;
-      }
-
       if (path === `${PREFIX}/api/state` && req.method === "GET") {
         return sendJson(res, 200, controller.getState());
       }
@@ -238,10 +172,20 @@ export function mountPcBridgeWebRoutes(
         return sendJson(res, 200, state);
       }
 
+      if (path === `${PREFIX}/api/connect-direct` && req.method === "POST") {
+        const body = await readJsonBody(req);
+        const host = String(body.host || "").trim();
+        if (!host) return sendJson(res, 400, { error: { code: "missing_host", message: "请输入手机 IP 或主机名" } });
+        const port = typeof body.port === "number" && Number.isInteger(body.port) && body.port > 0 ? body.port : 3089;
+        const code = typeof body.code === "string" && body.code.trim() ? body.code.trim() : undefined;
+        const state = await controller.connectDirect(host, port, code);
+        return sendJson(res, 200, state);
+      }
+
       if (path === `${PREFIX}/api/quick-connect` && req.method === "POST") {
         const body = await readJsonBody(req);
         const input = String(body.input || "").trim();
-        if (!input) return sendJson(res, 400, { error: { code: "missing_input", message: "请输入一次性配对码、连接口令或远端 ADB 地址" } });
+        if (!input) return sendJson(res, 400, { error: { code: "missing_input", message: "请输入一次性配对码、连接口令或手机 IP" } });
         const state = await controller.quickConnect(input, typeof body.serial === "string" ? body.serial : undefined);
         return sendJson(res, 200, state);
       }
@@ -278,11 +222,11 @@ export function mountPcBridgeWebRoutes(
         return sendJson(res, out.ok ? 200 : 400, out);
       }
 
-      if (path === `${PREFIX}/api/endpoint-mode` && req.method === "POST") {
+      if (path === `${PREFIX}/api/tool-scope` && req.method === "POST") {
         const body = await readJsonBody(req);
-        const mode = body.mode === "phone" ? "phone" : ("pc" as EndpointMode);
-        const out = await controller.setEndpointMode(mode);
-        return sendJson(res, 200, { ...out, state: controller.getState() });
+        const scope: ToolScopeMode = body.scope === "collaborate" ? "collaborate" : "phone-only";
+        controller.setToolScope(scope);
+        return sendJson(res, 200, { ok: true, toolScope: scope, state: controller.getState() });
       }
 
       if (path === `${PREFIX}/api/control-mode` && req.method === "POST") {
@@ -307,42 +251,19 @@ export function mountPcBridgeWebRoutes(
         return sendJson(res, 200, { ok: true, activeDisplayId: controller.getState().activeDisplayId });
       }
 
-      if (path === `${PREFIX}/api/reverse-relay` && req.method === "POST") {
-        const body = await readJsonBody(req);
-        const status = await controller.setReverseApiRelayEnabled(Boolean(body.enabled));
-        return sendJson(res, 200, { ok: true, reverseRelay: status, state: controller.getState() });
-      }
-
-      if (path === `${PREFIX}/api/push-phone-plugin` && req.method === "POST") {
-        const body = await readJsonBody(req);
-        const resPush = await controller.pushPhonePluginToDevice(typeof body.serial === "string" ? body.serial : undefined);
-        return sendJson(res, 200, { ok: true, ...resPush });
-      }
-
       if (path === `${PREFIX}/api/launch-dsh-go` && req.method === "POST") {
         const serial = controller.getState().activeSerial;
-        if (!serial) return sendJson(res, 400, { error: { code: "no_device", message: "未连接设备" } });
+        if (!serial) return sendJson(res, 400, { error: { code: "no_device", message: "未连接 ADB 设备" } });
         const out = await controller.adb.launchDshGo(serial);
         return sendJson(res, 200, { ok: true, output: out });
       }
 
-      if (path === `${PREFIX}/api/phone-sessions` && req.method === "GET") {
-        const sessions = await controller.listPhoneSessions();
-        return sendJson(res, 200, { sessions });
-      }
-
-      if (path === `${PREFIX}/api/phone-prompt` && req.method === "POST") {
-        const body = await readJsonBody(req);
-        const out = await controller.sendPhoneChat({
-          sessionId: typeof body.sessionId === "string" ? body.sessionId : undefined,
-          prompt: String(body.prompt || ""),
-        });
-        return sendJson(res, 200, out);
-      }
-
       if (path === `${PREFIX}/api/unpair` && req.method === "POST") {
         const body = await readJsonBody(req);
-        const state = await controller.unpairCurrent(body.revokeOnPhone !== false);
+        const state = await controller.unpairCurrent(
+          body.revokeOnPhone !== false,
+          typeof body.bridgeInstanceId === "string" ? body.bridgeInstanceId : undefined
+        );
         return sendJson(res, 200, state);
       }
 

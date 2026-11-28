@@ -105,14 +105,14 @@ function buildPanelData({ authStore, bridgeServer, toolProxy, locale }) {
     ? zh
       ? "检测中"
       : "Checking"
-    : sc.shizukuStatus === "rish-ready"
+    : sc.shizukuStreamReady
       ? zh
-        ? "Shizuku rish 就绪"
-        : "Shizuku rish ready"
-      : sc.shizukuStatus === "detected-no-rish"
+        ? "Shizuku H.264 投屏就绪 (rish)"
+        : "Shizuku H.264 stream ready (rish)"
+      : sc.phoneNativeControlReady
         ? zh
-          ? "手机操控已挂载 (未配置 rish)"
-          : "Phone bridge active (no rish)"
+          ? "手机操控已挂载 (静帧投屏兜底)"
+          : "Phone bridge active (snapshot fallback)"
         : zh
           ? "未检测到 rish"
           : "rish not detected";
@@ -123,7 +123,7 @@ function buildPanelData({ authStore, bridgeServer, toolProxy, locale }) {
     toolsCount: String(toolProxy.listDefinitions().length),
     pairingCodeDisplay: pairing ? pairing.code : zh ? "点击下方生成" : "Tap New Code",
     pairingTtl,
-    bridgePort: `127.0.0.1:${bridgeServer.port ?? bridgeServer.preferredPort}`,
+    bridgePort: `${bridgeServer.bindHost || "0.0.0.0"}:${bridgeServer.port ?? bridgeServer.preferredPort}`,
     lanIp: sc?.lanIps?.length ? sc.lanIps.join(", ") : zh ? "无 Wi-Fi" : "No Wi-Fi",
     vpnIp: sc?.vpnIps?.length ? sc.vpnIps.join(", ") : zh ? "未检测到" : "None",
     adbSummary,

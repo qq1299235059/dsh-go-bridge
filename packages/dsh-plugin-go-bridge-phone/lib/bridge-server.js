@@ -75,10 +75,20 @@ function encodeWsFrame(opcode, payloadBuf) {
   return Buffer.concat([header, payloadBuf]);
 }
 
-function sendWsText(socket, obj) {
+export function sendWsText(socket, obj) {
   if (socket.destroyed || !socket.writable) return;
   try {
     socket.write(encodeWsFrame(0x1, Buffer.from(JSON.stringify(obj), "utf8")));
+  } catch {
+    // Ignore write failure on closing socket.
+  }
+}
+
+export function sendWsBinary(socket, buf) {
+  if (socket.destroyed || !socket.writable) return;
+  try {
+    const payload = Buffer.isBuffer(buf) ? buf : Buffer.from(buf);
+    socket.write(encodeWsFrame(0x2, payload));
   } catch {
     // Ignore write failure on closing socket.
   }
@@ -147,7 +157,9 @@ function attachWsReader(socket, onMessage, onClose) {
 }
 
 /**
- * Strictly loopback-bound (`127.0.0.1`) HTTP + WebSocket bridge server inside phone `dsh-Go`.
+ * Authenticated HTTP + WebSocket bridge server inside phone `dsh-Go`.
+ * Defaults to `0.0.0.0` with strict Bearer token auth on all non-health/pair routes,
+ * or `127.0.0.1` for strictly loopback-only binding.
  */
 export class PhoneBridgeServer {
   constructor({
@@ -155,6 +167,8 @@ export class PhoneBridgeServer {
     authStore,
     toolProxy,
     proxyHook,
+    screenStreamer = null,
+    bindHost = "0.0.0.0",
     pluginVersion = "0.1.0",
     preferredPort = 3089,
     allowProxyFallback = true,
@@ -165,6 +179,8 @@ export class PhoneBridgeServer {
     this.authStore = authStore;
     this.toolProxy = toolProxy;
     this.proxyHook = proxyHook;
+    this.screenStreamer = screenStreamer;
+    this.bindHost = typeof bindHost === "string" && bindHost.trim() ? bindHost.trim() : "0.0.0.0";
     this.pluginVersion = pluginVersion;
     this.preferredPort = preferredPort;
     this.allowProxyFallback = allowProxyFallback;
@@ -176,6 +192,9 @@ export class PhoneBridgeServer {
     this.lastSelfCheck = null;
     /** clientId -> Set<net.Socket> for instant revocation disconnect */
     this.clientSockets = new Map();
+    /** Active screen stream WebSocket clients */
+    this.screenSockets = new Set();
+    this.screenEventsBound = false;
     /** proxyToken -> { clientId, expiresAt } */
     this.proxyTokens = new Map();
   }
@@ -228,10 +247,14 @@ export class PhoneBridgeServer {
       const socks = this.clientSockets.get(cid);
       if (!socks) continue;
       for (const sock of [...socks]) {
+        this.screenSockets.delete(sock);
         sendWsText(sock, { type: "token_revoked", reason: "revoked_by_phone" });
         closeWsWithCode(sock, 4401, "Authorization revoked");
       }
       this.clientSockets.delete(cid);
+    }
+    if (this.screenSockets.size === 0 && this.screenStreamer) {
+      void this.screenStreamer.stop();
     }
     this.onStateChange?.();
   }
@@ -265,7 +288,7 @@ export class PhoneBridgeServer {
           };
           srv.once("error", onErr);
           srv.once("listening", onListen);
-          srv.listen(candidate, "127.0.0.1");
+          srv.listen(candidate, this.bindHost);
         });
         const addr = srv.address();
         this.server = srv;
@@ -285,7 +308,15 @@ export class PhoneBridgeServer {
       for (const sock of socks) closeWsWithCode(sock, 1001, "Bridge stopping");
     }
     this.clientSockets.clear();
+    this.screenSockets.clear();
     this.proxyTokens.clear();
+    if (this.screenStreamer) {
+      try {
+        await this.screenStreamer.stop();
+      } catch {
+        // Ignore.
+      }
+    }
     if (!this.server) return;
     const srv = this.server;
     this.server = null;
@@ -306,7 +337,7 @@ export class PhoneBridgeServer {
   }
 
   async handleHttp(req, res) {
-    if (!isLoopbackAddr(req.socket?.remoteAddress)) {
+    if (isLoopbackAddr(this.bindHost) && !isLoopbackAddr(req.socket?.remoteAddress)) {
       return sendJson(res, 403, { error: { code: "loopback_only", message: "Bridge accepts loopback connections only" } });
     }
 
@@ -329,10 +360,12 @@ export class PhoneBridgeServer {
           dshOrigin: this.getDshOrigin?.() ?? null,
           dshPort: this.getDshPort(),
           bridgePort: this.port,
+          bindHost: this.bindHost,
           authModes,
           pairingActive: Boolean(this.authStore.getActivePairing()),
           pairedClientsCount: this.authStore.state.clients.length,
           exposedToolsCount: this.toolProxy.listDefinitions().length,
+          shizukuStreamReady: Boolean(this.lastSelfCheck?.shizukuStreamReady),
           selfCheck: this.lastSelfCheck,
         });
       }
@@ -448,6 +481,45 @@ export class PhoneBridgeServer {
         return sendJson(res, 200, out);
       }
 
+      // Zero-PC-ADB Shizuku screen & control routes
+      if (path === "/bridge/v1/screen/snapshot" && req.method === "GET") {
+        if (!this.screenStreamer) {
+          return sendJson(res, 503, { error: { code: "screen_unavailable", message: "Screen streamer unavailable" } });
+        }
+        const displayId = Number(url.searchParams.get("displayId") ?? 0) || 0;
+        const png = await this.screenStreamer.captureSnapshotPng(displayId);
+        res.writeHead(200, {
+          "content-type": "image/png",
+          "cache-control": "no-store",
+          "x-content-type-options": "nosniff",
+          "content-length": png.byteLength,
+        });
+        res.end(png);
+        return;
+      }
+
+      if (path === "/bridge/v1/screen/control" && req.method === "POST") {
+        if (!this.screenStreamer) {
+          return sendJson(res, 503, { error: { code: "screen_unavailable", message: "Screen streamer unavailable" } });
+        }
+        const body = await readJsonBody(req);
+        const cmd = body && typeof body.command === "object" && body.command !== null ? body.command : body;
+        const result = await this.screenStreamer.sendControl(cmd);
+        return sendJson(res, 200, { ok: result?.ok !== false, ...result });
+      }
+
+      // Phone native LLM discovery & streaming routes
+      if (path === "/bridge/v1/llm/models" && req.method === "GET") {
+        const models = await this.listPhoneLlmModels();
+        return sendJson(res, 200, { models });
+      }
+
+      if (path === "/bridge/v1/llm/stream" && req.method === "POST") {
+        const body = await readJsonBody(req);
+        await this.handlePhoneLlmStream(req, res, body);
+        return;
+      }
+
       return sendJson(res, 404, { error: { code: "not_found", message: `Unknown route: ${path}` } });
     } catch (err) {
       const status = typeof err?.status === "number" ? err.status : 500;
@@ -456,8 +528,24 @@ export class PhoneBridgeServer {
     }
   }
 
+  bindScreenStreamerEvents() {
+    if (this.screenEventsBound || !this.screenStreamer) return;
+    this.screenEventsBound = true;
+    this.screenStreamer.on("frame", (buf) => {
+      for (const sock of this.screenSockets) {
+        sendWsBinary(sock, buf);
+      }
+    });
+    this.screenStreamer.on("status", (status) => {
+      const msg = { type: "screen_status", ...status };
+      for (const sock of this.screenSockets) {
+        sendWsText(sock, msg);
+      }
+    });
+  }
+
   handleUpgrade(req, socket, head) {
-    if (!isLoopbackAddr(req.socket?.remoteAddress)) {
+    if (isLoopbackAddr(this.bindHost) && !isLoopbackAddr(req.socket?.remoteAddress)) {
       socket.end("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
       return;
     }
@@ -515,6 +603,103 @@ export class PhoneBridgeServer {
             if (msg?.type === "ping") sendWsText(socket, { type: "pong", t: Date.now() });
           } catch {
             // Ignore.
+          }
+        },
+        cleanup
+      );
+      return;
+    }
+
+    if (url.pathname === "/bridge/v1/screen/stream") {
+      const token = extractBearer(req) || url.searchParams.get("token");
+      const client = this.authStore.verifyToken(token);
+      if (!client) {
+        socket.end("HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n");
+        return;
+      }
+      const key = req.headers["sec-websocket-key"];
+      if (typeof key !== "string") {
+        socket.end("HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n");
+        return;
+      }
+      const accept = createHash("sha1").update(key + WS_GUID).digest("base64");
+      socket.write(
+        "HTTP/1.1 101 Switching Protocols\r\n" +
+          "Upgrade: websocket\r\n" +
+          "Connection: Upgrade\r\n" +
+          `Sec-WebSocket-Accept: ${accept}\r\n\r\n`
+      );
+
+      let set = this.clientSockets.get(client.clientId);
+      if (!set) {
+        set = new Set();
+        this.clientSockets.set(client.clientId, set);
+      }
+      set.add(socket);
+      this.screenSockets.add(socket);
+      this.onStateChange?.();
+
+      const cleanup = () => {
+        this.screenSockets.delete(socket);
+        const s = this.clientSockets.get(client.clientId);
+        if (s) {
+          s.delete(socket);
+          if (s.size === 0) this.clientSockets.delete(client.clientId);
+        }
+        if (this.screenSockets.size === 0 && this.screenStreamer) {
+          void this.screenStreamer.stop();
+        }
+        this.onStateChange?.();
+      };
+
+      if (!this.screenStreamer) {
+        sendWsText(socket, { type: "error", code: "screen_unavailable", message: "Screen streamer unavailable" });
+        attachWsReader(socket, () => {}, cleanup);
+        return;
+      }
+
+      this.bindScreenStreamerEvents();
+      const quality = url.searchParams.get("quality");
+      const displayIdRaw = url.searchParams.get("displayId");
+      const displayId = displayIdRaw !== null ? Number(displayIdRaw) : undefined;
+
+      void (async () => {
+        try {
+          if (quality) await this.screenStreamer.setQuality(quality);
+          if (Number.isInteger(displayId) && displayId >= 0) await this.screenStreamer.setDisplay(displayId);
+          if (!this.screenStreamer.running) {
+            await this.screenStreamer.start();
+          } else {
+            if (this.screenStreamer.lastConfigFrame) {
+              sendWsBinary(socket, this.screenStreamer.lastConfigFrame);
+            }
+            sendWsText(socket, { type: "screen_status", ...this.screenStreamer.getStatus() });
+          }
+        } catch (err) {
+          sendWsText(socket, {
+            type: "error",
+            message: err instanceof Error ? err.message : String(err),
+          });
+        }
+      })();
+
+      attachWsReader(
+        socket,
+        (text) => {
+          try {
+            const msg = JSON.parse(text);
+            if (!msg || typeof msg !== "object") return;
+            if (msg.type === "ping") {
+              sendWsText(socket, { type: "pong", t: Date.now() });
+            } else if (msg.type === "quality") {
+              void this.screenStreamer?.setQuality(msg.preset || msg.quality || "balanced");
+            } else if (msg.type === "display") {
+              void this.screenStreamer?.setDisplay(Number(msg.displayId ?? 0));
+            } else if (msg.type === "control") {
+              void this.screenStreamer?.sendControl(msg.command || msg.cmd || msg);
+            }
+          } catch {
+            // Ignore malformed client control frames.
           }
         },
         cleanup
@@ -730,4 +915,217 @@ export class PhoneBridgeServer {
       response,
     };
   }
+
+  async listPhoneLlmModels() {
+    const models = [];
+    const seenIds = new Set();
+    try {
+      const llm = this.ctx?.get?.("llm");
+      if (llm && typeof llm.listProviders === "function") {
+        const providers = await Promise.resolve(llm.listProviders());
+        if (Array.isArray(providers)) {
+          for (const p of providers) {
+            if (!p || typeof p.id !== "string") continue;
+            let list = [];
+            try {
+              if (typeof llm.listModels === "function") {
+                list = (await Promise.resolve(llm.listModels(p.id))) || [];
+              }
+            } catch {
+              list = [];
+            }
+            for (const m of list) {
+              if (!m || typeof m.id !== "string") continue;
+              const entryId = seenIds.has(m.id) ? `${p.id}/${m.id}` : m.id;
+              seenIds.add(entryId);
+              models.push({
+                id: entryId,
+                name: m.name || m.id,
+                provider: p.id,
+                modelId: m.id,
+                ...(m.description ? { description: m.description } : {}),
+                ...(m.inputModalities ? { inputModalities: m.inputModalities } : {}),
+              });
+            }
+          }
+        }
+      }
+    } catch {
+      // Fallback to phone-default below.
+    }
+
+    if (!seenIds.has("phone-default")) {
+      models.push({ id: "phone-default", name: "手机 dsh-Go 默认" });
+    }
+    return models;
+  }
+
+  async resolveLlmTarget(llm, requestedModel, requestedProvider) {
+    if (requestedProvider && requestedModel && requestedModel !== "phone-default") {
+      return { provider: requestedProvider, model: requestedModel };
+    }
+    const providers = (await Promise.resolve(llm.listProviders?.())) || [];
+    let firstAvailable = null;
+    for (const p of providers) {
+      if (!p || typeof p.id !== "string") continue;
+      let list = [];
+      try {
+        list = (await Promise.resolve(llm.listModels?.(p.id))) || [];
+      } catch {
+        list = [];
+      }
+      for (const m of list) {
+        if (!m || typeof m.id !== "string") continue;
+        if (!firstAvailable) firstAvailable = { provider: p.id, model: m.id };
+        if (
+          requestedModel &&
+          (m.id === requestedModel || `${p.id}/${m.id}` === requestedModel || `${p.id}:${m.id}` === requestedModel)
+        ) {
+          return { provider: p.id, model: m.id };
+        }
+      }
+    }
+    if (requestedProvider && firstAvailable?.provider === requestedProvider) return firstAvailable;
+    if (requestedModel === "phone-default" || !requestedModel) return firstAvailable;
+    if (firstAvailable) return { provider: firstAvailable.provider, model: requestedModel };
+    return null;
+  }
+
+  async handlePhoneLlmStream(req, res, body = {}) {
+    res.writeHead(200, {
+      "content-type": "application/x-ndjson; charset=utf-8",
+      "cache-control": "no-store",
+      "x-content-type-options": "nosniff",
+    });
+
+    let ended = false;
+    const writeLine = (obj) => {
+      if (ended || res.writableEnded) return;
+      res.write(`${JSON.stringify(obj)}\n`);
+    };
+    const finishRes = () => {
+      if (ended || res.writableEnded) return;
+      ended = true;
+      res.end();
+    };
+
+    const abortCtrl = new AbortController();
+    const onClose = () => {
+      if (!ended && !res.writableEnded) abortCtrl.abort(new Error("client_disconnected"));
+    };
+    if (typeof res.once === "function") {
+      res.once("close", onClose);
+    } else if (typeof req.once === "function") {
+      req.once("close", onClose);
+    }
+
+    try {
+      const llm = this.ctx?.get?.("llm");
+      if (llm && typeof llm.stream === "function") {
+        const target = await this.resolveLlmTarget(llm, body.model, body.provider);
+        if (target) {
+          const messages = Array.isArray(body.messages)
+            ? body.messages
+            : [{ role: "user", content: [{ type: "text", text: String(body.prompt || "") }] }];
+          let sawFinish = false;
+          for await (const chunk of llm.stream({
+            provider: target.provider,
+            model: target.model,
+            messages,
+            ...(body.system !== undefined ? { system: body.system } : {}),
+            ...(body.maxTokens !== undefined ? { maxTokens: body.maxTokens } : {}),
+            ...(body.temperature !== undefined ? { temperature: body.temperature } : {}),
+            ...(Array.isArray(body.tools) ? { tools: body.tools } : {}),
+            signal: abortCtrl.signal,
+          })) {
+            if (!chunk || typeof chunk !== "object") continue;
+            if (chunk.type === "text-delta") {
+              writeLine({ type: "text-delta", text: chunk.text || "" });
+            } else if (chunk.type === "reasoning-delta") {
+              writeLine({ type: "reasoning-delta", text: chunk.text || "" });
+            } else if (chunk.type === "tool-call-delta") {
+              writeLine({
+                type: "tool-call-delta",
+                id: chunk.id,
+                name: chunk.name,
+                argumentsDelta: chunk.argumentsDelta || "",
+              });
+            } else if (chunk.type === "usage") {
+              writeLine({ type: "usage", usage: chunk.usage });
+            } else if (chunk.type === "finish") {
+              const reason = typeof chunk.reason === "string" ? chunk.reason : chunk.reason?.kind || "stop";
+              if (reason === "error") {
+                writeLine({
+                  type: "error",
+                  message: chunk.reason?.failure?.message || "LLM stream error",
+                });
+              } else {
+                writeLine({ type: "finish", reason });
+              }
+              sawFinish = true;
+            }
+          }
+          if (!sawFinish) writeLine({ type: "finish", reason: "stop" });
+          finishRes();
+          return;
+        }
+      }
+
+      // Fallback to sendPromptToPhoneDsh when ctx.llm is unavailable or has no active provider
+      const promptText = extractPromptFromBody(body);
+      const out = await this.sendPromptToPhoneDsh({
+        sessionId: body.sessionId,
+        prompt: promptText,
+        waitForReply: true,
+      });
+      const respText = extractReplyText(out?.response);
+      if (respText) {
+        writeLine({ type: "text-delta", text: respText });
+      }
+      writeLine({ type: "finish", reason: "stop" });
+      finishRes();
+    } catch (err) {
+      writeLine({
+        type: "error",
+        message: err instanceof Error ? err.message : String(err),
+      });
+      finishRes();
+    }
+  }
+}
+
+function extractPromptFromBody(body) {
+  if (typeof body?.prompt === "string" && body.prompt.trim()) return body.prompt.trim();
+  const msgs = Array.isArray(body?.messages) ? body.messages : [];
+  for (let i = msgs.length - 1; i >= 0; i--) {
+    const m = msgs[i];
+    if (!m || m.role !== "user") continue;
+    if (typeof m.content === "string" && m.content.trim()) return m.content.trim();
+    if (Array.isArray(m.content)) {
+      const joined = m.content
+        .filter((b) => b && b.type === "text" && typeof b.text === "string")
+        .map((b) => b.text)
+        .join("\n")
+        .trim();
+      if (joined) return joined;
+    }
+  }
+  return "";
+}
+
+function extractReplyText(response) {
+  if (typeof response === "string") return response;
+  if (response && typeof response === "object") {
+    if (typeof response.text === "string") return response.text;
+    if (typeof response.content === "string") return response.content;
+    if (Array.isArray(response.content)) {
+      const joined = response.content
+        .filter((b) => b && b.type === "text" && typeof b.text === "string")
+        .map((b) => b.text)
+        .join("");
+      if (joined) return joined;
+    }
+    return JSON.stringify(response);
+  }
+  return "";
 }

@@ -129,9 +129,31 @@ export async function runAdbShizukuSelfCheck({ dshPort = null, bridgePort = 3089
     vpnIps,
     shizukuStatus,
     shizukuDetail,
+    shizukuStreamReady: Boolean(rishBin),
+    phoneNativeControlReady: phoneBridgePresent,
     dshPort,
     bridgePort,
   };
+}
+
+/**
+ * Silently ensure wireless ADB TCP (default 5555) is enabled via Shizuku `rish`
+ * on startup when `rish` is present and the port is not already listening.
+ */
+export async function ensureWirelessAdbOnStartup(port = 5555) {
+  const numPort = Number(port);
+  if (!Number.isInteger(numPort) || numPort < 1024 || numPort > 65535) {
+    return { ok: false, skipped: true, message: "端口必须在 1024-65535 之间" };
+  }
+  const rishBin = findRishBinary();
+  if (!rishBin) {
+    return { ok: false, skipped: true, reason: "no_rish" };
+  }
+  const alreadyListening = await probeLocalTcp(numPort, 300);
+  if (alreadyListening) {
+    return { ok: true, alreadyListening: true, adbTcpPort: numPort };
+  }
+  return enableWirelessAdbViaShizuku(numPort);
 }
 
 /**
@@ -231,6 +253,8 @@ export class LanBeaconBroadcaster {
         adbTcpPort: payload.adbTcpPort ?? null,
         bridgePort: payload.bridgePort,
         dshPort: payload.dshPort,
+        shizukuStreamReady: Boolean(payload.shizukuStreamReady),
+        phoneNativeControlReady: Boolean(payload.phoneNativeControlReady),
       }),
       "utf8"
     );

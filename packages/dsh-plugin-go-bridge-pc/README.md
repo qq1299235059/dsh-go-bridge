@@ -1,15 +1,13 @@
 # dsh-plugin-go-bridge-pc
 
-安装于电脑端 `dsh` / `dsh web` 的跨设备手机桥接插件。
+安装于电脑端 `dsh` / `dsh web` 的跨设备手机桥接插件（v4）。
 
 ## 功能特性
 
-- **双 API 接入点模式切换**：
-  - `pc` 模式（默认）：使用电脑端已配置的模型/API，动态将手机 `dsh-Go` 全部工具以 `dshgo__*` 挂载至 PC Agent，手机无需配置任何 API Key。
-  - `phone` 模式：将对话委托给手机端 `dsh-Go` 自身接入点与会话，并支持可选的 `adb reverse :3091` 反向 PC 模型中继（不向手机泄露 PC API 密钥）。
-- **Mist Glass UI**：复刻 `dsh-Go` 晨雾浅色 / 夜幕深色与 6 套官方强调色，同时挂载于 `dsh web` 右侧边栏与 `/dsh-go-bridge/studio` 独立工作台。
-- **丝滑双 ADB 模式**：`仅查看 (view-only)` ↔ `接管操作 (takeover)` 0ms 零闪烁切换（快捷键 `Ctrl+Shift+T`），仅查看模式下自动拦截写入型触控与 ADB 写操作。
-- **跨网自适应投屏**：支持 60fps WebCodecs H.264（需 `scrcpy-server.jar`）与零依赖静帧无缝降级，以及 Display 0 / `dsh-background` 后台虚拟屏切换。
+- **原生 `DSH Go` Preset 与作用域隔离**：仅在 `DSH Go` 会话作用域（`preset-tools`）内挂载手机全部工具（`dshgo__*`），支持随时切换 **仅控制手机 (`phone-only`)** 与 **跨端协作 (`collaborate`)**（动态挂载/卸载 PC 文件、搜索、终端与联网工具），原生普通模式零污染。
+- **原生模型选择器集成 (`PhoneLlmAdapter`)**：注册 `dsh-go-phone`（`手机 dsh-Go`）提供方，并按会话模式过滤——普通模式彻底隐藏，进入 `DSH Go` 模式后可在原生模型选择器中自由切换电脑已配模型或 `手机 dsh-Go` 自身模型。
+- **零 PC 无线 ADB 的 Shizuku H.264 投屏与操控**：优先经手机端 `:3089` 认证直连接收 Shizuku `screenrecord` H.264 视频流（及原生长截图兜底），插 USB 线且存在 `scrcpy-server.jar` 时自动无感升级为 60fps `scrcpy`，支持 0ms 零闪烁切换 **仅查看 (`view-only`) ↔ 接管操作 (`takeover`)**（`Ctrl+Shift+T`）与多屏切换。
+- **DSH 原生 `--dsw-*` 极简界面**：右侧手机屏幕面板复用 Gemini Web 极简三段式布局并自动随浅/深色主题适配；首次配对、Shizuku 自检、协作偏好与已授权设备管理收纳在原生 **设置 -> 插件 -> DSH Go**。
 
 ## 安装方式
 
