@@ -170,6 +170,7 @@ export class PhoneBridgeServer {
     ctx,
     authStore,
     toolProxy,
+    skillProxy,
     proxyHook,
     bindHost = "127.0.0.1",
     pluginVersion = "0.2.0",
@@ -182,6 +183,7 @@ export class PhoneBridgeServer {
     this.ctx = ctx;
     this.authStore = authStore;
     this.toolProxy = toolProxy;
+    this.skillProxy = skillProxy || null;
     this.proxyHook = proxyHook;
     this.bindHost = typeof bindHost === "string" && bindHost.trim() ? bindHost.trim() : "127.0.0.1";
     this.pluginVersion = pluginVersion;
@@ -465,6 +467,37 @@ export class PhoneBridgeServer {
 
       if (path === "/bridge/v1/tools" && req.method === "GET") {
         return sendJson(res, 200, this.toolProxy.listToolsPayload());
+      }
+
+      if (path === "/bridge/v1/skills" && req.method === "GET") {
+        const payload = this.skillProxy
+          ? await this.skillProxy.listSkillsPayload()
+          : { rev: "0", skills: [] };
+        return sendJson(res, 200, payload);
+      }
+
+      if (path.startsWith("/bridge/v1/skills/") && req.method === "GET") {
+        if (!this.skillProxy) {
+          return sendError(res, 404, "skills_unavailable", "手机端未挂载 skills 代理", { retryable: false });
+        }
+        const rest = path.slice("/bridge/v1/skills/".length);
+        if (rest.endsWith("/resource")) {
+          const skillName = decodeURIComponent(rest.slice(0, -"/resource".length));
+          const relPath = url.searchParams.get("path") || "";
+          const doc = await this.skillProxy.readSkillResource(skillName, relPath);
+          if (!doc.ok) {
+            return sendError(res, doc.status || 400, doc.code || "resource_error", doc.message || "读取附带文档失败", {
+              retryable: false,
+            });
+          }
+          return sendJson(res, 200, doc);
+        }
+        const skillName = decodeURIComponent(rest);
+        const skill = await this.skillProxy.getSkillDocument(skillName);
+        if (!skill) {
+          return sendError(res, 404, "skill_not_found", `手机端未找到 skill：${skillName}`, { retryable: false });
+        }
+        return sendJson(res, 200, { ok: true, skill });
       }
 
       if (path === "/bridge/v1/tools/execute" && req.method === "POST") {

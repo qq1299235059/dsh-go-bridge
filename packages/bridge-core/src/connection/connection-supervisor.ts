@@ -652,6 +652,9 @@ export class ConnectionSupervisor extends EventEmitter {
     client.on("tools-changed", (msg) => {
       this.emit("tools-changed", msg);
     });
+    client.on("skills-changed", (msg) => {
+      this.emit("skills-changed", msg);
+    });
     client.on("handoff", (msg) => {
       this.emit("handoff", msg);
     });

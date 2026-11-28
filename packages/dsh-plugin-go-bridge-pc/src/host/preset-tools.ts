@@ -1,4 +1,5 @@
-import type { PhoneToolDefinition, ToolScopeMode } from "@dsh-go-bridge/core";
+import type { PhoneSkillDocument, PhoneSkillResourceDoc, PhoneSkillSummary, PhoneToolDefinition, ToolScopeMode } from "@dsh-go-bridge/core";
+import { mountScopedPhoneSkills } from "./phone-skill-bridge.js";
 import { ReliableToolBus, type BridgeToolHost } from "./reliable-tool-bus.js";
 
 export const name = "dsh-go-preset-tools";
@@ -6,6 +7,9 @@ export const name = "dsh-go-preset-tools";
 export interface PresetBridgeControllerLike extends BridgeToolHost {
   isAuthorized(): boolean;
   getPhoneTools(): PhoneToolDefinition[];
+  getPhoneSkills?: () => PhoneSkillSummary[];
+  getPhoneSkillDocument?: (name: string) => Promise<PhoneSkillDocument | null>;
+  readPhoneSkillResource?: (skillName: string, relPath: string) => Promise<PhoneSkillResourceDoc>;
   getToolOptions?: () => { prefix?: string; include?: string[]; exclude?: string[] };
   on(event: string, listener: (...args: unknown[]) => void): unknown;
   off(event: string, listener: (...args: unknown[]) => void): unknown;
@@ -65,6 +69,19 @@ export function mountPresetToolsForController(
 ): { registrar: ReliableToolBus; toolBus: ReliableToolBus; syncNow: () => Promise<void>; dispose: () => void } {
   const toolOpts = controller.getToolOptions?.() ?? { prefix: "dshgo__" };
   const toolBus = new ReliableToolBus(ctx, controller, toolOpts);
+  const scopedSkills = mountScopedPhoneSkills(ctx, {
+    isAuthorized: () => controller.isAuthorized(),
+    getPhoneSkills: () => controller.getPhoneSkills?.() ?? [],
+    getPhoneSkillDocument: (skillName) => controller.getPhoneSkillDocument?.(skillName) ?? Promise.resolve(null),
+    readPhoneSkillResource: (skillName, relPath) => {
+      if (typeof controller.readPhoneSkillResource === "function") {
+        return controller.readPhoneSkillResource(skillName, relPath);
+      }
+      return Promise.reject(new Error("readPhoneSkillResource is unavailable"));
+    },
+    on: (ev, fn) => controller.on(ev, fn),
+    off: (ev, fn) => controller.off(ev, fn),
+  });
 
   let disposed = false;
   let lastToolSig = "";
@@ -103,9 +120,10 @@ export function mountPresetToolsForController(
     if (disposed) return;
     const supState = controller.getSupervisorState();
     const tools = supState === "ready" ? controller.getPhoneTools() : [];
+    const skillsCount = supState === "ready" ? (controller.getPhoneSkills?.().length ?? 0) : 0;
     const summary = controller.getStateSummary();
     const deviceName = typeof summary?.deviceName === "string" ? summary.deviceName : "";
-    const promptKey = `${supState}:${controller.getToolScope()}:${controller.getControlMode()}:${tools.length}:${deviceName}`;
+    const promptKey = `${supState}:${controller.getToolScope()}:${controller.getControlMode()}:${tools.length}:${skillsCount}:${deviceName}`;
 
     // Explicit unpair or revocation -> uninstall dynamic tools
     if (supState === "unpaired" || supState === "revoked") {
@@ -211,6 +229,7 @@ export function mountPresetToolsForController(
 
   controller.on("tool-scope-change", onSyncEvent);
   controller.on("tools-updated", onSyncEvent);
+  controller.on("skills-updated", onSyncEvent);
   controller.on("state", onSyncEvent);
   void enqueueSync();
 
@@ -219,7 +238,9 @@ export function mountPresetToolsForController(
     syncSeq++;
     controller.off("tool-scope-change", onSyncEvent);
     controller.off("tools-updated", onSyncEvent);
+    controller.off("skills-updated", onSyncEvent);
     controller.off("state", onSyncEvent);
+    scopedSkills.dispose();
     disposeCollaboration();
     toolBus.dispose();
   };

@@ -40,5 +40,7 @@
                   tailChars: 1024
           - id: tool-ask-user
             name: '@deepseek-ai/dsh-tool-ask-user'
+          - id: tool-skill
+            name: '@deepseek-ai/dsh-tool-skill'
           - id: dsh-go-preset-tools
             name: 'dsh-plugin-go-bridge-pc/preset-tools'

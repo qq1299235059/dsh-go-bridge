@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { EventEmitter } from "node:events";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -432,5 +432,105 @@ test("PhoneRunController & PhoneToolProxy: injects phoneCaller, auto-dismisses d
     assert.equal(endReturn.completion, "completed");
   } finally {
     proxy.dispose();
+  }
+});
+
+test("PhoneSkillProxy & bridge-server: exposes phone skills, companion docs, and blocks path traversal", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "dsh-phone-skills-"));
+  const guideDir = join(dir, "dsh-go-guide");
+  mkdirSync(guideDir, { recursive: true });
+  writeFileSync(
+    join(guideDir, "SKILL.md"),
+    "---\nname: dsh-go-guide\ndescription: Official DSH Go Guide\n---\nRead zh-04-phone-control.md for phone control.",
+    "utf8"
+  );
+  writeFileSync(join(guideDir, "zh-04-phone-control.md"), "# 手机操控\n测试附带文档内容。", "utf8");
+  writeFileSync(join(dir, "secret.txt"), "TOP_SECRET", "utf8");
+
+  const services = new Map([
+    ["tools", { definitions: () => [] }],
+    [
+      "skills",
+      {
+        list: async () => [
+          {
+            name: "dsh-go-guide",
+            description: "Official DSH Go Guide",
+            whenToUse: "When user asks about DSH Go",
+            source: "bundled",
+            provider: "dsh-go-bundled",
+            invocation: { modelInvocable: true, userInvocable: true },
+            resourceBase: { kind: "directory", path: guideDir },
+          },
+        ],
+        get: async (name) =>
+          name === "dsh-go-guide"
+            ? {
+                name: "dsh-go-guide",
+                description: "Official DSH Go Guide",
+                whenToUse: "When user asks about DSH Go",
+                source: "bundled",
+                provider: "dsh-go-bundled",
+                invocation: { modelInvocable: true, userInvocable: true },
+                resourceBase: { kind: "directory", path: guideDir },
+                content: "Read zh-04-phone-control.md for phone control.",
+              }
+            : undefined,
+      },
+    ],
+  ]);
+
+  const disposers = [];
+  const ctx = {
+    get: (k) => services.get(k),
+    inject: () => {},
+    effect: (fn) => disposers.push(fn()),
+    on: () => {},
+  };
+
+  const handle = apply(ctx, {
+    port: 0,
+    authStorePath: join(dir, "auth.json"),
+    deviceName: "Skill-Phone",
+  });
+
+  try {
+    await handle.ready;
+    const bs = handle.bridgeServer;
+    const paired = await dispatchInProcessHttp(bs, "POST", "/bridge/v1/local-pair", {
+      body: { clientName: "PC", trustConfirmed: true },
+    });
+    const authHeaders = { authorization: `Bearer ${paired.data.clientToken}` };
+
+    const listRes = await dispatchInProcessHttp(bs, "GET", "/bridge/v1/skills", { headers: authHeaders });
+    assert.equal(listRes.status, 200);
+    assert.equal(listRes.data.skills.length, 1);
+    assert.equal(listRes.data.skills[0].name, "dsh-go-guide");
+    assert.deepEqual(listRes.data.skills[0].resourceFiles, ["zh-04-phone-control.md"]);
+
+    const getRes = await dispatchInProcessHttp(bs, "GET", "/bridge/v1/skills/dsh-go-guide", { headers: authHeaders });
+    assert.equal(getRes.status, 200);
+    assert.equal(getRes.data.skill.content, "Read zh-04-phone-control.md for phone control.");
+
+    const docRes = await dispatchInProcessHttp(
+      bs,
+      "GET",
+      "/bridge/v1/skills/dsh-go-guide/resource?path=zh-04-phone-control.md",
+      { headers: authHeaders }
+    );
+    assert.equal(docRes.status, 200);
+    assert.ok(docRes.data.content.includes("测试附带文档内容"));
+
+    const travRes = await dispatchInProcessHttp(
+      bs,
+      "GET",
+      "/bridge/v1/skills/dsh-go-guide/resource?path=../secret.txt",
+      { headers: authHeaders }
+    );
+    assert.ok(travRes.status === 400 || travRes.status === 403);
+  } finally {
+    for (const d of disposers) d?.();
+    await handle.bridgeServer.stop();
+    rmSync(dir, { recursive: true, force: true });
   }
 });

@@ -211,6 +211,31 @@ export interface PhoneToolDefinition {
   isConcurrencySafe?: boolean;
 }
 
+export interface PhoneSkillSummary {
+  name: string;
+  description: string;
+  whenToUse?: string;
+  source?: string;
+  provider?: string;
+  invocation?: {
+    modelInvocable: boolean;
+    userInvocable: boolean;
+  };
+  resourceFiles?: string[];
+}
+
+export interface PhoneSkillDocument extends PhoneSkillSummary {
+  content: string;
+}
+
+export interface PhoneSkillResourceDoc {
+  ok: boolean;
+  skillName: string;
+  path: string;
+  content: string;
+  truncated?: boolean;
+}
+
 export interface PhoneToolContentBlock {
   type: "text" | "image";
   text?: string;

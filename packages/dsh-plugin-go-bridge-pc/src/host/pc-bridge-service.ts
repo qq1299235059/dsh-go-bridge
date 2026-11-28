@@ -22,6 +22,9 @@ import {
   type PhoneHealth,
   type PhoneLlmModelInfo,
   type PhoneLlmStreamChunk,
+  type PhoneSkillDocument,
+  type PhoneSkillResourceDoc,
+  type PhoneSkillSummary,
   type PhoneToolDefinition,
   type QualityPreset,
   type QualityProfile,
@@ -230,6 +233,7 @@ export class PcBridgeService extends EventEmitter implements BridgeToolHost, Pho
   private controlMode: ControlMode;
   private qualityPreset: QualityPreset;
   private latestPhoneTools: PhoneToolDefinition[] = [];
+  private latestPhoneSkills: PhoneSkillSummary[] = [];
   private phoneLlmModels: PhoneLlmModelInfo[] = [];
   private handoffAlert: { reason: string; at: number } | null = null;
   private displayFallbackAlert: { reason: string; at: number } | null = null;
@@ -285,14 +289,19 @@ export class PcBridgeService extends EventEmitter implements BridgeToolHost, Pho
     });
     this.supervisor.on("revoked", () => {
       this.latestPhoneTools = [];
+      this.latestPhoneSkills = [];
       this.phoneLlmModels = [];
       void this.stopScrcpy();
       this.emit("tools-updated", this.latestPhoneTools);
+      this.emit("skills-updated", this.latestPhoneSkills);
       this.emit("llm-updated", this.phoneLlmModels);
       this.emitState();
     });
     this.supervisor.on("tools-changed", () => {
       void this.syncPhoneCapabilities();
+    });
+    this.supervisor.on("skills-changed", () => {
+      void this.syncPhoneSkills();
     });
     this.supervisor.on("handoff", (msg: { reason?: string; at?: number }) => {
       this.handoffAlert = {
@@ -365,6 +374,28 @@ export class PcBridgeService extends EventEmitter implements BridgeToolHost, Pho
 
   getPhoneTools(): PhoneToolDefinition[] {
     return [...this.latestPhoneTools];
+  }
+
+  getPhoneSkills(): PhoneSkillSummary[] {
+    return this.latestPhoneSkills.map((s) => ({
+      ...s,
+      ...(s.resourceFiles ? { resourceFiles: [...s.resourceFiles] } : {}),
+    }));
+  }
+
+  async getPhoneSkillDocument(name: string): Promise<PhoneSkillDocument | null> {
+    const client = this.supervisor.client;
+    if (!client) return null;
+    try {
+      return await client.getSkill(name);
+    } catch {
+      return null;
+    }
+  }
+
+  async readPhoneSkillResource(skillName: string, relPath: string): Promise<PhoneSkillResourceDoc> {
+    const client = await this.waitUntilReady(8000);
+    return client.readSkillResource(skillName, relPath);
   }
 
   getPhoneLlmModels(): PhoneLlmModelInfo[] {
@@ -487,10 +518,12 @@ export class PcBridgeService extends EventEmitter implements BridgeToolHost, Pho
     await this.supervisor.unpair(options);
     if (this.supervisor.state === "unpaired") {
       this.latestPhoneTools = [];
+      this.latestPhoneSkills = [];
       this.phoneLlmModels = [];
       this.displays = [];
       this.activeDisplayId = 0;
       this.emit("tools-updated", this.latestPhoneTools);
+      this.emit("skills-updated", this.latestPhoneSkills);
       this.emit("llm-updated", this.phoneLlmModels);
     }
     this.emitState();
@@ -681,6 +714,8 @@ export class PcBridgeService extends EventEmitter implements BridgeToolHost, Pho
       screenError: s.screenError,
       syncedPhoneToolsCount: s.syncedTools.length,
       syncedPhoneTools: s.syncedTools.map((t) => t.proxyName),
+      syncedPhoneSkillsCount: this.latestPhoneSkills.length,
+      syncedPhoneSkills: this.latestPhoneSkills.map((sk) => sk.name),
       phoneLlmModelsCount: s.phoneLlmModels.length,
     });
   }
@@ -701,6 +736,17 @@ export class PcBridgeService extends EventEmitter implements BridgeToolHost, Pho
     this.emitState();
   }
 
+  private async syncPhoneSkills(client = this.supervisor.client): Promise<void> {
+    if (!client) return;
+    try {
+      const { skills } = await client.listSkills();
+      this.latestPhoneSkills = Array.isArray(skills) ? skills : [];
+      this.emit("skills-updated", this.latestPhoneSkills);
+    } catch {
+      // Older phone plugin without /bridge/v1/skills -> gracefully keep empty list.
+    }
+  }
+
   private async syncPhoneCapabilities(client = this.supervisor.client): Promise<void> {
     if (!client) return;
     try {
@@ -710,6 +756,8 @@ export class PcBridgeService extends EventEmitter implements BridgeToolHost, Pho
     } catch {
       // Keep existing tools on transient error.
     }
+
+    await this.syncPhoneSkills(client);
 
     try {
       const models = await client.listPhoneLlmModels();

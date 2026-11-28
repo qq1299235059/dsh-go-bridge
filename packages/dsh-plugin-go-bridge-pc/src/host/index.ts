@@ -31,6 +31,7 @@ export function apply(
 
 export * from "./pc-bridge-service.js";
 export * from "./phone-llm-adapter.js";
+export * from "./phone-skill-bridge.js";
 export * from "./preset-tools.js";
 export * from "./reliable-tool-bus.js";
 export * from "./web-routes.js";

@@ -3,6 +3,7 @@ import { PhoneAuthStore } from "./auth-store.js";
 import { PhoneBridgeServer } from "./bridge-server.js";
 import { installLoopbackProxyGuardHook } from "./dsh-cookie.js";
 import { registerDshGoNativeUi } from "./native-ui.js";
+import { PhoneSkillProxy } from "./skill-proxy.js";
 import { PhoneToolProxy } from "./tool-proxy.js";
 
 export const name = "dsh-plugin-go-bridge-phone";
@@ -44,6 +45,13 @@ export function apply(ctx, config = {}) {
     },
   });
 
+  const skillProxy = new PhoneSkillProxy(ctx, {
+    extraSkillRoots: opts.extraSkillRoots,
+    onSkillsChanged: (rev) => {
+      bridgeServer?.broadcastToAuthorized({ type: "skills_changed", rev });
+    },
+  });
+
   const proxyHook = opts.allowProxyFallback !== false ? installLoopbackProxyGuardHook(ctx) : null;
   if (proxyHook) {
     ctx.inject?.(["connection"], (connCtx) => {
@@ -68,6 +76,7 @@ export function apply(ctx, config = {}) {
     ctx,
     authStore,
     toolProxy,
+    skillProxy,
     proxyHook,
     bindHost,
     pluginVersion: PKG_VERSION,
@@ -80,8 +89,12 @@ export function apply(ctx, config = {}) {
 
   uiNotifier = registerDshGoNativeUi(ctx, { authStore, bridgeServer, toolProxy });
 
-  ctx.on?.("internal/plugin", () => toolProxy.bumpRevision());
+  ctx.on?.("internal/plugin", () => {
+    toolProxy.bumpRevision();
+    skillProxy.bumpRevision();
+  });
   ctx.on?.("internal/status", () => toolProxy.bumpRevision());
+  ctx.on?.("skills/change", () => skillProxy.bumpRevision());
 
   const startPromise = bridgeServer
     .start()

@@ -6,6 +6,8 @@ import {
   detectImageMimeAndSize,
   type BridgeStructuredError,
   type ControlMode,
+  type PhoneSkillResourceDoc,
+  type PhoneSkillSummary,
   type PhoneToolDefinition,
   type SupervisorState,
   type ToolScopeMode,
@@ -84,6 +86,8 @@ export interface BridgeToolHost {
   getToolScope(): ToolScopeMode;
   getControlMode(): ControlMode;
   getPhoneTools?: () => PhoneToolDefinition[];
+  getPhoneSkills?: () => PhoneSkillSummary[];
+  readPhoneSkillResource?: (skillName: string, relPath: string) => Promise<PhoneSkillResourceDoc>;
   waitUntilReady(timeoutMs?: number): Promise<unknown>;
   executePhoneTool(
     name: string,
@@ -783,7 +787,7 @@ export class ReliableToolBus {
       lines.push(
         `- 已同步 ${effectiveSynced.length} 个手机 dsh-Go 工具（前缀 \`${this.prefix}\`）：${sample}${effectiveSynced.length > 12 ? " 等" : ""}。截屏可使用 \`dshgo_screenshot\` 或 \`${this.prefix}mcp__phone__screen\`。`,
         `- 常用操作提示：打开 DSH Go 或系统应用可直接调用 \`${this.prefix}mcp__phone__open({ app: "DSH Go" })\`（无需先在 apps 列表中查到）；若 \`tap\` 返回界面文本未变化，请调用 \`dshgo_screenshot\` 核实是否有浮层/弹窗遮挡；仅 \`android_shell\` 需手机端开启 Shizuku 或自连 ADB。`,
-        `- 手机控制悬浮条自动管理：手机操控工具结束后会自动通知手机端 \`dsh-Go\` 关闭控制悬浮条，也可调用 \`dshgo_end_phone_control\` 立即关闭。`
+        `- 手机控制悬浮条自动管理：整轮对话结束时会自动通知手机端 \`dsh-Go\` 关闭控制悬浮条且保持当前目标应用在前台，也可调用 \`dshgo_end_phone_control\` 立即关闭。`
       );
     } else if (supState === "ready") {
       lines.push("- 手机已连接，正在同步手机端 dsh-Go 工具列表，可先调用 `dshgo_bridge_status` 或 `dshgo_screenshot`。");
@@ -792,6 +796,13 @@ export class ReliableToolBus {
     } else {
       lines.push("- 手机端尚未配对，请提示用户在右侧手机屏幕面板完成首次一键配对。");
     }
+
+    const phoneSkills = typeof this.host.getPhoneSkills === "function" ? this.host.getPhoneSkills() : [];
+    const skillNames = ["dsh-go-phone-control-guide", ...phoneSkills.map((s) => s.name).filter((n) => n !== "dsh-go-phone-control-guide")];
+    const skillSample = skillNames.slice(0, 10).map((n) => `\`${n}\``).join("、");
+    lines.push(
+      `- 专属指南与手机端 Skills（仅在 DSH Go 模式启用）：已挂载 ${skillNames.length} 项（${skillSample}${skillNames.length > 10 ? " 等" : ""}）。可通过 \`skill\` 工具查阅完整操作规范与手机端指南；若手机技能附带子文档（如 \`zh-04-phone-control.md\`），可调用 \`dshgo_read_phone_skill_doc({ skillName, path })\` 直接读取。`
+    );
 
     try {
       this.promptDisposer = this.systemPromptService.section({
@@ -856,6 +867,38 @@ export class ReliableToolBus {
             typeof args?.completion === "string" && args.completion.trim() ? args.completion.trim() : "other"
           )
         ),
+    });
+
+    reg({
+      name: "dshgo_read_phone_skill_doc",
+      description: "读取手机端 dsh-Go 某个已同步 Skill 目录下的附带参考文档（如 dsh-go-guide 的 zh-04-phone-control.md）。仅在 DSH Go 模式可用。",
+      parameters: {
+        type: "object",
+        properties: {
+          skillName: { type: "string", description: "手机端 Skill 名称，例如 dsh-go-guide" },
+          path: { type: "string", description: "该 Skill 目录内的相对文件路径，例如 zh-04-phone-control.md" },
+        },
+        required: ["skillName", "path"],
+      },
+      output: {
+        schema: { type: "object", additionalProperties: true },
+        render: (_a: unknown, v: unknown) => {
+          const val = v as { ok?: boolean; skillName?: string; path?: string; content?: string; error?: string } | null;
+          if (val?.ok && typeof val.content === "string") {
+            return [{ type: "text", text: `# ${val.skillName}/${val.path}\n\n${val.content}` }];
+          }
+          return [{ type: "text", text: JSON.stringify(v, null, 2) }];
+        },
+      },
+      isConcurrencySafe: () => true,
+      execute: async (args: { skillName: string; path: string }) => {
+        if (typeof this.host.readPhoneSkillResource !== "function") {
+          return sanitizeLosslessJson({ ok: false, error: "当前宿主不支持读取手机端 Skill 文档" });
+        }
+        await this.host.waitUntilReady(this.waitReadyTimeoutMs);
+        const doc = await this.host.readPhoneSkillResource(String(args.skillName || "").trim(), String(args.path || "").trim());
+        return sanitizeLosslessJson(doc);
+      },
     });
 
     reg({

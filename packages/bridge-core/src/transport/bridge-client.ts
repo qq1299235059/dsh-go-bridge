@@ -9,6 +9,9 @@ import type {
   PhoneHealth,
   PhoneLlmModelInfo,
   PhoneLlmStreamChunk,
+  PhoneSkillDocument,
+  PhoneSkillResourceDoc,
+  PhoneSkillSummary,
   PhoneToolDefinition,
   PhoneToolExecuteResult,
 } from "../types.js";
@@ -62,7 +65,7 @@ export interface PairResponse {
 }
 
 export interface BridgeEventMessage {
-  type: "hello" | "tools_changed" | "token_revoked" | "handoff_requested" | "selfcheck_updated" | "pong";
+  type: "hello" | "tools_changed" | "skills_changed" | "token_revoked" | "handoff_requested" | "selfcheck_updated" | "pong";
   [key: string]: unknown;
 }
 
@@ -163,6 +166,49 @@ export class BridgeClient extends EventEmitter {
     );
   }
 
+  async listSkills(): Promise<{ rev: string; skills: PhoneSkillSummary[] }> {
+    return this.requestWithRetry(
+      () => this.requestJson<{ rev: string; skills: PhoneSkillSummary[] }>("GET", "/bridge/v1/skills", { auth: true, timeoutMs: 10_000 }),
+      true
+    );
+  }
+
+  async getSkill(name: string): Promise<PhoneSkillDocument | null> {
+    try {
+      const res = await this.requestWithRetry(
+        () =>
+          this.requestJson<{ ok?: boolean; skill?: PhoneSkillDocument } & Partial<PhoneSkillDocument>>(
+            "GET",
+            `/bridge/v1/skills/${encodeURIComponent(name)}`,
+            { auth: true, timeoutMs: 12_000 }
+          ),
+        true
+      );
+      if (res && typeof res.skill === "object" && res.skill && typeof res.skill.content === "string") {
+        return res.skill;
+      }
+      if (res && typeof res.name === "string" && typeof res.content === "string") {
+        return res as PhoneSkillDocument;
+      }
+      return null;
+    } catch (err) {
+      if (err instanceof BridgeHttpError && err.status === 404) return null;
+      throw err;
+    }
+  }
+
+  async readSkillResource(skillName: string, relPath: string): Promise<PhoneSkillResourceDoc> {
+    return this.requestWithRetry(
+      () =>
+        this.requestJson<PhoneSkillResourceDoc>(
+          "GET",
+          `/bridge/v1/skills/${encodeURIComponent(skillName)}/resource?path=${encodeURIComponent(relPath)}`,
+          { auth: true, timeoutMs: 12_000 }
+        ),
+      true
+    );
+  }
+
   async executeTool(
     name: string,
     args: Record<string, unknown>,
@@ -191,7 +237,7 @@ export class BridgeClient extends EventEmitter {
   async endPhoneRun(options: { sessionId?: string; runId?: string; completion?: string } = {}): Promise<{ ok: boolean }> {
     return this.requestJson<{ ok: boolean }>("POST", "/bridge/v1/phone-run-end", {
       body: {
-        completion: options.completion ?? "completed",
+        completion: options.completion ?? "other",
         ...(options.sessionId ? { sessionId: options.sessionId } : {}),
         ...(options.runId ? { runId: options.runId } : {}),
       },
@@ -396,6 +442,8 @@ export class BridgeClient extends EventEmitter {
           ws.close();
         } else if (msg.type === "tools_changed") {
           this.emit("tools-changed", msg);
+        } else if (msg.type === "skills_changed") {
+          this.emit("skills-changed", msg);
         } else if (msg.type === "handoff_requested") {
           this.emit("handoff", msg);
         }

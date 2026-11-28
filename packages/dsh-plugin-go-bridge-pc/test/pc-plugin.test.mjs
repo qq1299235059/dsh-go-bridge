@@ -550,3 +550,125 @@ test("Regressions (P0 missing jar diagnostics, P1 lossless JSON status, P3 live 
     handle.dispose();
   }
 });
+
+test("Scoped phone skills & companion docs: mounted strictly inside preset-dsh-go scope with builtin guide and phone skill doc reader", async () => {
+  const registeredProviders = [];
+  const scopedTools = new Map();
+  let invalidatedCount = 0;
+
+  const mockSkillsSvc = {
+    registerProvider(create) {
+      const provider = create({
+        signal: new AbortController().signal,
+        invalidate: () => {
+          invalidatedCount += 1;
+        },
+      });
+      registeredProviders.push(provider);
+      return () => {
+        const idx = registeredProviders.indexOf(provider);
+        if (idx >= 0) registeredProviders.splice(idx, 1);
+      };
+    },
+  };
+
+  let authorized = true;
+  const mockHost = Object.assign(new EventEmitter(), {
+    isAuthorized: () => authorized,
+    getSupervisorState: () => (authorized ? "ready" : "unpaired"),
+    getPhoneTools: () => [],
+    getPhoneSkills: () => [
+      {
+        name: "dsh-go-guide",
+        description: "DSH Go 官方使用指南",
+        whenToUse: "查阅 DSH Go 功能与设置时使用",
+        invocation: { modelInvocable: true, userInvocable: true },
+        resourceFiles: ["zh-04-phone-control.md"],
+      },
+      {
+        name: "phone-send-message",
+        description: "在手机发送消息的常用步骤",
+        invocation: { modelInvocable: true, userInvocable: true },
+      },
+    ],
+    getPhoneSkillDocument: async (name) =>
+      name === "dsh-go-guide"
+        ? {
+            name: "dsh-go-guide",
+            description: "DSH Go 官方使用指南",
+            content: "指南总览内容",
+            resourceFiles: ["zh-04-phone-control.md"],
+          }
+        : null,
+    readPhoneSkillResource: async (skillName, relPath) => ({
+      ok: true,
+      skillName,
+      path: relPath,
+      content: "# 手机操控说明\n这是来自手机端 dsh-Go 的参考文档。",
+      truncated: false,
+    }),
+    getToolOptions: () => ({ prefix: "dshgo__" }),
+    getStateSummary: () => ({ state: "ready", deviceName: "vivo V2338A" }),
+    getToolScope: () => "phone-only",
+    getControlMode: () => "view-only",
+    waitUntilReady: async () => ({}),
+    executePhoneTool: async () => ({ ok: true }),
+    capturePhoneScreenshot: async () => ({ base64Png: VALID_PNG_BASE64, width: 1, height: 1, displayId: 0 }),
+    runAdbAction: async () => ({ ok: true }),
+  });
+
+  const ctx = {
+    get: (k) => {
+      if (k === "tools") return { register: (d) => (scopedTools.set(d.name, d), () => scopedTools.delete(d.name)) };
+      if (k === "skills") return mockSkillsSvc;
+      return undefined;
+    },
+  };
+
+  const handle = mountPresetToolsForController(ctx, mockHost);
+  try {
+    await handle.syncNow();
+    assert.equal(registeredProviders.length, 1);
+    const provider = registeredProviders[0];
+    assert.equal(provider.name, "dsh-go-phone-bridge");
+
+    const list = await provider.list();
+    assert.deepEqual(
+      list.map((s) => s.name),
+      ["dsh-go-phone-control-guide", "dsh-go-guide", "phone-send-message"]
+    );
+
+    const builtinDef = await provider.get(list[0]);
+    assert.ok(builtinDef.content.includes("dshgo__mcp__phone__*"));
+    assert.ok(builtinDef.content.includes("dshgo_read_phone_skill_doc"));
+
+    const phoneGuideDef = await provider.get(list[1]);
+    assert.ok(phoneGuideDef.content.includes("指南总览内容"));
+    assert.ok(phoneGuideDef.content.includes("zh-04-phone-control.md"));
+    assert.ok(phoneGuideDef.content.includes("dshgo_read_phone_skill_doc"));
+
+    // Companion doc reader tool returns strict lossless JSON & renders markdown text
+    const docTool = scopedTools.get("dshgo_read_phone_skill_doc");
+    assert.ok(docTool);
+    const docOut = await docTool.execute({ skillName: "dsh-go-guide", path: "zh-04-phone-control.md" });
+    assert.deepEqual(docOut, JSON.parse(JSON.stringify(docOut)));
+    assert.equal(docOut.ok, true);
+    const rendered = docTool.output.render({}, docOut);
+    assert.ok(rendered[0].text.includes("这是来自手机端 dsh-Go 的参考文档"));
+
+    // Skills update triggers provider cache invalidation
+    mockHost.emit("skills-updated", []);
+    assert.ok(invalidatedCount >= 1);
+
+    // When unpaired/unauthorized, only builtin guide remains advertised in DSH Go mode
+    authorized = false;
+    const unpairedList = await provider.list();
+    assert.deepEqual(
+      unpairedList.map((s) => s.name),
+      ["dsh-go-phone-control-guide"]
+    );
+  } finally {
+    handle.dispose();
+  }
+  assert.equal(registeredProviders.length, 0, "Provider must unregister cleanly on preset dispose");
+});
