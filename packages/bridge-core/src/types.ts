@@ -10,19 +10,36 @@ export type ToolScopeMode = "phone-only" | "collaborate";
 
 export type ScreenTransportKind = "shizuku-h264" | "shizuku-snapshot" | "adb-scrcpy" | "adb-snapshot";
 
+export interface PhoneLlmReasoningEffort {
+  id: string;
+  name: string;
+  description?: string;
+}
+
 export interface PhoneLlmModelInfo {
   id: string;
   name: string;
   provider?: string;
+  modelId?: string;
   description?: string;
   inputModalities?: string[];
+  contextWindow?: number;
+  defaultMaxTokens?: number;
+  reasoning?: {
+    efforts: PhoneLlmReasoningEffort[];
+    defaultEffort?: string;
+  };
 }
 
 export type PhoneLlmStreamChunk =
-  | { type: "text-delta"; text: string }
-  | { type: "reasoning-delta"; text: string }
-  | { type: "finish"; reason?: string }
-  | { type: "error"; message: string };
+  | { type: "block-start"; index: number; blockType: "text" | "reasoning" | "tool-call" }
+  | { type: "text-delta"; index?: number; text: string }
+  | { type: "reasoning-delta"; index?: number; text: string }
+  | { type: "tool-call-delta"; index?: number; id: string; name?: string; argumentsDelta: string }
+  | { type: "block-end"; index: number; block: Record<string, unknown> }
+  | { type: "usage"; usage: Record<string, unknown> }
+  | { type: "finish"; reason?: string | Record<string, unknown> }
+  | { type: "error"; message: string; code?: string };
 
 export interface AdbDeviceInfo {
   serial: string;

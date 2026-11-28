@@ -746,9 +746,12 @@ export class PcBridgeController extends EventEmitter implements BridgeToolHost, 
   }
 
   streamPhoneLlm(req: {
+    provider?: string;
     model?: string;
-    messages: Array<{ role: string; content: unknown }>;
+    messages: Array<Record<string, unknown>>;
     system?: string;
+    tools?: Array<Record<string, unknown>>;
+    reasoningEffort?: string;
     maxTokens?: number;
     temperature?: number;
     signal?: AbortSignal;
@@ -756,7 +759,12 @@ export class PcBridgeController extends EventEmitter implements BridgeToolHost, 
     if (!this.phoneClient || this.phase !== "authorized") {
       throw new Error("未连接到已授权的手机 dsh-Go");
     }
-    return this.phoneClient.streamPhoneLlm(req);
+    const matched = req.model ? this.phoneLlmModels.find((m) => m.id === req.model) : undefined;
+    return this.phoneClient.streamPhoneLlm({
+      ...req,
+      ...(matched?.provider && matched.provider !== "dsh-go-phone" && !req.provider ? { provider: matched.provider } : {}),
+      ...(matched?.modelId ? { model: matched.modelId } : {}),
+    });
   }
 
   async capturePhoneScreenshot(displayId?: number) {

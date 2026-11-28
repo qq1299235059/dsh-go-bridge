@@ -144,6 +144,21 @@ test("PhoneLlmAdapter: providerInfo, conditional listModels, BlockAssembler chun
 
     const prepared = await adapter.prepareCall("dsh-go-phone", "deepseek-chat");
     assert.equal(prepared.model.id, "deepseek-chat");
+    // Must always provide a positive contextWindow > compaction-basic's 65536 headroom
+    assert.equal(prepared.model.context.contextWindow, 131072);
+
+    // Explicit contextWindow & defaultMaxTokens from phone are forwarded verbatim
+    models = [
+      {
+        id: "deepseek-v4.1-flash",
+        name: "DeepSeek V4.1 Flash",
+        contextWindow: 200000,
+        defaultMaxTokens: 16384,
+      },
+    ];
+    const resolvedV4 = await adapter.resolveModel("dsh-go-phone", "deepseek-v4.1-flash");
+    assert.deepEqual(resolvedV4.context, { contextWindow: 200000 });
+    assert.equal(resolvedV4.defaultMaxTokens, 16384);
 
     const chunks = [];
     for await (const c of prepared.stream({
@@ -167,6 +182,34 @@ test("PhoneLlmAdapter: providerInfo, conditional listModels, BlockAssembler chun
       { type: "block-end", index: 1, block: { type: "text", text: "你好，手机！" } },
       { type: "finish", reason: { kind: "stop" } },
     ]);
+
+    // Tool-call streaming + canonical array message preservation
+    let capturedReq = null;
+    const toolAdapter = new PhoneLlmAdapter({
+      isAuthorized: () => true,
+      getPhoneLlmModels: () => models,
+      on: () => {},
+      off: () => {},
+      async *streamPhoneLlm(req) {
+        capturedReq = req;
+        yield { type: "block-start", index: 0, blockType: "tool-call" };
+        yield { type: "tool-call-delta", index: 0, id: "call_1", name: "dshgo__mcp__phone__screen", argumentsDelta: '{"detail":true}' };
+        yield { type: "block-end", index: 0, block: { type: "tool-call", id: "call_1", name: "dshgo__mcp__phone__screen", arguments: '{"detail":true}' } };
+        yield { type: "finish", reason: { kind: "tool-calls" } };
+      },
+    });
+    const toolChunks = [];
+    for await (const c of toolAdapter.stream({
+      provider: "dsh-go-phone",
+      model: "deepseek-v4.1-flash",
+      messages: [{ role: "user", content: [{ type: "text", text: "看下手机屏幕" }] }],
+      tools: [{ name: "dshgo__mcp__phone__screen", description: "screen", parameters: { type: "object", properties: {} } }],
+    })) {
+      toolChunks.push(c);
+    }
+    assert.ok(Array.isArray(capturedReq.messages[0].content), "messages[].content must remain canonical block arrays");
+    assert.equal(capturedReq.tools.length, 1);
+    assert.equal(toolChunks.at(-1)?.reason?.kind, "tool-calls");
 
     // Error propagation -> terminal error finish chunk
     const errAdapter = new PhoneLlmAdapter({

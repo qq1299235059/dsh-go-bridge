@@ -351,9 +351,12 @@ export class PhoneBridgeClient extends EventEmitter {
   }
 
   async *streamPhoneLlm(req: {
+    provider?: string;
     model?: string;
-    messages: Array<{ role: string; content: unknown }>;
+    messages: Array<Record<string, unknown>>;
     system?: string;
+    tools?: Array<Record<string, unknown>>;
+    reasoningEffort?: string;
     maxTokens?: number;
     temperature?: number;
     signal?: AbortSignal;
@@ -368,8 +371,11 @@ export class PhoneBridgeClient extends EventEmitter {
 
     const bodyObj: Record<string, unknown> = {
       messages: req.messages,
+      ...(req.provider !== undefined ? { provider: req.provider } : {}),
       ...(req.model !== undefined ? { model: req.model } : {}),
       ...(req.system !== undefined ? { system: req.system } : {}),
+      ...(req.tools !== undefined ? { tools: req.tools } : {}),
+      ...(req.reasoningEffort !== undefined ? { reasoningEffort: req.reasoningEffort } : {}),
       ...(req.maxTokens !== undefined ? { maxTokens: req.maxTokens } : {}),
       ...(req.temperature !== undefined ? { temperature: req.temperature } : {}),
     };

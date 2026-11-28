@@ -919,6 +919,7 @@ export class PhoneBridgeServer {
   async listPhoneLlmModels() {
     const models = [];
     const seenIds = new Set();
+    let firstMeta = null;
     try {
       const llm = this.ctx?.get?.("llm");
       if (llm && typeof llm.listProviders === "function") {
@@ -938,14 +939,51 @@ export class PhoneBridgeServer {
               if (!m || typeof m.id !== "string") continue;
               const entryId = seenIds.has(m.id) ? `${p.id}/${m.id}` : m.id;
               seenIds.add(entryId);
-              models.push({
+              let resolved = null;
+              if (typeof llm.resolveModelInfo === "function") {
+                try {
+                  resolved = await Promise.resolve(llm.resolveModelInfo(p.id, m.id));
+                } catch {
+                  resolved = null;
+                }
+              }
+              const contextWindow =
+                Number.isInteger(resolved?.context?.contextWindow) && resolved.context.contextWindow > 0
+                  ? resolved.context.contextWindow
+                  : Number.isInteger(m?.context?.contextWindow) && m.context.contextWindow > 0
+                    ? m.context.contextWindow
+                    : Number.isInteger(m?.contextWindow) && m.contextWindow > 0
+                      ? m.contextWindow
+                      : 131072;
+              const defaultMaxTokens =
+                Number.isSafeInteger(resolved?.defaultMaxTokens) && resolved.defaultMaxTokens > 0
+                  ? resolved.defaultMaxTokens
+                  : Number.isSafeInteger(m?.defaultMaxTokens) && m.defaultMaxTokens > 0
+                    ? m.defaultMaxTokens
+                    : undefined;
+              const inputModalities = Array.isArray(resolved?.inputModalities)
+                ? resolved.inputModalities
+                : Array.isArray(m.inputModalities)
+                  ? m.inputModalities
+                  : undefined;
+              const reasoning =
+                resolved?.reasoning && Array.isArray(resolved.reasoning.efforts) && resolved.reasoning.efforts.length > 0
+                  ? resolved.reasoning
+                  : undefined;
+
+              const entry = {
                 id: entryId,
-                name: m.name || m.id,
+                name: resolved?.name || m.name || m.id,
                 provider: p.id,
                 modelId: m.id,
-                ...(m.description ? { description: m.description } : {}),
-                ...(m.inputModalities ? { inputModalities: m.inputModalities } : {}),
-              });
+                contextWindow,
+                ...(defaultMaxTokens !== undefined ? { defaultMaxTokens } : {}),
+                ...(resolved?.description || m.description ? { description: resolved?.description || m.description } : {}),
+                ...(inputModalities ? { inputModalities } : {}),
+                ...(reasoning ? { reasoning } : {}),
+              };
+              if (!firstMeta) firstMeta = entry;
+              models.push(entry);
             }
           }
         }
@@ -955,7 +993,13 @@ export class PhoneBridgeServer {
     }
 
     if (!seenIds.has("phone-default")) {
-      models.push({ id: "phone-default", name: "手机 dsh-Go 默认" });
+      models.push({
+        id: "phone-default",
+        name: "手机 dsh-Go 默认",
+        contextWindow: firstMeta?.contextWindow ?? 131072,
+        ...(firstMeta?.defaultMaxTokens !== undefined ? { defaultMaxTokens: firstMeta.defaultMaxTokens } : {}),
+        ...(firstMeta?.inputModalities ? { inputModalities: firstMeta.inputModalities } : {}),
+      });
     }
     return models;
   }
@@ -1024,48 +1068,63 @@ export class PhoneBridgeServer {
       if (llm && typeof llm.stream === "function") {
         const target = await this.resolveLlmTarget(llm, body.model, body.provider);
         if (target) {
-          const messages = Array.isArray(body.messages)
-            ? body.messages
-            : [{ role: "user", content: [{ type: "text", text: String(body.prompt || "") }] }];
+          const messages = normalizeCanonicalMessages(body);
           let sawFinish = false;
           for await (const chunk of llm.stream({
             provider: target.provider,
             model: target.model,
             messages,
-            ...(body.system !== undefined ? { system: body.system } : {}),
             ...(body.maxTokens !== undefined ? { maxTokens: body.maxTokens } : {}),
             ...(body.temperature !== undefined ? { temperature: body.temperature } : {}),
+            ...(body.reasoningEffort !== undefined ? { reasoningEffort: body.reasoningEffort } : {}),
             ...(Array.isArray(body.tools) ? { tools: body.tools } : {}),
             signal: abortCtrl.signal,
           })) {
             if (!chunk || typeof chunk !== "object") continue;
-            if (chunk.type === "text-delta") {
-              writeLine({ type: "text-delta", text: chunk.text || "" });
+            if (chunk.type === "block-start") {
+              writeLine({ type: "block-start", index: chunk.index, blockType: chunk.blockType });
+            } else if (chunk.type === "text-delta") {
+              writeLine({
+                type: "text-delta",
+                ...(typeof chunk.index === "number" ? { index: chunk.index } : {}),
+                text: chunk.text || "",
+              });
             } else if (chunk.type === "reasoning-delta") {
-              writeLine({ type: "reasoning-delta", text: chunk.text || "" });
+              writeLine({
+                type: "reasoning-delta",
+                ...(typeof chunk.index === "number" ? { index: chunk.index } : {}),
+                text: chunk.text || "",
+              });
             } else if (chunk.type === "tool-call-delta") {
               writeLine({
                 type: "tool-call-delta",
+                ...(typeof chunk.index === "number" ? { index: chunk.index } : {}),
                 id: chunk.id,
-                name: chunk.name,
+                ...(chunk.name !== undefined ? { name: chunk.name } : {}),
                 argumentsDelta: chunk.argumentsDelta || "",
               });
+            } else if (chunk.type === "block-end") {
+              writeLine({ type: "block-end", index: chunk.index, block: chunk.block });
             } else if (chunk.type === "usage") {
               writeLine({ type: "usage", usage: chunk.usage });
             } else if (chunk.type === "finish") {
-              const reason = typeof chunk.reason === "string" ? chunk.reason : chunk.reason?.kind || "stop";
-              if (reason === "error") {
+              const reasonObj =
+                typeof chunk.reason === "object" && chunk.reason !== null
+                  ? chunk.reason
+                  : { kind: typeof chunk.reason === "string" ? chunk.reason : "stop" };
+              if (reasonObj.kind === "error") {
                 writeLine({
                   type: "error",
-                  message: chunk.reason?.failure?.message || "LLM stream error",
+                  code: reasonObj.failure?.code || "PHONE_LLM_ERROR",
+                  message: reasonObj.failure?.message || "LLM stream error",
                 });
               } else {
-                writeLine({ type: "finish", reason });
+                writeLine({ type: "finish", reason: reasonObj });
               }
               sawFinish = true;
             }
           }
-          if (!sawFinish) writeLine({ type: "finish", reason: "stop" });
+          if (!sawFinish) writeLine({ type: "finish", reason: { kind: "stop" } });
           finishRes();
           return;
         }
@@ -1082,7 +1141,7 @@ export class PhoneBridgeServer {
       if (respText) {
         writeLine({ type: "text-delta", text: respText });
       }
-      writeLine({ type: "finish", reason: "stop" });
+      writeLine({ type: "finish", reason: { kind: "stop" } });
       finishRes();
     } catch (err) {
       writeLine({
@@ -1092,6 +1151,65 @@ export class PhoneBridgeServer {
       finishRes();
     }
   }
+}
+
+function normalizeMessageContentBlocks(content) {
+  if (Array.isArray(content)) {
+    return content
+      .map((block) => {
+        if (typeof block === "string") return { type: "text", text: block };
+        if (block && typeof block === "object") return block;
+        return null;
+      })
+      .filter(Boolean);
+  }
+  if (typeof content === "string") {
+    return content.length === 0 ? [] : [{ type: "text", text: content }];
+  }
+  if (content === undefined || content === null) return [];
+  return [{ type: "text", text: String(content) }];
+}
+
+function normalizeCanonicalMessages(body) {
+  const raw = Array.isArray(body?.messages)
+    ? body.messages
+    : [{ role: "user", content: [{ type: "text", text: String(body?.prompt || "") }] }];
+
+  const out = [];
+  let hasSystem = false;
+  for (let i = 0; i < raw.length; i++) {
+    const m = raw[i];
+    if (!m || typeof m !== "object") continue;
+    const role = typeof m.role === "string" ? m.role : "user";
+    if (role === "system") hasSystem = true;
+    const normalized = {
+      ...m,
+      id: typeof m.id === "string" && m.id ? m.id : `bridge_msg_${i}`,
+      role,
+      content: normalizeMessageContentBlocks(m.content),
+    };
+    if (!normalized.source) {
+      normalized.source =
+        role === "system"
+          ? { kind: "system-prompt" }
+          : role === "tool"
+            ? { kind: "tool", callId: normalized.toolCallId || `call_${i}` }
+            : role === "assistant"
+              ? { kind: "model", provider: body.provider || "dsh-go-phone", model: body.model || "phone-default" }
+              : { kind: "user" };
+    }
+    out.push(normalized);
+  }
+
+  if (!hasSystem && typeof body?.system === "string" && body.system.trim()) {
+    out.unshift({
+      id: "bridge_sys_0",
+      role: "system",
+      content: [{ type: "text", text: body.system }],
+      source: { kind: "system-prompt" },
+    });
+  }
+  return out;
 }
 
 function extractPromptFromBody(body) {

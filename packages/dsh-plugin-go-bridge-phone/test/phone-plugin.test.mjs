@@ -567,8 +567,12 @@ test("phone plugin: 0.0.0.0 strict Bearer auth, pairing, LLM routes, screen rout
       remoteAddress: "192.168.1.50",
     });
     assert.equal(modelsRes.status, 200);
-    assert.ok(modelsRes.data.models.some((m) => m.id === "deepseek-chat"));
-    assert.ok(modelsRes.data.models.some((m) => m.id === "phone-default"));
+    const chatModel = modelsRes.data.models.find((m) => m.id === "deepseek-chat");
+    assert.ok(chatModel);
+    assert.equal(chatModel.contextWindow, 131072);
+    const defaultModel = modelsRes.data.models.find((m) => m.id === "phone-default");
+    assert.ok(defaultModel);
+    assert.equal(defaultModel.contextWindow, 131072);
 
     const streamRes = await dispatchInProcessHttp(bs, "POST", "/bridge/v1/llm/stream", {
       headers: authHeaders,
@@ -583,9 +587,9 @@ test("phone plugin: 0.0.0.0 strict Bearer auth, pairing, LLM routes, screen rout
       .split("\n")
       .map((l) => JSON.parse(l));
     assert.deepEqual(ndjsonLines, [
-      { type: "reasoning-delta", text: "Thinking for deepseek-chat" },
-      { type: "text-delta", text: "Hello from phone LLM" },
-      { type: "finish", reason: "stop" },
+      { type: "reasoning-delta", index: 0, text: "Thinking for deepseek-chat" },
+      { type: "text-delta", index: 1, text: "Hello from phone LLM" },
+      { type: "finish", reason: { kind: "stop" } },
     ]);
 
     // 7. Screen snapshot & control HTTP routes (force L3 no-rish on streamer)
