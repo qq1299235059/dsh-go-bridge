@@ -181,7 +181,13 @@ export class PcBridgeController extends EventEmitter implements BridgeToolHost, 
     const pkgRoot = existsSync(join(import.meta.dirname, "..", "package.json"))
       ? resolve(import.meta.dirname, "..")
       : resolve(import.meta.dirname, "../..");
-    this.scrcpyServerPath = config.scrcpyServerPath ?? join(pkgRoot, "resources", "scrcpy", "scrcpy-server.jar");
+    const candidates = [
+      config.scrcpyServerPath,
+      join(pkgRoot, "resources", "scrcpy", "scrcpy-server.jar"),
+      resolve(import.meta.dirname, "..", "resources", "scrcpy", "scrcpy-server.jar"),
+      resolve(import.meta.dirname, "..", "..", "resources", "scrcpy", "scrcpy-server.jar"),
+    ].filter((p): p is string => Boolean(p));
+    this.scrcpyServerPath = candidates.find((p) => existsSync(p)) ?? candidates[0];
 
     this.adb = new AdbManager({ adbPath: config.adbPath });
     this.vault = new TokenVault({ filePath: config.vaultPath });
@@ -948,16 +954,38 @@ export class PcBridgeController extends EventEmitter implements BridgeToolHost, 
     this.emit("llm-updated", this.phoneLlmModels);
   }
 
+  private findMatchingAdbSerial(host?: string): string | undefined {
+    if (!existsSync(this.scrcpyServerPath)) return undefined;
+    const cached = this.adb.getCachedDevices();
+    if (cached.length === 0) {
+      void this.adb.listDevices(false).catch(() => {});
+    }
+    const online = cached.filter((d) => d.state === "device");
+    if (online.length === 0) return undefined;
+
+    if (host) {
+      const exact = online.find((d) => d.wlanIp === host || d.serial.startsWith(`${host}:`));
+      if (exact) return exact.serial;
+
+      const lanIps = this.health?.selfCheck?.lanIps ?? [];
+      if (online.length === 1 && lanIps.includes(host)) {
+        return online[0].serial;
+      }
+    }
+    return undefined;
+  }
+
   private async startScreenForSession(target: { serial?: string; host?: string; bridgePort?: number }): Promise<void> {
-    if (target.serial && this.screenSession && this.screenSession.serial === target.serial) return;
+    const resolvedSerial = target.serial ?? this.findMatchingAdbSerial(target.host);
+    if (resolvedSerial && this.screenSession && this.screenSession.serial === resolvedSerial) return;
     if (this.screenSession) {
       await this.screenSession.stop();
       this.screenSession = null;
     }
 
-    if (target.serial) {
+    if (resolvedSerial) {
       try {
-        this.displays = await this.adb.listDisplays(target.serial);
+        this.displays = await this.adb.listDisplays(resolvedSerial);
       } catch {
         this.displays = [];
       }
@@ -975,9 +1003,9 @@ export class PcBridgeController extends EventEmitter implements BridgeToolHost, 
     }
 
     const session = new ScreenStreamSession({
-      ...(target.serial ? { adbManager: this.adb, serial: target.serial } : {}),
+      ...(resolvedSerial ? { adbManager: this.adb, serial: resolvedSerial } : {}),
       ...(this.phoneClient ? { phoneClient: this.phoneClient } : {}),
-      preferShizuku: !target.serial,
+      preferShizuku: !resolvedSerial,
       shizukuStreamReady: this.health?.selfCheck?.shizukuStreamReady,
       scrcpyServerPath: this.scrcpyServerPath,
       displayId: this.activeDisplayId,
@@ -985,8 +1013,8 @@ export class PcBridgeController extends EventEmitter implements BridgeToolHost, 
       initialQualityMode: this.qualityMode,
     });
 
-    if (target.serial) {
-      const dev = this.adb.getCachedDevices().find((d) => d.serial === target.serial);
+    if (resolvedSerial) {
+      const dev = this.adb.getCachedDevices().find((d) => d.serial === resolvedSerial);
       if (dev) session.adaptive.hintTransport(dev.transport);
     }
 

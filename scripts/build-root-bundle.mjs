@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { copyFileSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 
 const root = resolve(import.meta.dirname, "..");
@@ -28,6 +28,13 @@ function runEsbuild(args, cwd) {
 // 1. Copy compiled PC host & preset-tools bundles into root lib/
 copyFileSync(join(pcPkgDir, "lib", "index.js"), join(rootLibDir, "pc-host.js"));
 copyFileSync(join(pcPkgDir, "lib", "preset-tools.js"), join(rootLibDir, "preset-tools.js"));
+
+const pcScrcpyJar = join(pcPkgDir, "resources", "scrcpy", "scrcpy-server.jar");
+const rootScrcpyDir = join(root, "resources", "scrcpy");
+if (existsSync(pcScrcpyJar)) {
+  mkdirSync(rootScrcpyDir, { recursive: true });
+  copyFileSync(pcScrcpyJar, join(rootScrcpyDir, "scrcpy-server.jar"));
+}
 
 // 2. Bundle phone host (zero external deps) into root lib/phone-host.js
 runEsbuild(

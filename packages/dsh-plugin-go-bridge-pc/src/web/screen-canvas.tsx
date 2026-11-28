@@ -63,7 +63,7 @@ function formatTransportPill(
   if (activeTransport === "shizuku-h264") {
     base = `Shizuku H.264 ${fps}fps`;
   } else if (activeTransport === "adb-scrcpy") {
-    base = `USB H.264 ${fps}fps`;
+    base = `Scrcpy H.264 ${fps}fps`;
   } else if (activeTransport === "shizuku-snapshot") {
     base = "Shizuku 静帧";
   } else if (activeTransport === "phone-tool-snapshot") {

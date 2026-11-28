@@ -451,3 +451,77 @@ test("PhoneBridgeClient exposes host/port and guards missing token in-process", 
   assert.equal(revoked, true);
   assert.equal(closed, true);
 });
+
+test("ScreenStreamSession prefers adb-scrcpy for wireless ADB when shizukuStreamReady is false, and falls back when jar is missing", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "dsh-scrcpy-test-"));
+  try {
+    const jarPath = join(dir, "scrcpy-server.jar");
+    writeFileSync(jarPath, "mock-jar", "utf8");
+
+    class MockStreamHandle extends EventEmitter {
+      setQuality() {}
+      setDisplay() {}
+      close() {}
+    }
+
+    let phoneStreamOpenCount = 0;
+    const mockPhoneClient = {
+      host: "192.168.1.50",
+      port: 3089,
+      openScreenStream() {
+        phoneStreamOpenCount++;
+        return new MockStreamHandle();
+      },
+    };
+
+    let adbClientCreateCount = 0;
+    const mockAdbManager = {
+      async createAdbClient() {
+        adbClientCreateCount++;
+        throw new Error("mock-adb-scrcpy-attempted");
+      },
+    };
+
+    const wirelessSession = new ScreenStreamSession({
+      adbManager: mockAdbManager,
+      serial: "192.168.1.50:5555",
+      phoneClient: mockPhoneClient,
+      preferShizuku: true,
+      shizukuStreamReady: false,
+      scrcpyServerPath: jarPath,
+    });
+
+    const wirelessTransports = [];
+    wirelessSession.on("transport-change", (t) => wirelessTransports.push(t));
+    await wirelessSession.start();
+
+    assert.equal(adbClientCreateCount, 1);
+    assert.equal(wirelessTransports[0], "adb-scrcpy");
+    assert.equal(phoneStreamOpenCount, 1);
+    await wirelessSession.stop();
+
+    // When scrcpy-server.jar is missing, skip adb-scrcpy and fall back smoothly to phoneClient
+    adbClientCreateCount = 0;
+    phoneStreamOpenCount = 0;
+    const missingJarSession = new ScreenStreamSession({
+      adbManager: mockAdbManager,
+      serial: "192.168.1.50:5555",
+      phoneClient: mockPhoneClient,
+      preferShizuku: true,
+      shizukuStreamReady: false,
+      scrcpyServerPath: join(dir, "missing-scrcpy-server.jar"),
+    });
+
+    const fallbackTransports = [];
+    missingJarSession.on("transport-change", (t) => fallbackTransports.push(t));
+    await missingJarSession.start();
+
+    assert.equal(adbClientCreateCount, 0);
+    assert.equal(fallbackTransports.includes("adb-scrcpy"), false);
+    assert.equal(phoneStreamOpenCount, 1);
+    assert.equal(missingJarSession.activeTransport, "phone-tool-snapshot");
+    await missingJarSession.stop();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

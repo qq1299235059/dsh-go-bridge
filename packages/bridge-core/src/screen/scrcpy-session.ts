@@ -12,7 +12,7 @@ import {
   ScrcpyPointerId,
 } from "@yume-chan/scrcpy";
 import { ReadableStream } from "@yume-chan/stream-extra";
-import { classifyTransport, type AdbManager } from "../adb/adb-manager.js";
+import type { AdbManager } from "../adb/adb-manager.js";
 import type {
   PhoneBridgeClient,
   PhoneScreenStreamHandle,
@@ -90,7 +90,7 @@ export class ScreenStreamSession extends EventEmitter {
     this.adaptive.on("change", (state: AdaptiveStreamState) => {
       this.emit("quality-change", state);
       if (!this.running || this.suppressAdaptiveRestart) return;
-      if (this.phoneScreenStream && !this.shouldPreferUsbScrcpy(state)) {
+      if (this.phoneScreenStream && !this.shouldPreferAdbScrcpy(state)) {
         this.phoneScreenStream.setQuality(state.activePreset);
         return;
       }
@@ -119,12 +119,14 @@ export class ScreenStreamSession extends EventEmitter {
     this.emit("transport-change", next);
   }
 
-  private shouldPreferUsbScrcpy(state: AdaptiveStreamState): boolean {
-    if (this.preferShizuku) return false;
+  private shouldPreferAdbScrcpy(state: AdaptiveStreamState): boolean {
     if (!this.adbManager || !this.serial) return false;
-    if (this.serial.startsWith("direct:") || classifyTransport(this.serial) !== "usb") return false;
+    if (this.serial.startsWith("direct:")) return false;
     const hasServer = Boolean(this.scrcpyServerPath && existsSync(this.scrcpyServerPath));
-    return state.profile.transport === "scrcpy" && hasServer;
+    if (!hasServer || state.profile.transport !== "scrcpy") return false;
+    // 若手机端 rish 不可用，强制优先走 ADB scrcpy（含无线 ADB）
+    if (this.shizukuStreamReady === false) return true;
+    return !this.preferShizuku;
   }
 
   /**
@@ -210,8 +212,8 @@ export class ScreenStreamSession extends EventEmitter {
     const state = this.adaptive.getState();
     const hasServer = Boolean(this.scrcpyServerPath && existsSync(this.scrcpyServerPath));
 
-    // (a) USB device + scrcpy-server.jar + scrcpy preset + !preferShizuku -> 60fps USB scrcpy
-    if (this.shouldPreferUsbScrcpy(state)) {
+    // (a) ADB device (USB or wireless) + scrcpy-server.jar + scrcpy preset -> 60fps adb-scrcpy
+    if (this.shouldPreferAdbScrcpy(state)) {
       try {
         this.setActiveTransport("adb-scrcpy");
         await this.startScrcpy(state.profile);
