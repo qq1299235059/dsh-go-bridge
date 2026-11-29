@@ -727,3 +727,76 @@ test("PhoneMirrorSessionManager & bridge-server: 1:1 mirror turn streaming, imag
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("PhoneMirrorSessionManager uses sessionController.create with workspace/cwd and self-heals sessions missing header.cwd", async () => {
+  const { PhoneMirrorSessionManager } = await import("../lib/mirror-session.js");
+  const dir = mkdtempSync(join(tmpdir(), "dsh-phone-sc-"));
+  try {
+    const createCalls = [];
+    const resolveCalls = [];
+    const liveAgents = new Map();
+
+    // Legacy broken session without header.cwd
+    liveAgents.set("legacy-no-cwd", {
+      id: "legacy-no-cwd",
+      session: { id: "legacy-no-cwd", header: { id: "legacy-no-cwd" } },
+    });
+
+    const ctx = {
+      get(k) {
+        if (k === "workspaceRegistry") {
+          return { list: () => [{ id: "ws-default", path: "/data/dsh/workspace" }] };
+        }
+        if (k === "agents") {
+          return { get: (id) => liveAgents.get(id) };
+        }
+        if (k === "sessionController") {
+          return {
+            async resolveAgent(id) {
+              resolveCalls.push(id);
+              const ag = liveAgents.get(id);
+              if (!ag || !ag.session?.header?.cwd) {
+                return { error: new Error(`session "${id}" not found`) };
+              }
+              return { agent: ag };
+            },
+            async create(req) {
+              createCalls.push(req);
+              const id = req.sessionId || `session-healed-${createCalls.length}`;
+              const ag = {
+                id,
+                session: { id, header: { id, cwd: "/data/dsh/workspace", agentPreset: "standard" } },
+              };
+              liveAgents.set(id, ag);
+              return { sessionId: id, agentPreset: "standard" };
+            },
+          };
+        }
+        return undefined;
+      },
+    };
+
+    const mgr = new PhoneMirrorSessionManager({ ctx, mappingPath: join(dir, "mirror.json") });
+
+    // 1. Fresh mirror session must be created via sessionController with workspaceId
+    const fresh = await mgr.getOrCreatePhoneAgent("session-new-1", false, "测试标题");
+    assert.equal(fresh.phoneSessionId, "session-new-1");
+    assert.equal(fresh.agent.session.header.cwd, "/data/dsh/workspace");
+    assert.equal(createCalls.length, 1);
+    assert.equal(createCalls[0].workspaceId, "ws-default");
+
+    // 2. Subsequent turn resolves existing healthy session cleanly via sessionController.resolveAgent
+    const reused = await mgr.getOrCreatePhoneAgent("session-new-1", true);
+    assert.equal(reused.phoneSessionId, "session-new-1");
+    assert.equal(createCalls.length, 1);
+    assert.ok(resolveCalls.includes("session-new-1"));
+
+    // 3. Legacy broken session missing header.cwd self-heals into a fresh syncable session
+    const healed = await mgr.getOrCreatePhoneAgent("legacy-no-cwd", true);
+    assert.notEqual(healed.phoneSessionId, "legacy-no-cwd");
+    assert.equal(healed.agent.session.header.cwd, "/data/dsh/workspace");
+    assert.equal(createCalls.length, 2);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

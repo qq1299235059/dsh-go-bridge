@@ -97,27 +97,124 @@ export class PhoneMirrorSessionManager {
     return {};
   }
 
+  resolveDefaultCwd() {
+    try {
+      const wd = this.ctx?.get?.("workingDirectory");
+      if (typeof wd?.defaultDirectory === "string" && wd.defaultDirectory.trim()) {
+        return wd.defaultDirectory.trim();
+      }
+    } catch {
+      // Ignore.
+    }
+    try {
+      const workspaces = this.ctx?.get?.("workspaceRegistry")?.list?.();
+      if (Array.isArray(workspaces) && workspaces.length > 0 && typeof workspaces[0]?.path === "string" && workspaces[0].path.trim()) {
+        return workspaces[0].path.trim();
+      }
+    } catch {
+      // Ignore.
+    }
+    return process.cwd();
+  }
+
+  resolveDefaultWorkspaceId() {
+    try {
+      const workspaces = this.ctx?.get?.("workspaceRegistry")?.list?.();
+      if (Array.isArray(workspaces) && workspaces.length > 0 && typeof workspaces[0]?.id === "string" && workspaces[0].id.trim()) {
+        return workspaces[0].id.trim();
+      }
+    } catch {
+      // Ignore.
+    }
+    return undefined;
+  }
+
+  async resolveDefaultPresetSetup() {
+    try {
+      const presets = this.ctx?.get?.("agentPresets");
+      if (presets && typeof presets.resolve === "function" && typeof presets.mount === "function") {
+        const resolved = await presets.resolve(undefined);
+        if (resolved?.id && !resolved.broken) {
+          return {
+            agentPreset: resolved.id,
+            setup: async (agentCtx) => {
+              await presets.mount(agentCtx, resolved.id);
+            },
+          };
+        }
+      }
+    } catch {
+      // Ignore.
+    }
+    return {};
+  }
+
   async getOrCreatePhoneAgent(phoneSessionId, isExistingSession, title) {
     const agents = this.ctx?.get?.("agents");
+    const sessionController = this.ctx?.get?.("sessionController");
+
+    // 1. Preferred official path: use DSH's own SessionController so the mirrored session has
+    //    valid header.cwd, default agentPreset composition, workspace attachment, and full
+    //    live-sync compatibility when opened on the phone in dsh-Go.
+    if (sessionController) {
+      if (isExistingSession && typeof sessionController.resolveAgent === "function") {
+        try {
+          const resolved = await sessionController.resolveAgent(phoneSessionId);
+          if (resolved && !resolved.error && resolved.agent && resolved.agent.session?.header?.cwd) {
+            return { agent: resolved.agent, phoneSessionId: resolved.agent.session?.id || phoneSessionId };
+          }
+        } catch {
+          // Fall through to creating a clean syncable session (also self-heals legacy sessions missing header.cwd).
+        }
+      }
+
+      if (typeof sessionController.create === "function") {
+        try {
+          const workspaceId = this.resolveDefaultWorkspaceId();
+          const createReq = workspaceId
+            ? { ...(isExistingSession ? {} : { sessionId: phoneSessionId }), workspaceId }
+            : { ...(isExistingSession ? {} : { sessionId: phoneSessionId }), cwd: this.resolveDefaultCwd() };
+          const created = await sessionController.create(createReq);
+          const createdId = created?.sessionId || phoneSessionId;
+          const live = agents?.get?.(createdId);
+          if (live) {
+            return { agent: live, phoneSessionId: createdId };
+          }
+          if (typeof sessionController.resolveAgent === "function") {
+            const resolved = await sessionController.resolveAgent(createdId);
+            if (resolved && !resolved.error && resolved.agent) {
+              return { agent: resolved.agent, phoneSessionId: createdId };
+            }
+          }
+        } catch {
+          // Fall back to direct agents.create with valid cwd + preset below.
+        }
+      }
+    }
+
     if (!agents || typeof agents.get !== "function") {
-      return null;
+      return { agent: null, phoneSessionId };
     }
 
     const existing = agents.get(phoneSessionId);
-    if (existing) {
-      return existing;
+    if (existing && (existing.session?.header?.cwd || !sessionController)) {
+      return { agent: existing, phoneSessionId };
     }
 
     const agentOptions = await this.resolveDefaultAgentOptions();
+    const { agentPreset, setup } = await this.resolveDefaultPresetSetup();
+    const cwd = this.resolveDefaultCwd();
+
     if (isExistingSession && typeof agents.resume === "function") {
       try {
         const handle = await agents.resume({
           resumeSessionId: phoneSessionId,
           agentOptions,
+          ...(setup ? { setup } : {}),
         });
         if (handle?.agent) {
           this.activeAgents.set(phoneSessionId, handle);
-          return handle.agent;
+          return { agent: handle.agent, phoneSessionId };
         }
       } catch {
         // Fall through to fresh creation if persisted log is absent.
@@ -125,6 +222,11 @@ export class PhoneMirrorSessionManager {
     }
 
     if (typeof agents.create === "function") {
+      const meta = {
+        cwd,
+        ...(agentPreset ? { agentPreset } : {}),
+        ...(title ? { title } : {}),
+      };
       try {
         // Prefer standard DSH ReactLoop factory `(ownerCtx?, options)` or `(id, options, meta)`
         const handleOrAgent =
@@ -132,13 +234,14 @@ export class PhoneMirrorSessionManager {
             ? await agents.create({
                 sessionId: phoneSessionId,
                 agentOptions,
-                ...(title ? { meta: { title } } : {}),
+                meta,
+                ...(setup ? { setup } : {}),
               })
-            : await agents.create(phoneSessionId, agentOptions, title ? { title } : {});
+            : await agents.create(phoneSessionId, agentOptions, meta);
         const agent = handleOrAgent?.agent ?? handleOrAgent;
         if (agent) {
           this.activeAgents.set(phoneSessionId, handleOrAgent?.dispose ? handleOrAgent : { agent });
-          return agent;
+          return { agent, phoneSessionId: agent.session?.id || phoneSessionId };
         }
       } catch (err) {
         // Try alternate signature before falling back
@@ -146,12 +249,13 @@ export class PhoneMirrorSessionManager {
           const alt = await agents.create({
             sessionId: phoneSessionId,
             agentOptions,
-            ...(title ? { meta: { title } } : {}),
+            meta,
+            ...(setup ? { setup } : {}),
           });
           const agent = alt?.agent ?? alt;
           if (agent) {
             this.activeAgents.set(phoneSessionId, alt?.dispose ? alt : { agent });
-            return agent;
+            return { agent, phoneSessionId: agent.session?.id || phoneSessionId };
           }
         } catch {
           throw err;
@@ -159,7 +263,7 @@ export class PhoneMirrorSessionManager {
       }
     }
 
-    return null;
+    return { agent: null, phoneSessionId };
   }
 
   async convertIncomingContentToPhoneBlocks(rawContent) {
@@ -276,7 +380,7 @@ export class PhoneMirrorSessionManager {
       ? body.phoneSessionId.trim()
       : null;
     const isExisting = Boolean(explicitPhoneId || existingMapping?.phoneSessionId);
-    const phoneSessionId = explicitPhoneId || existingMapping?.phoneSessionId || `phone_mirror_${randomUUID()}`;
+    let phoneSessionId = explicitPhoneId || existingMapping?.phoneSessionId || `session-${randomUUID()}`;
 
     this.mappings.set(pcSessionId, {
       pcSessionId,
@@ -311,7 +415,17 @@ export class PhoneMirrorSessionManager {
     else if (typeof req.once === "function") req.once("close", onDisconnect);
 
     try {
-      activeAgent = await this.getOrCreatePhoneAgent(phoneSessionId, isExisting, body.title);
+      const acquired = await this.getOrCreatePhoneAgent(phoneSessionId, isExisting, body.title);
+      activeAgent = acquired?.agent ?? null;
+      if (acquired?.phoneSessionId && acquired.phoneSessionId !== phoneSessionId) {
+        phoneSessionId = acquired.phoneSessionId;
+        this.mappings.set(pcSessionId, {
+          pcSessionId,
+          phoneSessionId,
+          updatedAt: Date.now(),
+        });
+        this.saveMappings();
+      }
       const selection = activeAgent?.model?.current?.() ?? activeAgent?.options ?? {};
 
       await enqueueLine({
