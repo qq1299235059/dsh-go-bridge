@@ -1,7 +1,8 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
-import type { ControlMode, QualityPreset, ToolScopeMode } from "@dsh-go-bridge/core";
+import type { AudioOutputMode, ControlMode, QualityPreset, ToolScopeMode } from "@dsh-go-bridge/core";
 import { injectDshNativeStyles } from "./dsh-native-styles.js";
 import { OnboardingWizard } from "./OnboardingWizard.js";
+import { PcmAudioPlayer } from "./pcm-audio-player.js";
 import { isDocumentPiPSupported, openPhonePipWindow, type PhonePipController } from "./pip-window.js";
 import { ScreenCanvas } from "./ScreenCanvas.js";
 import { API_BASE, useBridgeClient } from "./useBridgeClient.js";
@@ -10,6 +11,18 @@ const QUALITY_OPTIONS: Array<{ id: QualityPreset; label: string }> = [
   { id: "high", label: "60fps" },
   { id: "balanced", label: "30fps" },
   { id: "low", label: "15fps" },
+];
+
+const AUDIO_MODE_OPTIONS: Array<{
+  id: AudioOutputMode;
+  shortLabel: string;
+  title: string;
+  desc: string;
+}> = [
+  { id: "phone-only", shortLabel: "仅手机声", title: "仅手机出声", desc: "手机开 · 电脑关" },
+  { id: "pc-only", shortLabel: "仅电脑声", title: "仅电脑出声", desc: "手机关 · 电脑开" },
+  { id: "both", shortLabel: "双端同时声", title: "两边同时出声", desc: "手机开 · 电脑开（需 Android 13+）" },
+  { id: "mute-all", shortLabel: "两边静音", title: "两边静音", desc: "手机关 · 电脑关" },
 ];
 
 type DisplayMode = "sidebar" | "floating" | "pip";
@@ -113,6 +126,25 @@ function GripDotsIcon({ size = 13 }: { size?: number }) {
   );
 }
 
+function SpeakerIcon({ muted = false, size = 13 }: { muted?: boolean; size?: number }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.35" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d="M2.5 6.2H5.2L8.6 3.3V12.7L5.2 9.8H2.5V6.2Z" />
+      {muted ? (
+        <>
+          <line x1="11.2" y1="6.2" x2="14.2" y2="9.8" />
+          <line x1="14.2" y1="6.2" x2="11.2" y2="9.8" />
+        </>
+      ) : (
+        <>
+          <path d="M11.1 5.7C11.9 6.5 11.9 9.5 11.1 10.3" />
+          <path d="M12.9 4C14.5 5.6 14.5 10.4 12.9 12" />
+        </>
+      )}
+    </svg>
+  );
+}
+
 function CheckIcon() {
   return (
     <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
@@ -159,12 +191,15 @@ export function BridgePanel(_props: BridgePanelProps) {
     switchControlMode,
     setToolScope,
     setQualityPreset,
+    setAudioMode,
     setActiveDisplay,
   } = useBridgeClient({
     onControlRejected: showNotice,
   });
 
   const [menuOpen, setMenuOpen] = useState(false);
+  const [audioMenuOpen, setAudioMenuOpen] = useState(false);
+  const [audioNeedsUnlock, setAudioNeedsUnlock] = useState(false);
   const [busy, setBusy] = useState(false);
   const [liveFps, setLiveFps] = useState(0);
   const [screenAwake, setScreenAwake] = useState(true);
@@ -181,6 +216,10 @@ export function BridgePanel(_props: BridgePanelProps) {
 
   const popoverRef = useRef<HTMLDivElement | null>(null);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
+  const audioPopoverRef = useRef<HTMLDivElement | null>(null);
+  const audioTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const audioPlayerRef = useRef<PcmAudioPlayer | null>(null);
+  const lastAudioErrRef = useRef<string | null>(null);
   const floatWinRef = useRef<HTMLDivElement | null>(null);
   const pipControllerRef = useRef<PhonePipController | null>(null);
   const lastFallbackAtRef = useRef<number>(0);
@@ -231,9 +270,43 @@ export function BridgePanel(_props: BridgePanelProps) {
   const controlMode: ControlMode = state?.controlMode ?? "view-only";
   const toolScope: ToolScopeMode = state?.toolScope ?? "phone-only";
   const qualityPreset: QualityPreset = state?.qualityPreset ?? "balanced";
+  const audioMode: AudioOutputMode = state?.audioMode ?? "phone-only";
+  const audioError = state?.audioError ?? null;
+  const pcAudioActive = audioMode === "pc-only" || audioMode === "both";
   const activeDisplayId = state?.activeDisplayId ?? 0;
   const deviceTitle = state?.health?.deviceName || state?.pairedDevices?.[0]?.deviceName || "手机屏幕";
   const isLandscape = videoDims.width > videoDims.height;
+
+  // Single persistent PCM audio player shared seamlessly across sidebar / floating / PiP modes
+  useEffect(() => {
+    const player = new PcmAudioPlayer({
+      onNeedsUnlockChange: setAudioNeedsUnlock,
+    });
+    audioPlayerRef.current = player;
+    const unsub = registerFrameHandler((buf) => {
+      player.feedFrame(buf);
+    });
+    return () => {
+      unsub();
+      player.dispose();
+      if (audioPlayerRef.current === player) {
+        audioPlayerRef.current = null;
+      }
+    };
+  }, [registerFrameHandler]);
+
+  useEffect(() => {
+    audioPlayerRef.current?.setEnabled(supState === "ready" && pcAudioActive);
+  }, [pcAudioActive, supState]);
+
+  useEffect(() => {
+    if (audioError && audioError !== lastAudioErrRef.current) {
+      lastAudioErrRef.current = audioError;
+      showNotice(audioError);
+    } else if (!audioError) {
+      lastAudioErrRef.current = null;
+    }
+  }, [audioError, showNotice]);
 
   // Auto-adapt floating window aspect ratio when phone switches portrait <-> landscape
   useEffect(() => {
@@ -302,10 +375,11 @@ export function BridgePanel(_props: BridgePanelProps) {
       deviceTitle,
       controlMode,
       qualityPreset,
+      audioMode,
       activeDisplayId,
       rttMs: state?.rttMs ?? null,
     });
-  }, [activeDisplayId, controlMode, deviceTitle, qualityPreset, state?.rttMs]);
+  }, [activeDisplayId, audioMode, controlMode, deviceTitle, qualityPreset, state?.rttMs]);
 
   // Return to sidebar if disconnected/unpaired/revoked while floating or PiP
   useEffect(() => {
@@ -331,6 +405,7 @@ export function BridgePanel(_props: BridgePanelProps) {
         });
       } else if (e.key === "Escape") {
         setMenuOpen(false);
+        setAudioMenuOpen(false);
         setShowFloatHelp(false);
       }
     };
@@ -338,17 +413,21 @@ export function BridgePanel(_props: BridgePanelProps) {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [controlMode, switchControlMode, showNotice]);
 
-  // Close popover on outside click
+  // Close popovers on outside click
   useEffect(() => {
-    if (!menuOpen) return;
+    if (!menuOpen && !audioMenuOpen) return;
     const onMouseDown = (e: MouseEvent) => {
       const target = e.target as Node | null;
-      if (popoverRef.current?.contains(target) || triggerRef.current?.contains(target)) return;
-      setMenuOpen(false);
+      if (menuOpen && !popoverRef.current?.contains(target) && !triggerRef.current?.contains(target)) {
+        setMenuOpen(false);
+      }
+      if (audioMenuOpen && !audioPopoverRef.current?.contains(target) && !audioTriggerRef.current?.contains(target)) {
+        setAudioMenuOpen(false);
+      }
     };
     document.addEventListener("mousedown", onMouseDown);
     return () => document.removeEventListener("mousedown", onMouseDown);
-  }, [menuOpen]);
+  }, [audioMenuOpen, menuOpen]);
 
   const runAction = useCallback(
     async (fn: () => Promise<void>) => {
@@ -386,7 +465,24 @@ export function BridgePanel(_props: BridgePanelProps) {
     announce("手机屏幕已收回侧边栏");
   }, [announce, requestKeyframe]);
 
+  const handleSelectAudioMode = useCallback(
+    async (nextMode: AudioOutputMode) => {
+      if (nextMode === "pc-only" || nextMode === "both") {
+        void audioPlayerRef.current?.unlock();
+      }
+      await runAction(async () => {
+        await setAudioMode(nextMode);
+        const opt = AUDIO_MODE_OPTIONS.find((o) => o.id === nextMode);
+        if (opt) showNotice(`声音输出已切换：${opt.title}（${opt.desc}）`);
+      });
+    },
+    [runAction, setAudioMode, showNotice]
+  );
+
   const openPipMode = useCallback(async () => {
+    if (pcAudioActive) {
+      void audioPlayerRef.current?.unlock();
+    }
     if (pipControllerRef.current) {
       try {
         pipControllerRef.current.window.focus();
@@ -398,12 +494,14 @@ export function BridgePanel(_props: BridgePanelProps) {
         deviceTitle,
         controlMode,
         qualityPreset,
+        audioMode,
         activeDisplayId,
         initialDims: videoDims,
         registerFrameHandler,
         onSendControl: sendControl,
         onSwitchControlMode: switchControlMode,
         onChangeQuality: setQualityPreset,
+        onChangeAudioMode: handleSelectAudioMode,
         onRequestKeyframe: requestKeyframe,
         onClose: () => {
           pipControllerRef.current = null;
@@ -420,8 +518,11 @@ export function BridgePanel(_props: BridgePanelProps) {
   }, [
     activeDisplayId,
     announce,
+    audioMode,
     controlMode,
     deviceTitle,
+    handleSelectAudioMode,
+    pcAudioActive,
     qualityPreset,
     registerFrameHandler,
     requestKeyframe,
@@ -745,6 +846,25 @@ export function BridgePanel(_props: BridgePanelProps) {
 
         <div style={{ display: "flex", alignItems: "center", gap: 3, flexShrink: 0 }}>
           {supState === "ready" && (
+            <button
+              ref={audioTriggerRef}
+              type="button"
+              className={`dshgb-ghost-btn ${pcAudioActive ? "active" : ""}`}
+              aria-haspopup="menu"
+              aria-expanded={audioMenuOpen}
+              aria-label="声音输出菜单"
+              title={`声音输出：${AUDIO_MODE_OPTIONS.find((o) => o.id === audioMode)?.title ?? "仅手机出声"}`}
+              style={{ padding: "0 6px" }}
+              onClick={() => {
+                setMenuOpen(false);
+                setAudioMenuOpen((v) => !v);
+              }}
+            >
+              <SpeakerIcon muted={!pcAudioActive} size={13} />
+            </button>
+          )}
+
+          {supState === "ready" && (
             <select
               aria-label="画面帧率档位"
               className="dshgb-quality-select"
@@ -795,6 +915,32 @@ export function BridgePanel(_props: BridgePanelProps) {
           </button>
         </div>
       </div>
+
+      {/* Dedicated 4-Mode Audio Output Menu */}
+      {audioMenuOpen && supState === "ready" && (
+        <div ref={audioPopoverRef} className="dshgb-popover right" role="menu" aria-label="声音输出菜单">
+          <div className="dshgb-menu-section">声音输出（手机 / 电脑）</div>
+          {AUDIO_MODE_OPTIONS.map((opt) => (
+            <button
+              key={opt.id}
+              type="button"
+              className="dshgb-menu-item"
+              disabled={busy}
+              onClick={() => {
+                setAudioMenuOpen(false);
+                void handleSelectAudioMode(opt.id);
+              }}
+            >
+              <span className="dshgb-menu-item-col">
+                <span>{opt.title}</span>
+                <span className="dshgb-menu-item-sub">{opt.desc}</span>
+              </span>
+              {audioMode === opt.id && <CheckIcon />}
+            </button>
+          ))}
+          {audioError && <div className="dshgb-audio-error">{audioError}</div>}
+        </div>
+      )}
 
       {/* Compact Popover Menu */}
       {menuOpen && (
@@ -860,6 +1006,28 @@ export function BridgePanel(_props: BridgePanelProps) {
                 <span>{isDocumentPiPSupported() ? "桌面置顶小窗 (PiP)" : "独立弹出小窗"}</span>
                 {displayMode === "pip" && <CheckIcon />}
               </button>
+
+              <div className="dshgb-menu-divider" />
+              <div className="dshgb-menu-section">声音输出</div>
+              {AUDIO_MODE_OPTIONS.map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  className="dshgb-menu-item"
+                  disabled={busy}
+                  onClick={() => {
+                    setMenuOpen(false);
+                    void handleSelectAudioMode(opt.id);
+                  }}
+                >
+                  <span className="dshgb-menu-item-col">
+                    <span>{opt.title}</span>
+                    <span className="dshgb-menu-item-sub">{opt.desc}</span>
+                  </span>
+                  {audioMode === opt.id && <CheckIcon />}
+                </button>
+              ))}
+              {audioError && <div className="dshgb-audio-error">{audioError}</div>}
             </>
           )}
 
@@ -1069,7 +1237,23 @@ export function BridgePanel(_props: BridgePanelProps) {
           </div>
         )}
 
-        {!state?.handoffAlert && notice && (
+        {!state?.handoffAlert && audioNeedsUnlock && pcAudioActive && supState === "ready" && (
+          <div className="dshgb-stage-overlay">
+            <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+              浏览器已暂停自动播放，点击即可开启电脑声音
+            </span>
+            <button
+              type="button"
+              className="dshgb-btn-primary"
+              style={{ height: 26, padding: "0 10px", fontSize: 12 }}
+              onClick={() => void audioPlayerRef.current?.unlock()}
+            >
+              开启声音
+            </button>
+          </div>
+        )}
+
+        {!state?.handoffAlert && !(audioNeedsUnlock && pcAudioActive && supState === "ready") && notice && (
           <div
             className="dshgb-stage-overlay"
             style={{ justifyContent: "center", color: "var(--dsw-alias-label-secondary, #4f5562)" }}
@@ -1121,6 +1305,23 @@ export function BridgePanel(_props: BridgePanelProps) {
             <div style={{ display: "flex", alignItems: "center", gap: 2, flexShrink: 0 }}>
               {!floatCollapsed && (
                 <>
+                  <select
+                    aria-label="声音输出模式"
+                    className="dshgb-quality-select"
+                    style={{ height: 24, fontSize: 11 }}
+                    value={audioMode}
+                    disabled={busy}
+                    onChange={(e) => {
+                      const next = e.target.value as AudioOutputMode;
+                      void handleSelectAudioMode(next);
+                    }}
+                  >
+                    {AUDIO_MODE_OPTIONS.map((opt) => (
+                      <option key={opt.id} value={opt.id}>
+                        {opt.shortLabel}
+                      </option>
+                    ))}
+                  </select>
                   <button
                     type="button"
                     className={`dshgb-ghost-btn ${controlMode === "takeover" ? "active" : ""}`}

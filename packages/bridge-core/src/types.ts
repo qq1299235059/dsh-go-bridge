@@ -1,6 +1,22 @@
 export type ControlMode = "view-only" | "takeover";
 
 /**
+ * 4-way audio routing mode between phone and PC:
+ * - `phone-only`: phone plays sound normally (`audio=false` on scrcpy, zero capture overhead)
+ * - `pc-only`: phone muted, PC plays sound (`audio=true, audioSource="output", audioDup=false`)
+ * - `both`: phone & PC play simultaneously (`audio=true, audioSource="playback", audioDup=true`, Android 13+)
+ * - `mute-all`: both phone & PC muted (`audio=true, audioSource="output", audioDup=false`, host drops audio packets)
+ */
+export type AudioOutputMode = "phone-only" | "pc-only" | "both" | "mute-all";
+
+export type AudioStreamState = "off" | "starting" | "streaming" | "unsupported" | "error";
+
+export function normalizeAudioOutputMode(raw: unknown, fallback: AudioOutputMode = "phone-only"): AudioOutputMode {
+  if (raw === "phone-only" || raw === "pc-only" || raw === "both" || raw === "mute-all") return raw;
+  return fallback;
+}
+
+/**
  * 3-tier pure scrcpy quality presets (never silently downgrades to snapshot polling).
  * - `high`: 60fps / 1080p (16px aligned)
  * - `balanced`: 30fps / 720p (16px aligned)
@@ -308,4 +324,12 @@ export type VideoFramePacket =
   | {
       kind: "heartbeat";
       displayId: number;
+    }
+  | {
+      kind: "scrcpy-audio";
+      codec: "raw";
+      sampleRate: number;
+      channels: number;
+      pts: bigint;
+      data: Uint8Array;
     };

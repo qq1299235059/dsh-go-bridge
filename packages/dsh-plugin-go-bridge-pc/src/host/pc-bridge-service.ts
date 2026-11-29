@@ -15,8 +15,11 @@ import {
   SCRCPY_QUALITY_PROFILES,
   ScrcpyEngine,
   detectImageMimeAndSize,
+  normalizeAudioOutputMode,
   normalizeQualityPreset,
   type AdbDeviceInfo,
+  type AudioOutputMode,
+  type AudioStreamState,
   type ControlMode,
   type DisplayInfo,
   type PhoneHealth,
@@ -146,6 +149,7 @@ export interface PcBridgeConfig {
   defaultToolScope?: ToolScopeMode;
   defaultControlMode?: ControlMode;
   defaultQuality?: QualityPreset;
+  defaultAudioMode?: AudioOutputMode;
   /** Legacy alias supported for smooth config migration. */
   defaultQualityMode?: string;
   toolPrefix?: string;
@@ -183,6 +187,9 @@ export interface BridgeSnapshotState {
   controlMode: ControlMode;
   qualityPreset: QualityPreset;
   qualityProfile: QualityProfile;
+  audioMode: AudioOutputMode;
+  audioState: AudioStreamState;
+  audioError: string | null;
   rttMs: number | null;
   syncedTools: SyncedProxyToolInfo[];
   phoneLlmModels: PhoneLlmModelInfo[];
@@ -200,6 +207,7 @@ interface BridgePrefsFile {
   v: 2;
   toolScope: ToolScopeMode;
   qualityPreset?: QualityPreset;
+  audioMode?: AudioOutputMode;
 }
 
 /**
@@ -232,6 +240,9 @@ export class PcBridgeService extends EventEmitter implements BridgeToolHost, Pho
   private toolScope: ToolScopeMode;
   private controlMode: ControlMode;
   private qualityPreset: QualityPreset;
+  private audioMode: AudioOutputMode;
+  private audioState: AudioStreamState = "off";
+  private audioError: string | null = null;
   private latestPhoneTools: PhoneToolDefinition[] = [];
   private latestPhoneSkills: PhoneSkillSummary[] = [];
   private phoneLlmModels: PhoneLlmModelInfo[] = [];
@@ -272,6 +283,10 @@ export class PcBridgeService extends EventEmitter implements BridgeToolHost, Pho
     this.qualityPreset = normalizeQualityPreset(
       loadedPrefs?.qualityPreset ?? config.defaultQuality ?? config.defaultQualityMode,
       "balanced"
+    );
+    this.audioMode = normalizeAudioOutputMode(
+      loadedPrefs?.audioMode ?? config.defaultAudioMode,
+      "phone-only"
     );
 
     this.supervisor = new ConnectionSupervisor({
@@ -319,6 +334,7 @@ export class PcBridgeService extends EventEmitter implements BridgeToolHost, Pho
       return {
         ...(raw?.toolScope === "collaborate" || raw?.toolScope === "phone-only" ? { toolScope: raw.toolScope } : {}),
         ...(raw?.qualityPreset ? { qualityPreset: normalizeQualityPreset(raw.qualityPreset) } : {}),
+        ...(raw?.audioMode ? { audioMode: normalizeAudioOutputMode(raw.audioMode) } : {}),
       };
     } catch {
       return null;
@@ -333,6 +349,7 @@ export class PcBridgeService extends EventEmitter implements BridgeToolHost, Pho
         v: 2,
         toolScope: this.toolScope,
         qualityPreset: this.qualityPreset,
+        audioMode: this.audioMode,
       };
       writeFileSync(tmp, JSON.stringify(payload, null, 2) + "\n", "utf8");
       renameSync(tmp, this.prefsPath);
@@ -438,6 +455,27 @@ export class PcBridgeService extends EventEmitter implements BridgeToolHost, Pho
     }
     this.emitState();
     return SCRCPY_QUALITY_PROFILES[this.qualityPreset];
+  }
+
+  getAudioMode(): AudioOutputMode {
+    return this.audioMode;
+  }
+
+  async setAudioMode(mode: AudioOutputMode): Promise<AudioOutputMode> {
+    const normalized = normalizeAudioOutputMode(mode, this.audioMode);
+    this.audioMode = normalized;
+    this.savePrefs();
+    if (this.scrcpyEngine) {
+      await this.scrcpyEngine.setAudioMode(normalized);
+      const cur = this.scrcpyEngine.currentAudioState;
+      this.audioState = cur.state;
+      this.audioError = cur.error;
+    } else {
+      this.audioState = "off";
+      this.audioError = null;
+    }
+    this.emitState();
+    return this.audioMode;
   }
 
   async setActiveDisplay(displayId: number): Promise<void> {
@@ -696,6 +734,9 @@ export class PcBridgeService extends EventEmitter implements BridgeToolHost, Pho
       controlMode: this.controlMode,
       qualityPreset: this.qualityPreset,
       qualityProfile: SCRCPY_QUALITY_PROFILES[this.qualityPreset],
+      audioMode: this.audioMode,
+      audioState: this.audioState,
+      audioError: this.audioError,
       rttMs: snap.lastRttMs,
       syncedTools,
       phoneLlmModels: this.isAuthorized() ? this.getPhoneLlmModels() : [],
@@ -721,6 +762,9 @@ export class PcBridgeService extends EventEmitter implements BridgeToolHost, Pho
       toolScope: s.toolScope,
       controlMode: s.controlMode,
       qualityPreset: s.qualityPreset,
+      audioMode: s.audioMode,
+      audioState: s.audioState,
+      audioError: s.audioError,
       rttMs: s.rttMs,
       activeDisplayId: s.activeDisplayId,
       displays: s.displays,
@@ -917,6 +961,7 @@ export class PcBridgeService extends EventEmitter implements BridgeToolHost, Pho
       displayId: this.activeDisplayId,
       initialControlMode: this.controlMode,
       initialQuality: this.qualityPreset,
+      initialAudioMode: this.audioMode,
     });
     this.scrcpyEngine = engine;
 
@@ -944,6 +989,12 @@ export class PcBridgeService extends EventEmitter implements BridgeToolHost, Pho
     });
     engine.on("control-mode-change", (mode: ControlMode) => {
       this.controlMode = mode;
+      this.emitState();
+    });
+    engine.on("audio-change", (evt: { mode: AudioOutputMode; state: AudioStreamState; error: string | null }) => {
+      this.audioMode = evt.mode;
+      this.audioState = evt.state;
+      this.audioError = evt.error;
       this.emitState();
     });
     engine.on("error", (err: unknown) => {
@@ -985,6 +1036,8 @@ export class PcBridgeService extends EventEmitter implements BridgeToolHost, Pho
     this.clearFirstFrameTimer();
     this.stopSnapshotFallback();
     this.screenStarted = false;
+    this.audioState = "off";
+    this.audioError = null;
     const cur = this.scrcpyEngine;
     this.scrcpyEngine = null;
     if (cur) {

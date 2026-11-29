@@ -431,6 +431,16 @@ test("Binary video frame codec round-trips config, keyframe, delta, and 1-byte h
   };
   assert.deepEqual(decodeBinaryVideoFrame(encodeBinaryVideoFrame(snap)), snap);
 
+  const audioPkt = {
+    kind: "scrcpy-audio",
+    codec: "raw",
+    sampleRate: 48000,
+    channels: 2,
+    pts: 0n,
+    data: new Uint8Array([0x01, 0x02, 0x03, 0x04, 0xfe, 0xff, 0x7f, 0x00]),
+  };
+  assert.deepEqual(decodeBinaryVideoFrame(encodeBinaryVideoFrame(audioPkt)), audioPkt);
+
   assert.equal(align16(1080), 1072);
   assert.equal(align16(720), 720);
   assert.equal(align16(120), 160);
@@ -531,4 +541,107 @@ test("AdbManager.forwardPort deduplicates stale duplicate adb forwards for the s
     forwardTable.filter((f) => f.serial === "192.168.0.103:5555" && f.remoteSpec === "tcp:3089").length,
     1
   );
+});
+
+test("ScrcpyEngine 4-mode audio routing: phone-only / pc-only / both / mute-all (0ms pc-only <-> mute-all)", async () => {
+  const seenOptions = [];
+  let audioCtrl = null;
+  let videoCtrl = null;
+
+  const mockAdb = {
+    async createAdbClient() {
+      return { async close() {} };
+    },
+    async runInputCommand() {
+      return "";
+    },
+  };
+
+  const engine = new ScrcpyEngine({
+    adbManager: mockAdb,
+    serial: "MOCK-AUDIO",
+    scrcpyServerPath: "mock.jar",
+    initialAudioMode: "phone-only",
+    heartbeatIntervalMs: 5000,
+    async startScrcpyClient(_adb, opts) {
+      seenOptions.push({
+        audio: opts.value.audio,
+        audioCodec: opts.value.audioCodec,
+        audioSource: opts.value.audioSource,
+        audioDup: opts.value.audioDup,
+      });
+      const vStream = new ReadableStream({
+        start(ctrl) {
+          videoCtrl = ctrl;
+        },
+      });
+      const aStream = opts.value.audio
+        ? Promise.resolve({
+            type: "success",
+            stream: new ReadableStream({
+              start(ctrl) {
+                audioCtrl = ctrl;
+              },
+            }),
+          })
+        : undefined;
+      return {
+        videoStream: Promise.resolve({ width: 1080, height: 2400, stream: vStream }),
+        audioStream: aStream,
+        controller: {
+          async injectTouch() {},
+          async injectKeyCode() {},
+          async injectScroll() {},
+          async injectText() {},
+          async setClipboard() {},
+          async setScreenPowerMode() {},
+        },
+        async close() {
+          try { videoCtrl?.close(); } catch {}
+          try { audioCtrl?.close(); } catch {}
+        },
+      };
+    },
+  });
+
+  const audioFrames = [];
+  engine.on("frame", (pkt) => {
+    if (pkt.kind === "scrcpy-audio") audioFrames.push(pkt);
+  });
+
+  await engine.start();
+  assert.equal(seenOptions.length, 1);
+  assert.equal(seenOptions[0].audio, false);
+
+  // Switch to pc-only: restarts pipeline with audio=true, source=output, dup=false and forwards PCM
+  await engine.setAudioMode("pc-only");
+  assert.equal(seenOptions.length, 2);
+  assert.equal(seenOptions[1].audio, true);
+  assert.equal(seenOptions[1].audioCodec, "raw");
+  assert.equal(seenOptions[1].audioSource, "output");
+  assert.equal(seenOptions[1].audioDup, false);
+
+  audioCtrl.enqueue({ type: "data", pts: 10n, data: new Uint8Array([1, 2, 3, 4]) });
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(audioFrames.length, 1);
+
+  // Switch pc-only -> mute-all: 0ms switch WITHOUT pipeline restart, drops audio frames to PC
+  await engine.setAudioMode("mute-all");
+  assert.equal(seenOptions.length, 2, "pc-only -> mute-all should not restart scrcpy pipeline");
+  audioCtrl.enqueue({ type: "data", pts: 20n, data: new Uint8Array([5, 6, 7, 8]) });
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(audioFrames.length, 1, "mute-all should drain audio stream without emitting PC frames");
+
+  // Switch to both: restarts with audioSource=playback and audioDup=true
+  await engine.setAudioMode("both");
+  assert.equal(seenOptions.length, 3);
+  assert.equal(seenOptions[2].audio, true);
+  assert.equal(seenOptions[2].audioSource, "playback");
+  assert.equal(seenOptions[2].audioDup, true);
+
+  audioCtrl.enqueue({ type: "data", pts: 30n, data: new Uint8Array([9, 10, 11, 12]) });
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(audioFrames.length, 2);
+
+  await engine.stop();
 });

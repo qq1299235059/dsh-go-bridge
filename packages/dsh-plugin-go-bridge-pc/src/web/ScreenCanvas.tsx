@@ -197,6 +197,8 @@ export function ScreenCanvas(props: ScreenCanvasProps) {
       }
 
       if (buf.byteLength <= 14) return;
+      // Kind 5 is raw PCM audio (handled by PcmAudioPlayer); do not treat as video packet for stall watchdog
+      if (kind === 5) return;
       lastPacketAtRef.current = now;
 
       const width = view.getUint32(1, false);

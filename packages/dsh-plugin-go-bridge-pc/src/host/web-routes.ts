@@ -2,7 +2,9 @@ import type http from "node:http";
 import { STATUS_CODES } from "node:http";
 import {
   encodeBinaryVideoFrame,
+  normalizeAudioOutputMode,
   normalizeQualityPreset,
+  type AudioOutputMode,
   type ControlMode,
   type ScreenControlCommand,
   type ToolScopeMode,
@@ -118,6 +120,7 @@ export function mountPcBridgeWebRoutes(
     for (const ws of clients) {
       if (ws.readyState === WebSocket.OPEN) {
         if (pkt.kind === "scrcpy-frame" && !pkt.keyframe && ws.bufferedAmount > 512 * 1024) continue;
+        if (pkt.kind === "scrcpy-audio" && ws.bufferedAmount > 128 * 1024) continue;
         ws.send(bin);
       }
     }
@@ -150,7 +153,7 @@ export function mountPcBridgeWebRoutes(
         const msg = JSON.parse(raw.toString("utf8")) as {
           type?: string;
           command?: ScreenControlCommand;
-          mode?: ControlMode;
+          mode?: ControlMode | AudioOutputMode;
         };
         if (msg.type === "control" && msg.command) {
           const result = await service.sendScreenControl(msg.command);
@@ -159,6 +162,8 @@ export function mountPcBridgeWebRoutes(
           }
         } else if (msg.type === "set-control-mode" && (msg.mode === "view-only" || msg.mode === "takeover")) {
           service.setControlMode(msg.mode);
+        } else if (msg.type === "set-audio-mode" && msg.mode) {
+          await service.setAudioMode(normalizeAudioOutputMode(msg.mode, service.getAudioMode()));
         } else if (msg.type === "request-keyframe") {
           service.requestKeyframe();
         }
@@ -261,6 +266,13 @@ export function mountPcBridgeWebRoutes(
         const preset = normalizeQualityPreset(body.preset ?? body.mode, "balanced");
         const profile = await service.setQualityPreset(preset);
         return sendJson(res, 200, { ok: true, qualityPreset: preset, qualityProfile: profile, state: service.getState() });
+      }
+
+      if (path === `${PREFIX}/api/audio` && req.method === "POST") {
+        const body = await readJsonBody(req);
+        const mode = normalizeAudioOutputMode(body.mode, service.getAudioMode());
+        const applied = await service.setAudioMode(mode);
+        return sendJson(res, 200, { ok: true, audioMode: applied, state: service.getState() });
       }
 
       if (path === `${PREFIX}/api/display` && req.method === "POST") {

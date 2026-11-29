@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useState } from "react";
 import type {
   AdbDeviceInfo,
+  AudioOutputMode,
+  AudioStreamState,
   ControlMode,
   DisplayInfo,
   PhoneHealth,
@@ -15,7 +17,7 @@ import type {
 export const API_BASE = "/dsh-go-bridge/api";
 export const WS_PATH = "/dsh-go-bridge/ws";
 
-export type { ControlMode, QualityPreset, ScreenTransportKind, SupervisorState, ToolScopeMode };
+export type { AudioOutputMode, AudioStreamState, ControlMode, QualityPreset, ScreenTransportKind, SupervisorState, ToolScopeMode };
 
 export interface PairedDeviceSummary {
   bridgeInstanceId: string;
@@ -55,6 +57,9 @@ export interface BridgeSnapshotState {
   controlMode: ControlMode;
   qualityPreset: QualityPreset;
   qualityProfile: QualityProfile;
+  audioMode?: AudioOutputMode;
+  audioState?: AudioStreamState;
+  audioError?: string | null;
   rttMs: number | null;
   syncedTools: SyncedProxyToolSummary[];
   phoneLlmModels: PhoneLlmModelSummary[];
@@ -356,6 +361,16 @@ export function useBridgeClient(options: UseBridgeClientOptions = {}) {
     }
   }, []);
 
+  const setAudioMode = useCallback(async (mode: AudioOutputMode) => {
+    if (sharedState) {
+      setSharedBridgeState({ ...sharedState, audioMode: mode, audioError: null });
+    }
+    const res = await apiPost<{ state?: BridgeSnapshotState }>("/audio", { mode });
+    if (res.state) {
+      setSharedBridgeState(res.state);
+    }
+  }, []);
+
   const setActiveDisplay = useCallback(async (displayId: number) => {
     await apiPost("/display", { displayId });
     if (sharedState) {
@@ -382,6 +397,7 @@ export function useBridgeClient(options: UseBridgeClientOptions = {}) {
     switchControlMode,
     setToolScope,
     setQualityPreset,
+    setAudioMode,
     setActiveDisplay,
   };
 }

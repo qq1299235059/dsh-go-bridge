@@ -15,7 +15,10 @@ import { ReadableStream } from "@yume-chan/stream-extra";
 import type { AdbManager } from "../connection/adb-manager.js";
 import {
   SCRCPY_QUALITY_PROFILES,
+  normalizeAudioOutputMode,
   normalizeQualityPreset,
+  type AudioOutputMode,
+  type AudioStreamState,
   type ControlMode,
   type QualityPreset,
   type QualityProfile,
@@ -26,6 +29,29 @@ import { InputGate } from "./input-gate.js";
 
 const REMOTE_SERVER_PATH = "/data/local/tmp/dsh-bridge-scrcpy-server.jar";
 const SELF_HEAL_DELAYS_MS = [500, 1000, 2000, 4000] as const;
+const SCRCPY_RAW_AUDIO_SAMPLE_RATE = 48000;
+const SCRCPY_RAW_AUDIO_CHANNELS = 2;
+
+interface AudioCaptureProfile {
+  enabled: boolean;
+  source: "output" | "playback";
+  dup: boolean;
+  forwardToPc: boolean;
+}
+
+function resolveAudioCaptureProfile(mode: AudioOutputMode): AudioCaptureProfile {
+  switch (mode) {
+    case "pc-only":
+      return { enabled: true, source: "output", dup: false, forwardToPc: true };
+    case "both":
+      return { enabled: true, source: "playback", dup: true, forwardToPc: true };
+    case "mute-all":
+      return { enabled: true, source: "output", dup: false, forwardToPc: false };
+    case "phone-only":
+    default:
+      return { enabled: false, source: "output", dup: false, forwardToPc: false };
+  }
+}
 
 export function align16(size: number): number {
   const clamped = Math.max(160, Math.floor(size));
@@ -39,6 +65,7 @@ export interface ScrcpyEngineOptions {
   displayId?: number;
   initialControlMode?: ControlMode;
   initialQuality?: QualityPreset;
+  initialAudioMode?: AudioOutputMode;
   /** Interval for 1-byte heartbeat frames while streaming (default 2000ms). */
   heartbeatIntervalMs?: number;
   /** Virtual display (displayId > 0) no-frame fallback timeout (default 3000ms). */
@@ -61,6 +88,9 @@ export interface ScrcpyEngineStatus {
   width: number;
   height: number;
   controlMode: ControlMode;
+  audioMode: AudioOutputMode;
+  audioState: AudioStreamState;
+  audioError: string | null;
   restartCount: number;
 }
 
@@ -86,6 +116,9 @@ export class ScrcpyEngine extends EventEmitter {
 
   private displayId: number;
   private quality: QualityPreset;
+  private audioMode: AudioOutputMode;
+  private audioState: AudioStreamState = "off";
+  private audioError: string | null = null;
   private adbClient: Adb | null = null;
   private scrcpyClient: AdbScrcpyClient<AdbScrcpyOptions3_2<true>> | null = null;
   private serverPushed = false;
@@ -114,6 +147,7 @@ export class ScrcpyEngine extends EventEmitter {
     this.scrcpyServerPath = options.scrcpyServerPath;
     this.displayId = options.displayId ?? 0;
     this.quality = normalizeQualityPreset(options.initialQuality, "balanced");
+    this.audioMode = normalizeAudioOutputMode(options.initialAudioMode, "phone-only");
     this.heartbeatIntervalMs = options.heartbeatIntervalMs ?? 2000;
     this.virtualDisplayTimeoutMs = options.virtualDisplayTimeoutMs ?? 3000;
     this.keyframeRecoveryTimeoutMs = options.keyframeRecoveryTimeoutMs ?? 2000;
@@ -131,6 +165,18 @@ export class ScrcpyEngine extends EventEmitter {
 
   get currentQuality(): QualityPreset {
     return this.quality;
+  }
+
+  get currentAudioMode(): AudioOutputMode {
+    return this.audioMode;
+  }
+
+  get currentAudioState(): { mode: AudioOutputMode; state: AudioStreamState; error: string | null } {
+    return {
+      mode: this.audioMode,
+      state: this.audioState,
+      error: this.audioError,
+    };
   }
 
   get dimensions(): { width: number; height: number } {
@@ -155,6 +201,9 @@ export class ScrcpyEngine extends EventEmitter {
       width: this.videoWidth,
       height: this.videoHeight,
       controlMode: this.inputGate.mode,
+      audioMode: this.audioMode,
+      audioState: this.audioState,
+      audioError: this.audioError,
       restartCount: this.restartCount,
     };
   }
@@ -176,6 +225,40 @@ export class ScrcpyEngine extends EventEmitter {
       await this.restartPipeline("quality-change");
     }
     return SCRCPY_QUALITY_PROFILES[this.quality];
+  }
+
+  /**
+   * Switch 4-way audio routing (`phone-only` | `pc-only` | `both` | `mute-all`).
+   * Switching between `pc-only` and `mute-all` shares the same scrcpy capture config
+   * (`audio=true, audioSource=output, audioDup=false`), so it takes effect in 0ms without restarting scrcpy.
+   */
+  async setAudioMode(next: AudioOutputMode): Promise<AudioOutputMode> {
+    const normalized = normalizeAudioOutputMode(next, this.audioMode);
+    const prevProfile = resolveAudioCaptureProfile(this.audioMode);
+    const nextProfile = resolveAudioCaptureProfile(normalized);
+    const modeChanged = normalized !== this.audioMode;
+    this.audioMode = normalized;
+
+    const needsRestart =
+      prevProfile.enabled !== nextProfile.enabled ||
+      (nextProfile.enabled && (prevProfile.source !== nextProfile.source || prevProfile.dup !== nextProfile.dup));
+
+    if (!nextProfile.enabled) {
+      this.audioState = "off";
+      this.audioError = null;
+    } else if (needsRestart) {
+      this.audioState = this.running ? "starting" : "off";
+      this.audioError = null;
+    }
+
+    if (modeChanged || needsRestart) {
+      this.emit("audio-change", this.currentAudioState);
+    }
+
+    if (needsRestart && this.running) {
+      await this.restartPipeline("audio-mode-change");
+    }
+    return this.audioMode;
   }
 
   async setDisplayId(displayId: number): Promise<void> {
@@ -397,9 +480,17 @@ export class ScrcpyEngine extends EventEmitter {
       }
 
       const profile = SCRCPY_QUALITY_PROFILES[this.quality];
+      const audioProfile = resolveAudioCaptureProfile(this.audioMode);
       const options = new AdbScrcpyOptions3_2({
         video: true,
-        audio: false,
+        audio: audioProfile.enabled,
+        ...(audioProfile.enabled
+          ? {
+              audioCodec: "raw" as const,
+              audioSource: audioProfile.source,
+              audioDup: audioProfile.dup,
+            }
+          : {}),
         control: true,
         videoCodec: "h264",
         maxFps: profile.maxFps,
@@ -416,6 +507,15 @@ export class ScrcpyEngine extends EventEmitter {
         // so switching 60fps <-> 30fps <-> 15fps never fails with missing remote jar.
         cleanup: false,
       });
+
+      if (audioProfile.enabled) {
+        this.audioState = "starting";
+        this.audioError = null;
+      } else {
+        this.audioState = "off";
+        this.audioError = null;
+      }
+      this.emit("audio-change", this.currentAudioState);
 
       const client = this.startScrcpyClientFn
         ? await this.startScrcpyClientFn(this.adbClient, options)
@@ -445,6 +545,9 @@ export class ScrcpyEngine extends EventEmitter {
       });
 
       this.consumeVideoStream(client, video.stream);
+      if (audioProfile.enabled && client.audioStream) {
+        this.attachAudioStream(client, client.audioStream);
+      }
     } catch (err) {
       this.streaming = false;
       this.serverPushed = false;
@@ -536,6 +639,68 @@ export class ScrcpyEngine extends EventEmitter {
     })();
   }
 
+  private attachAudioStream(
+    client: AdbScrcpyClient<AdbScrcpyOptions3_2<true>>,
+    audioPromise: NonNullable<AdbScrcpyClient<AdbScrcpyOptions3_2<true>>["audioStream"]>
+  ): void {
+    void (async () => {
+      try {
+        const meta = await audioPromise;
+        if (!this.running || this.scrcpyClient !== client) return;
+
+        if (meta.type === "disabled") {
+          this.audioState = "unsupported";
+          this.audioError = "当前设备不支持音频转发（需 Android 11+）";
+          this.emit("audio-change", this.currentAudioState);
+          this.emit("status", { level: "warn", message: this.audioError });
+          return;
+        }
+        if (meta.type === "errored") {
+          this.audioState = "error";
+          this.audioError =
+            this.audioMode === "both"
+              ? "当前设备不支持「两边同时出声」（需 Android 13+），可改选「仅电脑出声」或「仅手机出声」"
+              : "手机端音频采集失败（需 Android 11+，部分通话/加密应用禁止采集）";
+          this.emit("audio-change", this.currentAudioState);
+          this.emit("status", { level: "warn", message: this.audioError });
+          return;
+        }
+
+        this.audioState = "streaming";
+        this.audioError = null;
+        this.emit("audio-change", this.currentAudioState);
+
+        const reader = meta.stream.getReader();
+        try {
+          while (this.running && this.scrcpyClient === client) {
+            const { done, value } = await reader.read();
+            if (done || !value) break;
+            if (value.type === "configuration") continue;
+            if (!value.data || value.data.byteLength === 0) continue;
+            // In `mute-all`, keep draining the ADB audio pipe so the phone stays quiet without sending bytes over WS
+            if (!resolveAudioCaptureProfile(this.audioMode).forwardToPc) continue;
+            this.emit("frame", {
+              kind: "scrcpy-audio",
+              codec: "raw",
+              sampleRate: SCRCPY_RAW_AUDIO_SAMPLE_RATE,
+              channels: SCRCPY_RAW_AUDIO_CHANNELS,
+              pts: value.pts ?? 0n,
+              data: value.data,
+            } satisfies VideoFramePacket);
+          }
+        } finally {
+          reader.releaseLock();
+        }
+      } catch (err) {
+        if (this.running && this.scrcpyClient === client) {
+          this.audioState = "error";
+          this.audioError = `音频流中断：${err instanceof Error ? err.message : String(err)}`;
+          this.emit("audio-change", this.currentAudioState);
+        }
+      }
+    })();
+  }
+
   private armVirtualDisplayWatchdog(): void {
     if (this.virtualWatchdogTimer) {
       clearTimeout(this.virtualWatchdogTimer);
@@ -597,6 +762,8 @@ export class ScrcpyEngine extends EventEmitter {
       this.keyframeRecoveryTimer = null;
     }
     this.streaming = false;
+    this.audioState = "off";
+    this.audioError = null;
     const client = this.scrcpyClient;
     this.scrcpyClient = null;
     if (client) {

@@ -136,6 +136,12 @@ export function encodeBinaryVideoFrame(pkt: VideoFramePacket): Buffer {
     header.writeUInt32BE(0, 5);
     header.writeUInt32BE(pkt.displayId >>> 0, 9);
     header[13] = pkt.keyframe ? 1 : 0;
+  } else if (pkt.kind === "scrcpy-audio") {
+    header[0] = 5;
+    header.writeUInt32BE((pkt.sampleRate || 48000) >>> 0, 1);
+    header.writeUInt32BE((pkt.channels || 2) >>> 0, 5);
+    header.writeUInt32BE(0, 9);
+    header[13] = 0; // 0 = raw s16le PCM
   } else {
     header[0] = 3;
     header.writeUInt32BE(pkt.width >>> 0, 1);
@@ -180,6 +186,16 @@ export function decodeBinaryVideoFrame(buf: Buffer | Uint8Array): VideoFramePack
       keyframe: (flags & 1) !== 0,
       pts: 0n,
       displayId,
+      data,
+    };
+  }
+  if (kindByte === 5) {
+    return {
+      kind: "scrcpy-audio",
+      codec: "raw",
+      sampleRate: width > 0 ? width : 48000,
+      channels: height > 0 ? height : 2,
+      pts: 0n,
       data,
     };
   }

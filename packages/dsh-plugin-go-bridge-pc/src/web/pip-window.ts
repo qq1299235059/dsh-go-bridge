@@ -4,7 +4,7 @@ import {
   WebCodecsVideoDecoder,
   WebGLVideoFrameRenderer,
 } from "@yume-chan/scrcpy-decoder-webcodecs";
-import type { ControlMode, QualityPreset, ScreenControlCommand } from "@dsh-go-bridge/core";
+import type { AudioOutputMode, ControlMode, QualityPreset, ScreenControlCommand } from "@dsh-go-bridge/core";
 import { DSH_NATIVE_STYLES } from "./dsh-native-styles.js";
 import { API_BASE } from "./useBridgeClient.js";
 
@@ -18,12 +18,14 @@ export interface OpenPhonePipOptions {
   deviceTitle: string;
   controlMode: ControlMode;
   qualityPreset: QualityPreset;
+  audioMode: AudioOutputMode;
   activeDisplayId: number;
   initialDims: { width: number; height: number };
   registerFrameHandler: (fn: (buf: ArrayBuffer) => void) => () => void;
   onSendControl: (cmd: ScreenControlCommand) => void;
   onSwitchControlMode: (mode: ControlMode) => Promise<void>;
   onChangeQuality: (preset: QualityPreset) => Promise<void>;
+  onChangeAudioMode: (mode: AudioOutputMode) => Promise<void>;
   onRequestKeyframe: () => void;
   onClose: () => void;
 }
@@ -34,6 +36,7 @@ export interface PhonePipController {
     deviceTitle?: string;
     controlMode?: ControlMode;
     qualityPreset?: QualityPreset;
+    audioMode?: AudioOutputMode;
     activeDisplayId?: number;
     rttMs?: number | null;
   }) => void;
@@ -136,6 +139,7 @@ export async function openPhonePipWindow(options: OpenPhonePipOptions): Promise<
 
   let currentControlMode: ControlMode = options.controlMode;
   let currentQuality: QualityPreset = options.qualityPreset;
+  let currentAudioMode: AudioOutputMode = options.audioMode;
   let currentDisplayId = options.activeDisplayId;
   let currentRttMs: number | null = null;
   let screenAwake = true;
@@ -188,6 +192,28 @@ export async function openPhonePipWindow(options: OpenPhonePipOptions): Promise<
     void options.onChangeQuality(next);
   });
 
+  const audioSelect = doc.createElement("select");
+  audioSelect.className = "dshgb-quality-select";
+  audioSelect.setAttribute("aria-label", "声音输出模式");
+  audioSelect.title = "声音输出（仅手机 / 仅电脑 / 两边同时 / 两边静音）";
+  for (const [val, label] of [
+    ["phone-only", "仅手机声"],
+    ["pc-only", "仅电脑声"],
+    ["both", "双端同时声"],
+    ["mute-all", "两边静音"],
+  ] as const) {
+    const opt = doc.createElement("option");
+    opt.value = val;
+    opt.textContent = label;
+    if (val === currentAudioMode) opt.selected = true;
+    audioSelect.appendChild(opt);
+  }
+  audioSelect.addEventListener("change", () => {
+    const next = audioSelect.value as AudioOutputMode;
+    currentAudioMode = next;
+    void options.onChangeAudioMode(next);
+  });
+
   const takeoverBtn = doc.createElement("button");
   takeoverBtn.type = "button";
   takeoverBtn.className = `dshgb-ghost-btn ${currentControlMode === "takeover" ? "active" : ""}`;
@@ -208,7 +234,7 @@ export async function openPhonePipWindow(options: OpenPhonePipOptions): Promise<
     teardown(true);
   });
 
-  rightGroup.append(qualitySelect, takeoverBtn, dockBtn);
+  rightGroup.append(audioSelect, qualitySelect, takeoverBtn, dockBtn);
   topbar.append(leftGroup, rightGroup);
 
   const stageWrap = doc.createElement("div");
@@ -591,6 +617,10 @@ export async function openPhonePipWindow(options: OpenPhonePipOptions): Promise<
       if (patch.qualityPreset && patch.qualityPreset !== currentQuality) {
         currentQuality = patch.qualityPreset;
         qualitySelect.value = patch.qualityPreset;
+      }
+      if (patch.audioMode && patch.audioMode !== currentAudioMode) {
+        currentAudioMode = patch.audioMode;
+        audioSelect.value = patch.audioMode;
       }
       if (typeof patch.activeDisplayId === "number") {
         currentDisplayId = patch.activeDisplayId;
