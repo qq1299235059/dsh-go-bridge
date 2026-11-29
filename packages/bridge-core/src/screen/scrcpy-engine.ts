@@ -1,7 +1,7 @@
 import { EventEmitter } from "node:events";
 import { createReadStream, existsSync } from "node:fs";
 import type { Adb } from "@yume-chan/adb";
-import { AdbScrcpyClient, AdbScrcpyOptions3_2 } from "@yume-chan/adb-scrcpy";
+import { AdbScrcpyClient, AdbScrcpyOptions3_3_3 } from "@yume-chan/adb-scrcpy";
 import {
   AndroidKeyCode,
   AndroidKeyEventAction,
@@ -27,7 +27,7 @@ import {
 } from "../types.js";
 import { InputGate } from "./input-gate.js";
 
-const REMOTE_SERVER_PATH = "/data/local/tmp/dsh-bridge-scrcpy-server.jar";
+const REMOTE_SERVER_PATH = "/data/local/tmp/dsh-bridge-scrcpy-server-v3.3.3.jar";
 const SELF_HEAL_DELAYS_MS = [500, 1000, 2000, 4000] as const;
 const SCRCPY_RAW_AUDIO_SAMPLE_RATE = 48000;
 const SCRCPY_RAW_AUDIO_CHANNELS = 2;
@@ -75,8 +75,8 @@ export interface ScrcpyEngineOptions {
   /** Optional custom starter for unit tests. */
   startScrcpyClient?: (
     adbClient: Adb,
-    options: AdbScrcpyOptions3_2<true>
-  ) => Promise<AdbScrcpyClient<AdbScrcpyOptions3_2<true>>>;
+    options: AdbScrcpyOptions3_3_3<true>
+  ) => Promise<AdbScrcpyClient<AdbScrcpyOptions3_3_3<true>>>;
 }
 
 export interface ScrcpyEngineStatus {
@@ -119,8 +119,9 @@ export class ScrcpyEngine extends EventEmitter {
   private audioMode: AudioOutputMode;
   private audioState: AudioStreamState = "off";
   private audioError: string | null = null;
+  private audioFallbackVideoOnly = false;
   private adbClient: Adb | null = null;
-  private scrcpyClient: AdbScrcpyClient<AdbScrcpyOptions3_2<true>> | null = null;
+  private scrcpyClient: AdbScrcpyClient<AdbScrcpyOptions3_3_3<true>> | null = null;
   private serverPushed = false;
 
   private running = false;
@@ -237,9 +238,12 @@ export class ScrcpyEngine extends EventEmitter {
     const prevProfile = resolveAudioCaptureProfile(this.audioMode);
     const nextProfile = resolveAudioCaptureProfile(normalized);
     const modeChanged = normalized !== this.audioMode;
+    const wasFallback = this.audioFallbackVideoOnly;
     this.audioMode = normalized;
+    this.audioFallbackVideoOnly = false;
 
     const needsRestart =
+      (wasFallback && nextProfile.enabled) ||
       prevProfile.enabled !== nextProfile.enabled ||
       (nextProfile.enabled && (prevProfile.source !== nextProfile.source || prevProfile.dup !== nextProfile.dup));
 
@@ -481,10 +485,11 @@ export class ScrcpyEngine extends EventEmitter {
 
       const profile = SCRCPY_QUALITY_PROFILES[this.quality];
       const audioProfile = resolveAudioCaptureProfile(this.audioMode);
-      const options = new AdbScrcpyOptions3_2({
+      const wantAudio = audioProfile.enabled && !this.audioFallbackVideoOnly;
+      const options = new AdbScrcpyOptions3_3_3({
         video: true,
-        audio: audioProfile.enabled,
-        ...(audioProfile.enabled
+        audio: wantAudio,
+        ...(wantAudio
           ? {
               audioCodec: "raw" as const,
               audioSource: audioProfile.source,
@@ -508,45 +513,89 @@ export class ScrcpyEngine extends EventEmitter {
         cleanup: false,
       });
 
-      if (audioProfile.enabled) {
+      if (wantAudio) {
         this.audioState = "starting";
         this.audioError = null;
-      } else {
+      } else if (!audioProfile.enabled) {
         this.audioState = "off";
         this.audioError = null;
       }
       this.emit("audio-change", this.currentAudioState);
 
-      const client = this.startScrcpyClientFn
-        ? await this.startScrcpyClientFn(this.adbClient, options)
-        : await AdbScrcpyClient.start(this.adbClient, REMOTE_SERVER_PATH, options);
+      let startedClient: AdbScrcpyClient<AdbScrcpyOptions3_3_3<true>> | null = null;
+      const serverLogs: string[] = [];
+      try {
+        const client = this.startScrcpyClientFn
+          ? await this.startScrcpyClientFn(this.adbClient, options)
+          : await AdbScrcpyClient.start(this.adbClient, REMOTE_SERVER_PATH, options);
+        startedClient = client;
 
-      if (!this.running) {
-        await client.close().catch(() => {});
-        return;
-      }
+        // Always drain server stdout/stderr so Android never blocks on a full pipe and diagnostics stay available
+        if (client.output) {
+          void (async () => {
+            const reader = client.output.getReader();
+            try {
+              while (true) {
+                const { done, value } = await reader.read();
+                if (done) break;
+                if (typeof value === "string" && value.trim()) {
+                  serverLogs.push(value.trim());
+                  if (serverLogs.length > 20) serverLogs.shift();
+                }
+              }
+            } catch {
+              // Stream closed.
+            } finally {
+              reader.releaseLock();
+            }
+          })();
+        }
 
-      this.scrcpyClient = client;
-      this.streaming = true;
-      this.healAttempt = 0;
-      this.lastFrameAt = Date.now();
-      this.startHeartbeatLoop();
-      this.armVirtualDisplayWatchdog();
+        if (!this.running) {
+          await client.close().catch(() => {});
+          return;
+        }
 
-      const videoPromise = client.videoStream;
-      if (!videoPromise) throw new Error("Scrcpy videoStream 不可用");
-      const video = await videoPromise;
-      if (video.width > 0) this.videoWidth = video.width;
-      if (video.height > 0) this.videoHeight = video.height;
+        const videoPromise = client.videoStream;
+        if (!videoPromise) throw new Error("Scrcpy videoStream 不可用");
+        const video = await videoPromise;
 
-      this.emit("status", {
-        level: "info",
-        message: `Scrcpy H.264 投屏已就绪 (${profile.shortLabel} · display=${this.displayId})`,
-      });
+        this.scrcpyClient = client;
+        this.streaming = true;
+        this.healAttempt = 0;
+        this.lastFrameAt = Date.now();
+        this.startHeartbeatLoop();
+        this.armVirtualDisplayWatchdog();
 
-      this.consumeVideoStream(client, video.stream);
-      if (audioProfile.enabled && client.audioStream) {
-        this.attachAudioStream(client, client.audioStream);
+        if (video.width > 0) this.videoWidth = video.width;
+        if (video.height > 0) this.videoHeight = video.height;
+
+        this.emit("status", {
+          level: "info",
+          message: `Scrcpy H.264 投屏已就绪 (${profile.shortLabel} · display=${this.displayId})`,
+        });
+
+        this.consumeVideoStream(client, video.stream);
+        if (wantAudio && client.audioStream) {
+          this.attachAudioStream(client, client.audioStream);
+        }
+      } catch (err) {
+        if (startedClient && this.scrcpyClient !== startedClient) {
+          await startedClient.close().catch(() => {});
+        }
+        if (wantAudio && this.running) {
+          this.audioFallbackVideoOnly = true;
+          this.audioState = "unsupported";
+          const detail = serverLogs.find((l) => /ERROR|Exception/i.test(l));
+          this.audioError = detail
+            ? `当前手机不支持此音频采集模式（${detail.slice(0, 80)}），已自动切回纯画面高清投屏`
+            : "当前手机系统暂不支持此音频采集模式，已自动切回纯画面高清投屏";
+          this.emit("audio-change", this.currentAudioState);
+          this.emit("status", { level: "warn", message: this.audioError });
+          this.pendingRestartReason = "audio-fallback-video-only";
+          return;
+        }
+        throw err;
       }
     } catch (err) {
       this.streaming = false;
@@ -567,7 +616,7 @@ export class ScrcpyEngine extends EventEmitter {
   }
 
   private consumeVideoStream(
-    client: AdbScrcpyClient<AdbScrcpyOptions3_2<true>>,
+    client: AdbScrcpyClient<AdbScrcpyOptions3_3_3<true>>,
     stream: ReadableStream<{
       type: "configuration" | "data";
       data: Uint8Array;
@@ -640,8 +689,8 @@ export class ScrcpyEngine extends EventEmitter {
   }
 
   private attachAudioStream(
-    client: AdbScrcpyClient<AdbScrcpyOptions3_2<true>>,
-    audioPromise: NonNullable<AdbScrcpyClient<AdbScrcpyOptions3_2<true>>["audioStream"]>
+    client: AdbScrcpyClient<AdbScrcpyOptions3_3_3<true>>,
+    audioPromise: NonNullable<AdbScrcpyClient<AdbScrcpyOptions3_3_3<true>>["audioStream"]>
   ): void {
     void (async () => {
       try {
@@ -762,8 +811,10 @@ export class ScrcpyEngine extends EventEmitter {
       this.keyframeRecoveryTimer = null;
     }
     this.streaming = false;
-    this.audioState = "off";
-    this.audioError = null;
+    if (!this.running || !this.audioFallbackVideoOnly) {
+      this.audioState = "off";
+      this.audioError = null;
+    }
     const client = this.scrcpyClient;
     this.scrcpyClient = null;
     if (client) {

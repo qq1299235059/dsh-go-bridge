@@ -65,7 +65,15 @@ export interface PairResponse {
 }
 
 export interface BridgeEventMessage {
-  type: "hello" | "tools_changed" | "skills_changed" | "token_revoked" | "handoff_requested" | "selfcheck_updated" | "pong";
+  type:
+    | "hello"
+    | "tools_changed"
+    | "skills_changed"
+    | "token_revoked"
+    | "phone_disconnected"
+    | "handoff_requested"
+    | "selfcheck_updated"
+    | "pong";
   [key: string]: unknown;
 }
 
@@ -257,6 +265,14 @@ export class BridgeClient extends EventEmitter {
     });
   }
 
+  async resumeBridge(): Promise<{ ok: boolean; pausedByPhone?: boolean }> {
+    return this.requestJson<{ ok: boolean; pausedByPhone?: boolean }>("POST", "/bridge/v1/resume", {
+      body: {},
+      auth: true,
+      timeoutMs: 5000,
+    });
+  }
+
   async listMirrorSessions(): Promise<Array<{ pcSessionId: string; phoneSessionId: string; updatedAt: number }>> {
     const res = await this.requestJson<{ sessions?: Array<{ pcSessionId: string; phoneSessionId: string; updatedAt: number }> }>(
       "GET",
@@ -440,6 +456,10 @@ export class BridgeClient extends EventEmitter {
           this.closed = true;
           this.emit("revoked", msg);
           ws.close();
+        } else if (msg.type === "phone_disconnected") {
+          this.closed = true;
+          this.emit("phone-disconnected", msg);
+          ws.close();
         } else if (msg.type === "tools_changed") {
           this.emit("tools-changed", msg);
         } else if (msg.type === "skills_changed") {
@@ -456,6 +476,9 @@ export class BridgeClient extends EventEmitter {
       if (res.statusCode === 401 || res.statusCode === 403) {
         this.closed = true;
         this.emit("revoked", { type: "token_revoked", status: res.statusCode });
+      } else if (res.statusCode === 503) {
+        this.closed = true;
+        this.emit("phone-disconnected", { type: "phone_disconnected", status: res.statusCode });
       }
     });
 
@@ -465,6 +488,11 @@ export class BridgeClient extends EventEmitter {
       if (code === 4401) {
         this.closed = true;
         this.emit("revoked", { type: "token_revoked", code });
+        return;
+      }
+      if (code === 4408) {
+        this.closed = true;
+        this.emit("phone-disconnected", { type: "phone_disconnected", code });
         return;
       }
       if (!this.closed) {

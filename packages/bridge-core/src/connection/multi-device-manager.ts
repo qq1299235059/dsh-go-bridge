@@ -99,6 +99,7 @@ export class MultiDeviceManager extends EventEmitter {
   private readonly createClientFn: NonNullable<MultiDeviceManagerOptions["createClient"]>;
 
   private readonly slots = new Map<string, DeviceConnectionSlot>();
+  private readonly explicitResumeIds = new Set<string>();
   private activeDeviceId: string | null = null;
   private devices: AdbDeviceInfo[] = [];
   private mdnsServices: AdbMdnsService[] = [];
@@ -430,6 +431,7 @@ export class MultiDeviceManager extends EventEmitter {
     this.syncSlotsFromVault();
 
     if (deviceId) {
+      this.explicitResumeIds.add(deviceId);
       const slot = this.slots.get(deviceId);
       if (slot) {
         slot.manualDisconnected = false;
@@ -439,6 +441,7 @@ export class MultiDeviceManager extends EventEmitter {
       }
     } else {
       for (const slot of this.slots.values()) {
+        this.explicitResumeIds.add(slot.deviceId);
         slot.manualDisconnected = false;
         slot.errorMessage = null;
         if (slot.state === "disconnected") {
@@ -553,7 +556,9 @@ export class MultiDeviceManager extends EventEmitter {
           const { rttMs, health } = await slot.client.pingWithHealth(3000);
           slot.rttMs = rttMs;
           slot.health = health;
-          slot.deviceName = health.deviceName || slot.deviceName;
+          if (health.deviceName && !/^(localhost|android|unknown|127\.0\.0\.1)$/i.test(health.deviceName.trim())) {
+            slot.deviceName = health.deviceName.trim();
+          }
           this.emit("health", { deviceId: slot.deviceId, rttMs, health });
         } catch (err) {
           if (err instanceof BridgeHttpError && err.status === 401) {
@@ -695,9 +700,16 @@ export class MultiDeviceManager extends EventEmitter {
     }
 
     const existingSlot = this.slots.get(health.bridgeInstanceId);
-    if (existingSlot?.manualDisconnected && !options.allowLocalPair) {
+    const explicitResume = this.explicitResumeIds.has(health.bridgeInstanceId);
+    if (existingSlot?.manualDisconnected && !options.allowLocalPair && !explicitResume) {
       client.close();
       throw new BridgeHttpError(503, "manual_disconnected", "Device manually disconnected", false);
+    }
+
+    if (health.pausedByPhone && !options.allowLocalPair && !explicitResume) {
+      client.close();
+      await this.handleSlotPhoneDisconnected(health.bridgeInstanceId);
+      throw new BridgeHttpError(503, "paused_by_phone", "手机端已主动暂停连接", false);
     }
 
     let stored = this.vault.findByFingerprint({
@@ -713,15 +725,25 @@ export class MultiDeviceManager extends EventEmitter {
 
     if (stored) {
       client.setToken(stored.clientToken);
+      if (explicitResume && health.pausedByPhone) {
+        try {
+          await client.resumeBridge?.();
+        } catch {
+          // Best-effort resume on older phone plugins.
+        }
+      }
       try {
         await client.listTools();
       } catch (err) {
         client.close();
         if (err instanceof BridgeHttpError && err.status === 401) {
           this.handleSlotRevoked(health.bridgeInstanceId);
+        } else if (err instanceof BridgeHttpError && err.code === "paused_by_phone") {
+          await this.handleSlotPhoneDisconnected(health.bridgeInstanceId);
         }
         throw err;
       }
+      this.explicitResumeIds.delete(health.bridgeInstanceId);
     } else if (options.allowLocalPair) {
       const transportTag = dev.transport === "usb" ? "adb-usb" : "adb-wireless";
       let pairRes;
@@ -758,8 +780,17 @@ export class MultiDeviceManager extends EventEmitter {
       throw new BridgeHttpError(401, "unpaired_device", "设备尚未配对", false);
     }
 
+    const cleanName = (raw?: string | null): string | null => {
+      const s = typeof raw === "string" ? raw.trim() : "";
+      if (!s) return null;
+      if (/^(localhost|android|unknown|127\.0\.0\.1)$/i.test(s)) return null;
+      return s;
+    };
+    const resolvedDeviceName =
+      cleanName(health.deviceName) || cleanName(dev.model) || cleanName(stored.deviceName) || "Android Phone";
+
     this.vault.updateMetadata(health.bridgeInstanceId, {
-      deviceName: health.deviceName || dev.model || stored.deviceName,
+      deviceName: resolvedDeviceName,
       androidId: dev.androidId ?? health.selfCheck?.androidId,
       roSerial: dev.roSerial ?? health.selfCheck?.roSerial,
       lastSerial: dev.serial,
@@ -775,7 +806,7 @@ export class MultiDeviceManager extends EventEmitter {
       await this.teardownSlotLink(slot, false);
     }
 
-    slot.deviceName = health.deviceName || dev.model || stored.deviceName;
+    slot.deviceName = resolvedDeviceName;
     slot.serial = dev.serial;
     slot.transport = dev.transport;
     slot.forward = forward;
@@ -790,6 +821,9 @@ export class MultiDeviceManager extends EventEmitter {
     const deviceId = slot.deviceId;
     client.on("revoked", () => {
       this.handleSlotRevoked(deviceId);
+    });
+    client.on("phone-disconnected", () => {
+      void this.handleSlotPhoneDisconnected(deviceId);
     });
     client.on("tools-changed", (msg) => {
       this.emit("tools-changed", { deviceId, ...msg });
@@ -813,6 +847,33 @@ export class MultiDeviceManager extends EventEmitter {
     this.emit("ready", { deviceId, serial: dev.serial, transport: dev.transport, client, health });
     this.emitState();
     return slot;
+  }
+
+  private async handleSlotPhoneDisconnected(deviceId: string): Promise<void> {
+    const slot = this.slots.get(deviceId);
+    if (!slot) return;
+    this.explicitResumeIds.delete(deviceId);
+    slot.manualDisconnected = true;
+    this.rejectSlotWaiters(
+      slot,
+      new BridgeHttpError(503, "paused_by_phone", `手机「${slot.deviceName}」已主动断开连接`, false)
+    );
+    await this.teardownSlotLink(slot, true);
+    slot.health = null;
+    slot.rttMs = null;
+    slot.errorMessage = null;
+    slot.state = "disconnected";
+    slot.statusDetail = "手机端已主动断开连接（配对已保留，点击「连接」可恢复）";
+    if (this.activeDeviceId === deviceId) {
+      const nextReady = [...this.slots.values()].find(
+        (s) => s.deviceId !== deviceId && s.state === "ready"
+      );
+      if (nextReady) {
+        this.activeDeviceId = nextReady.deviceId;
+        this.emit("active-device-changed", { prevDeviceId: deviceId, deviceId: nextReady.deviceId });
+      }
+    }
+    this.emitState();
   }
 
   private handleSlotRevoked(deviceId: string): void {

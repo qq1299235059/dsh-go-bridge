@@ -28,6 +28,7 @@ function buildPanelView(caps) {
       {
         type: "keyValue",
         items: [
+          [zh ? "连接状态" : "Status", { $: "data.bridgeStatusText" }],
           [zh ? "监听地址" : "Listen", { $: "data.bridgePort" }],
           [zh ? "Wi-Fi IP" : "LAN IP", { $: "data.lanIp" }],
           [zh ? "备用配对码" : "Fallback Code", { $: "data.pairingCodeDisplay" }],
@@ -36,13 +37,15 @@ function buildPanelView(caps) {
       {
         type: "actions",
         items: [
+          { label: zh ? "断开连接" : "Disconnect", icon: "link_off", action: "disconnect-all" },
+          { label: zh ? "恢复连接" : "Resume", icon: "link", action: "resume-bridge" },
           { label: zh ? "刷新状态" : "Refresh", icon: "refresh", action: "refresh-check" },
           { label: zh ? "生成备用配对码" : "New Code", icon: "qr", action: "generate-code" },
         ],
       },
       {
         type: "text",
-        text: zh ? "已授权电脑（点击单行立即撤销）" : "Authorized PCs (tap to revoke)",
+        text: zh ? "已授权电脑（在线设备点击断开，离线设备点击撤销）" : "Authorized PCs (tap online to disconnect, offline to revoke)",
         tone: "muted",
       },
       {
@@ -64,19 +67,33 @@ function buildPanelData({ authStore, bridgeServer, toolProxy, locale }) {
   const pairing = authStore.getActivePairing();
   const sc = bridgeServer.lastSelfCheck;
 
+  const paused = Boolean(bridgeServer.pausedByPhone);
   return {
     authorizedCount: String(clients.length),
     onlineCount: String(onlineSet.size),
     toolsCount: String(toolProxy.listDefinitions().length),
+    bridgeStatusText: paused
+      ? zh
+        ? "已主动断开（暂停接收连接）"
+        : "Disconnected (Paused)"
+      : onlineSet.size > 0
+        ? zh
+          ? `已连接 ${onlineSet.size} 台电脑`
+          : `${onlineSet.size} PC(s) connected`
+        : zh
+          ? "就绪（等待电脑连接）"
+          : "Ready",
     pairingCodeDisplay: pairing ? pairing.code : zh ? "ADB 直连免填" : "Auto via ADB",
     bridgePort: `${bridgeServer.bindHost || "127.0.0.1"}:${bridgeServer.port ?? bridgeServer.preferredPort}`,
     lanIp: sc?.lanIps?.length ? sc.lanIps.join(", ") : zh ? "无 Wi-Fi" : "No Wi-Fi",
     clients: clients.map((c) => ({
       title: `${c.clientName} (${c.platform})`,
-      subtitle: `${c.online ? (zh ? "在线" : "Online") : zh ? "离线" : "Offline"} · ${formatRelativeTime(c.lastUsedAt, zh)}`,
-      trailing: zh ? "撤销" : "Revoke",
+      subtitle: `${c.online ? (zh ? "在线" : "Online") : paused ? (zh ? "已断开（暂停）" : "Disconnected") : zh ? "离线" : "Offline"} · ${formatRelativeTime(c.lastUsedAt, zh)}`,
+      trailing: c.online ? (zh ? "断开" : "Disconnect") : zh ? "撤销" : "Revoke",
       icon: "computer",
-      action: { id: "revoke-client", args: { clientId: c.clientId } },
+      action: c.online
+        ? { id: "disconnect-client", args: { clientId: c.clientId } }
+        : { id: "revoke-client", args: { clientId: c.clientId } },
     })),
   };
 }
@@ -108,6 +125,37 @@ export function registerDshGoNativeUi(ctx, { authStore, bridgeServer, toolProxy 
       data: (_scope, emit, caps) =>
         watch(() => emit(buildPanelData({ authStore, bridgeServer, toolProxy, locale: caps?.locale }))),
       actions: {
+        "disconnect-all": (_scope, event) => {
+          const zh = !String(event?.locale || "zh").startsWith("en");
+          bridgeServer.disconnectAll({ pause: true });
+          notifyAll();
+          return {
+            type: "toast",
+            text: zh ? "已主动断开连接并暂停自动重连（保留配对）" : "Disconnected and paused auto-reconnect",
+          };
+        },
+        "resume-bridge": (_scope, event) => {
+          const zh = !String(event?.locale || "zh").startsWith("en");
+          bridgeServer.resumeConnections();
+          notifyAll();
+          return {
+            type: "toast",
+            text: zh ? "已恢复允许电脑连接" : "Bridge resumed for PC connections",
+          };
+        },
+        "disconnect-client": (_scope, event) => {
+          const zh = !String(event?.locale || "zh").startsWith("en");
+          const clientId = event?.args?.clientId;
+          if (typeof clientId !== "string" || !clientId) {
+            return { type: "toast", text: zh ? "未指定设备 ID" : "Missing clientId" };
+          }
+          bridgeServer.disconnectClients([clientId], { pause: true });
+          notifyAll();
+          return {
+            type: "toast",
+            text: zh ? "已断开该电脑连接（配对已保留）" : "PC disconnected (pairing kept)",
+          };
+        },
         "generate-code": (_scope, event) => {
           const zh = !String(event?.locale || "zh").startsWith("en");
           const created = authStore.generatePairingCode();
@@ -153,8 +201,12 @@ export function registerDshGoNativeUi(ctx, { authStore, bridgeServer, toolProxy 
         const zh = !String(caps?.locale || "zh").startsWith("en");
         const online = bridgeServer.getOnlineClientIds().size;
         const total = authStore.state.clients.length;
-        const text =
-          online > 0
+        const paused = Boolean(bridgeServer.pausedByPhone);
+        const text = paused
+          ? zh
+            ? "PC 桥接 · 已断开"
+            : "PC Bridge · Paused"
+          : online > 0
             ? zh
               ? `PC 桥接 · ${online} 台在线`
               : `PC Bridge · ${online} online`

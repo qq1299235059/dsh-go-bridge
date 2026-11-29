@@ -228,6 +228,7 @@ export interface PhoneHealth {
   pairingActive: boolean;
   pairedClientsCount: number;
   exposedToolsCount: number;
+  pausedByPhone?: boolean;
   selfCheck?: PhoneDeviceSelfCheck;
 }
 

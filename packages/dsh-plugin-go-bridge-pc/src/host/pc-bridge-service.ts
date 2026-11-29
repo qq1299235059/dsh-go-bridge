@@ -46,10 +46,10 @@ import {
   type SyncedProxyToolInfo,
 } from "./reliable-tool-bus.js";
 
-const SCRCPY_VERSION = "3.2";
+const SCRCPY_VERSION = "3.3.3";
 const SCRCPY_DOWNLOAD_URL = `https://github.com/Genymobile/scrcpy/releases/download/v${SCRCPY_VERSION}/scrcpy-server-v${SCRCPY_VERSION}`;
-const SCRCPY_EXPECTED_SHA256 = "627804f320545668fb9f4074887e857517a5e8f814536f333a22e354516607d2";
-const SCRCPY_FIRST_FRAME_TIMEOUT_MS = 8000;
+const SCRCPY_EXPECTED_SHA256 = "7e70323ba7f259649dd4acce97ac4fefbae8102b2c6d91e2e7be613fd5354be0";
+const SCRCPY_FIRST_FRAME_TIMEOUT_MS = 10000;
 const SNAPSHOT_FALLBACK_INTERVAL_MS = 850;
 
 function getProxyUrlFromEnv(): string {

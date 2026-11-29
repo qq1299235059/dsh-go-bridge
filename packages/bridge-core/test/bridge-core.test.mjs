@@ -778,8 +778,74 @@ test("slugifyDeviceName & MultiDeviceManager: concurrent devices, isolation, and
     assert.equal(mgr.getSlot(remainingId)?.state, "ready");
     assert.equal(mgr.getSlot(targetActive)?.state, "disconnected");
 
+    // Phone-initiated disconnect on the remaining phone immediately disconnects it without unpairing
+    const remClient = mgr.getClient(remainingId);
+    assert.ok(remClient);
+    let disconnectedEvents = 0;
+    mgr.on("disconnected", () => {
+      disconnectedEvents += 1;
+    });
+    remClient.emit("phone-disconnected", { type: "phone_disconnected", code: 4408 });
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(mgr.getSlot(remainingId)?.state, "disconnected");
+    assert.equal(mgr.getSlot(remainingId)?.manualDisconnected, true);
+    assert.ok(disconnectedEvents >= 1);
+
     await mgr.stop();
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("ScrcpyEngine falls back to video-only immediately when audio capture fails on startup", async () => {
+  const seenAudioFlags = [];
+  let videoCtrl;
+  const mockAdb = {
+    async createAdbClient() {
+      return { async close() {} };
+    },
+    async runInputCommand() {
+      return "";
+    },
+  };
+
+  const engine = new ScrcpyEngine({
+    adbManager: mockAdb,
+    serial: "MOCK-A16-FALLBACK",
+    scrcpyServerPath: "mock.jar",
+    initialAudioMode: "mute-all",
+    heartbeatIntervalMs: 5000,
+    async startScrcpyClient(_adb, opts) {
+      seenAudioFlags.push(Boolean(opts.value.audio));
+      if (opts.value.audio) {
+        throw new Error("ExactReadable ended");
+      }
+      const vStream = new ReadableStream({
+        start(ctrl) {
+          videoCtrl = ctrl;
+        },
+      });
+      return {
+        videoStream: Promise.resolve({ width: 720, height: 1600, stream: vStream }),
+        controller: {
+          async injectTouch() {},
+          async injectKeyCode() {},
+          async injectScroll() {},
+          async injectText() {},
+          async setClipboard() {},
+          async setScreenPowerMode() {},
+        },
+        async close() {
+          try { videoCtrl?.close(); } catch {}
+        },
+      };
+    },
+  });
+
+  await engine.start();
+  await new Promise((r) => setTimeout(r, 80));
+  assert.deepEqual(seenAudioFlags, [true, false]);
+  assert.equal(engine.getStatus().streaming, true);
+  assert.equal(engine.currentAudioState.state, "unsupported");
+  await engine.stop();
 });

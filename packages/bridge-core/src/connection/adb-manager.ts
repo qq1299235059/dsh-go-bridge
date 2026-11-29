@@ -3,13 +3,184 @@ import { EventEmitter } from "node:events";
 import { existsSync } from "node:fs";
 import net from "node:net";
 import { promisify } from "node:util";
-import { Adb, AdbServerClient } from "@yume-chan/adb";
-import { AdbServerNodeTcpConnector } from "@yume-chan/adb-server-node-tcp";
+import { Adb, AdbServerClient, type AdbIncomingSocketHandler } from "@yume-chan/adb";
+import { MaybeConsumable, PushReadableStream, tryClose } from "@yume-chan/stream-extra";
 import { parseDumpsysDisplays } from "../adb/display-parser.js";
 import type { AdbDeviceInfo, AdbMdnsService, DisplayInfo } from "../types.js";
 import { parseAdbMdnsServices } from "./adb-mdns.js";
 
 const execFileAsync = promisify(execFile);
+
+function safeNodeSocketToConnection(socket: net.Socket): AdbServerClient.ServerConnection {
+  socket.setNoDelay(true);
+  // Keep a persistent error listener after connect so EPIPE / writeAfterFIN / ECONNRESET
+  // on a closed scrcpy/ADB stream NEVER becomes an uncaught exception that kills `dsh web`.
+  socket.on("error", () => {
+    // Surfaced cleanly via writable reject / readable close / closed promise.
+  });
+
+  const closed = new Promise<undefined>((resolve) => {
+    if (socket.destroyed) resolve(undefined);
+    else socket.once("close", () => resolve(undefined));
+  });
+
+  return {
+    readable: new PushReadableStream<Uint8Array>((controller) => {
+      socket.on("data", async (data: Buffer) => {
+        if (controller.abortSignal.aborted) return;
+        socket.pause();
+        try {
+          await controller.enqueue(new Uint8Array(data.buffer, data.byteOffset, data.byteLength));
+        } catch {
+          // Consumer cancelled.
+        }
+        if (!socket.destroyed) socket.resume();
+      });
+      socket.on("end", () => tryClose(controller));
+      socket.on("close", () => tryClose(controller));
+      socket.on("error", () => tryClose(controller));
+    }),
+    writable: new MaybeConsumable.WritableStream<Uint8Array>({
+      write: (chunk) =>
+        new Promise<void>((resolve, reject) => {
+          if (socket.destroyed || socket.writableEnded) {
+            reject(Object.assign(new Error("ADB socket already closed"), { code: "EPIPE" }));
+            return;
+          }
+          try {
+            socket.write(chunk, (err) => {
+              if (err) reject(err);
+              else resolve();
+            });
+          } catch (err) {
+            reject(err);
+          }
+        }),
+    }),
+    get closed() {
+      return closed;
+    },
+    close() {
+      try {
+        if (!socket.destroyed) socket.end();
+      } catch {
+        // Ignore close errors on already-ended sockets.
+      }
+    },
+  };
+}
+
+/**
+ * Crash-safe Node TCP connector for `AdbServerClient` replacing upstream
+ * `@yume-chan/adb-server-node-tcp`, which omits a post-connect `socket.on("error")`
+ * handler and lets `writeAfterFIN` (`EPIPE`) crash the host Node.js process.
+ */
+export class SafeAdbServerNodeTcpConnector implements AdbServerClient.ServerConnector {
+  readonly spec: net.SocketConnectOpts;
+  private readonly listeners = new Map<string, net.Server>();
+
+  constructor(spec: net.SocketConnectOpts) {
+    this.spec = spec;
+  }
+
+  async connect({ unref, signal }: AdbServerClient.ServerConnectionOptions = {}): Promise<AdbServerClient.ServerConnection> {
+    const socket = new net.Socket({ signal: signal as AbortSignal | undefined });
+    if (unref) socket.unref();
+    socket.connect(this.spec);
+    await new Promise<void>((resolve, reject) => {
+      const onConnect = () => {
+        socket.off("error", onError);
+        resolve();
+      };
+      const onError = (err: Error) => {
+        socket.off("connect", onConnect);
+        reject(err);
+      };
+      socket.once("connect", onConnect);
+      socket.once("error", onError);
+    });
+    return safeNodeSocketToConnection(socket);
+  }
+
+  async addReverseTunnel(handler: AdbIncomingSocketHandler, address?: string): Promise<string> {
+    const server = new net.Server((socket) => {
+      const connection = safeNodeSocketToConnection(socket);
+      void Promise.resolve(
+        handler({
+          service: address ?? "",
+          readable: connection.readable,
+          writable: connection.writable,
+          get closed() {
+            return connection.closed;
+          },
+          async close() {
+            await connection.close();
+          },
+        })
+      ).catch(() => {
+        try {
+          socket.end();
+        } catch {
+          // Ignore.
+        }
+      });
+    });
+
+    server.on("error", () => {
+      // Prevent unhandled server errors.
+    });
+
+    if (address) {
+      const url = new URL(address);
+      if (url.protocol === "tcp:") {
+        server.listen(Number.parseInt(url.port, 10), url.hostname);
+      } else if (url.protocol === "unix:") {
+        server.listen(url.pathname);
+      } else {
+        throw new TypeError(`Unsupported protocol ${url.protocol}`);
+      }
+    } else {
+      server.listen();
+    }
+
+    await new Promise<void>((resolve, reject) => {
+      server.once("listening", () => resolve());
+      server.once("error", (err) => reject(err));
+    });
+
+    const addr = server.address();
+    const resolved =
+      typeof addr === "string"
+        ? `unix:${addr}`
+        : addr
+          ? `tcp:${addr.port}`
+          : address || "tcp:0";
+    this.listeners.set(resolved, server);
+    return resolved;
+  }
+
+  removeReverseTunnel(address: string): void {
+    const server = this.listeners.get(address);
+    if (!server) return;
+    this.listeners.delete(address);
+    try {
+      server.close();
+    } catch {
+      // Ignore.
+    }
+  }
+
+  clearReverseTunnels(): void {
+    for (const server of this.listeners.values()) {
+      try {
+        server.close();
+      } catch {
+        // Ignore.
+      }
+    }
+    this.listeners.clear();
+  }
+}
 
 export interface ForwardMapping {
   serial: string;
@@ -94,7 +265,7 @@ export class AdbManager extends EventEmitter {
     this.adbBin = resolveAdbBinary(options.adbPath);
     this.adbHost = options.adbHost ?? "127.0.0.1";
     this.adbPort = options.adbPort ?? 5037;
-    const connector = new AdbServerNodeTcpConnector({
+    const connector = new SafeAdbServerNodeTcpConnector({
       host: this.adbHost,
       port: this.adbPort,
     });

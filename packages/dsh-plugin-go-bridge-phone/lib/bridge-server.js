@@ -202,6 +202,8 @@ export class PhoneBridgeServer {
     this.clientSockets = new Map();
     /** proxyToken -> { clientId, expiresAt } */
     this.proxyTokens = new Map();
+    /** When true, the phone user actively disconnected and paused background PC auto-reconnects. */
+    this.pausedByPhone = false;
   }
 
   getOnlineClientIds() {
@@ -278,6 +280,54 @@ export class PhoneBridgeServer {
       void this.toolProxy.endPhoneRun?.({ completion: "revoked" });
     }
     this.onStateChange?.();
+  }
+
+  /**
+   * Actively end active PC connection(s) from the phone WITHOUT revoking pairing credentials.
+   * Sends `phone_disconnected` + WS close 4408 so PC stops scrcpy & pauses auto-reconnect immediately.
+   */
+  disconnectClients(clientIds, { pause = true } = {}) {
+    const targetIds = Array.isArray(clientIds) && clientIds.length > 0
+      ? [...new Set(clientIds)]
+      : [...this.clientSockets.keys()];
+    let closedSockets = 0;
+
+    for (const cid of targetIds) {
+      for (const [token, grant] of this.proxyTokens.entries()) {
+        if (grant.clientId === cid) this.proxyTokens.delete(token);
+      }
+      const socks = this.clientSockets.get(cid);
+      if (!socks) continue;
+      for (const sock of [...socks]) {
+        sendWsText(sock, {
+          type: "phone_disconnected",
+          reason: "disconnected_by_phone",
+          paused: Boolean(pause),
+        });
+        closeWsWithCode(sock, 4408, "Disconnected by phone");
+        closedSockets += 1;
+      }
+      this.clientSockets.delete(cid);
+    }
+
+    if (pause) {
+      this.pausedByPhone = true;
+    }
+    if (this.clientSockets.size === 0) {
+      void this.toolProxy.endPhoneRun?.({ completion: "disconnected" });
+    }
+    this.onStateChange?.();
+    return { ok: true, disconnectedClients: targetIds.length, closedSockets, pausedByPhone: this.pausedByPhone };
+  }
+
+  disconnectAll({ pause = true } = {}) {
+    return this.disconnectClients(null, { pause });
+  }
+
+  resumeConnections() {
+    this.pausedByPhone = false;
+    this.onStateChange?.();
+    return { ok: true, pausedByPhone: false };
   }
 
   async start() {
@@ -380,6 +430,7 @@ export class PhoneBridgeServer {
           pairingActive: Boolean(this.authStore.getActivePairing()),
           pairedClientsCount: this.authStore.state.clients.length,
           exposedToolsCount: this.toolProxy.listDefinitions().length,
+          pausedByPhone: this.pausedByPhone,
           selfCheck: this.lastSelfCheck,
         });
       }
@@ -398,6 +449,7 @@ export class PhoneBridgeServer {
             retryable: false,
           });
         }
+        this.pausedByPhone = false;
         const result = this.authStore.issueClientToken({
           clientName: body.clientName || "PC DSH",
           platform: body.platform || "unknown",
@@ -417,6 +469,7 @@ export class PhoneBridgeServer {
         if (!outcome.ok) {
           return sendError(res, outcome.status, outcome.code, outcome.message, { retryable: false });
         }
+        this.pausedByPhone = false;
         return sendJson(res, 200, outcome.result);
       }
 
@@ -428,6 +481,34 @@ export class PhoneBridgeServer {
       // All remaining routes require a valid persistent Bearer auth token
       const client = this.requireAuth(req, res);
       if (!client) return;
+
+      if (path === "/bridge/v1/disconnect" && req.method === "POST") {
+        const body = await readJsonBody(req);
+        const out = this.disconnectClients(
+          body.all === true ? null : [client.clientId],
+          { pause: body.pause !== false }
+        );
+        return sendJson(res, 200, out);
+      }
+
+      if (path === "/bridge/v1/resume" && req.method === "POST") {
+        return sendJson(res, 200, this.resumeConnections());
+      }
+
+      if (
+        this.pausedByPhone &&
+        path !== "/bridge/v1/clients" &&
+        !path.startsWith("/bridge/v1/clients/") &&
+        path !== "/bridge/v1/phone-run-end"
+      ) {
+        return sendError(
+          res,
+          503,
+          "paused_by_phone",
+          "手机端已主动断开并暂停连接，请在手机端点击「恢复连接」或在电脑端点击「连接」恢复",
+          { retryable: false }
+        );
+      }
 
       if (path === "/bridge/v1/selfcheck" && req.method === "POST") {
         const selfCheck = await this.refreshSelfCheck();
@@ -596,6 +677,10 @@ export class PhoneBridgeServer {
       const client = this.authStore.verifyToken(token);
       if (!client) {
         socket.end("HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n");
+        return;
+      }
+      if (this.pausedByPhone) {
+        socket.end("HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n");
         return;
       }
       const key = req.headers["sec-websocket-key"];

@@ -693,6 +693,35 @@ test("PhoneMirrorSessionManager & bridge-server: 1:1 mirror turn streaming, imag
     assert.equal(abortRes.status, 200);
     assert.equal(abortRes.data.ok, true);
     assert.ok(cancelledCount >= 1);
+
+    // Phone-initiated active disconnect closes WS with 4408, pauses background probes, and resumes cleanly
+    const mockWs = createMockWsSocket();
+    bs.handleUpgrade(
+      {
+        url: `/bridge/v1/events?token=${encodeURIComponent(paired.data.clientToken)}`,
+        headers: { "sec-websocket-key": "dGhlIHNhbXBsZSBub25jZQ==" },
+        socket: { remoteAddress: "127.0.0.1" },
+      },
+      mockWs.sock,
+      Buffer.alloc(0)
+    );
+    assert.equal(mockWs.hasHandshake(), true);
+
+    const discOut = bs.disconnectAll({ pause: true });
+    assert.equal(discOut.ok, true);
+    assert.equal(discOut.pausedByPhone, true);
+    assert.ok(mockWs.frames.some((f) => f.opcode === 0x8 && f.closeCode === 4408));
+
+    const pausedTools = await dispatchInProcessHttp(bs, "GET", "/bridge/v1/tools", { headers: authHeaders });
+    assert.equal(pausedTools.status, 503);
+    assert.equal(pausedTools.data.error.code, "paused_by_phone");
+
+    const resumed = await dispatchInProcessHttp(bs, "POST", "/bridge/v1/resume", { headers: authHeaders, body: {} });
+    assert.equal(resumed.status, 200);
+    assert.equal(resumed.data.pausedByPhone, false);
+
+    const okTools = await dispatchInProcessHttp(bs, "GET", "/bridge/v1/tools", { headers: authHeaders });
+    assert.equal(okTools.status, 200);
   } finally {
     await handle.bridgeServer.stop();
     rmSync(dir, { recursive: true, force: true });

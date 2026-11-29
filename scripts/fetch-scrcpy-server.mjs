@@ -5,10 +5,10 @@ import https from "node:https";
 import { join, resolve } from "node:path";
 import { pipeline } from "node:stream/promises";
 
-// Official scrcpy v3.2 server binary (compatible with @yume-chan/scrcpy ScrcpyOptions3_2)
-const SCRCPY_VERSION = "3.2";
+// Official scrcpy v3.3.3 server binary (Android 16 compatible, matches @yume-chan/adb-scrcpy AdbScrcpyOptions3_3_3)
+const SCRCPY_VERSION = "3.3.3";
 const SCRCPY_URL = `https://github.com/Genymobile/scrcpy/releases/download/v${SCRCPY_VERSION}/scrcpy-server-v${SCRCPY_VERSION}`;
-const EXPECTED_SHA256 = "627804f320545668fb9f4074887e857517a5e8f814536f333a22e354516607d2";
+const EXPECTED_SHA256 = "7e70323ba7f259649dd4acce97ac4fefbae8102b2c6d91e2e7be613fd5354be0";
 
 const root = resolve(import.meta.dirname, "..");
 const outDir = join(root, "packages", "dsh-plugin-go-bridge-pc", "resources", "scrcpy");

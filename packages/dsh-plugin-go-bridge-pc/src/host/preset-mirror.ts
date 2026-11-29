@@ -422,8 +422,8 @@ export function mountMirrorPresetForController(
     }
   }
 
-  const sp = ctx.systemPrompt ?? (ctx.get?.("systemPrompt") as MirrorPresetContext["systemPrompt"] | undefined);
-  if (sp && typeof sp.section === "function") {
+  const registerPromptSection = (sp: MirrorPresetContext["systemPrompt"] | undefined) => {
+    if (!sp || typeof sp.section !== "function") return;
     disposers.push(
       sp.section({
         name: "plugin:dsh-go-mirror",
@@ -438,6 +438,14 @@ export function mountMirrorPresetForController(
         interpolate: false,
       })
     );
+  };
+
+  if (typeof ctx.inject === "function") {
+    ctx.inject(["systemPrompt"], (scoped) => {
+      registerPromptSection(scoped.systemPrompt as MirrorPresetContext["systemPrompt"] | undefined);
+    });
+  } else {
+    registerPromptSection(ctx.get?.("systemPrompt") as MirrorPresetContext["systemPrompt"] | undefined);
   }
 
   const dispose = () => {
