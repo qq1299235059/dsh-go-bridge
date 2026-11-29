@@ -7,7 +7,14 @@ DeepSeek Harness (`dsh web`) 与 Android 手机端 `dsh-Go` 的统一桥接插�
 - **单一传输底座（统一 ADB）**：画面与触控默认基于随包内置的官方 `scrcpy-server v3.2` over ADB（支持缺失时自动联网缓存至 `~/.dsh-go-bridge/`，并在异常时显式提示与可控降级）；控制面、工具代理与手机 LLM 全部通过自动去重的 `adb forward tcp:<local> tcp:3089` 访问手机本机 `127.0.0.1:3089`。
   - 注：投屏与常规手机操控工具（点击、滑屏、打开应用、截屏等）均**无需 Shizuku**；仅手机端 `mcp__phone__android_shell` 工具按需在 `dsh-Go` 设置中开启 Shizuku 或自连 ADB。
 - **自动关闭手机控制悬浮条（不抢占前台）**：PC 端代理调用 `mcp__phone__*` 工具时自动注入 `phoneCaller`（解决 `diagnostics` 身份校验问题），并在整轮对话结束（`turn/end` / `agent/status: idle`）或断连时发送 `completion: "other"` 通知手机端 `dsh-Go` 主动关闭屏幕上的控制悬浮条，同时保持目标应用（如 QQ）在前台不被切走（同时提供 `dshgo_end_phone_control` 工具与面板菜单手动关闭入口）。
-- **专属手机端 Skills 与配套指南（仅在 DSH Go 模式启用）**：PC 侧 `DSH Go` 预设自动挂载 `@deepseek-ai/dsh-tool-skill`、内置 `dsh-go-phone-control-guide` 操作规范，并实时同步手机端 `dsh-Go` 自带及用户批准的所有 Skills（如 `dsh-go-guide`、`phone-*`），配套 `dshgo_read_phone_skill_doc` 工具可直接查阅手机技能目录内的参考文档（如 `zh-04-phone-control.md`），与普通标准模式完全隔离。
+- **双模式清晰分工（不再透传混杂模型列表）**：
+  - **`DSH Go · PC控手机`**（`preset-dsh-go`）：PC 端模型作大脑，代理调用已连接手机的工具与技能，支持「仅控手机」或「跨端协作（含 PC 文件/终端/联网工具）」，同步挂载 `dsh-go-phone-control-guide` 与手机端全部 Skills（仅在该模式下生效）。
+  - **`DSH Go · 手机直连`**（`preset-dsh-go-mirror`）：不走 PC 模型、零工具代理拼接，直接将 PC 对话与图片附件转发到手机端 `dsh-Go` 创建 1:1 原生会话，使用手机端模型/记忆/Skills 执行，并将思考过程、工具调用、工具截图与文字回复**完整流式镜像**回 PC（不污染 PC 自身模型列表）。
+- **专属手机端 Subagent（按设备名区分 + 防误调用约束）**：
+  - 手机连接就绪后自动在宿主注册 `dsh-go-phone-<deviceSlug>` 子智能体及根工具 `phone_agent_<deviceSlug>`（例如 `phone_agent_xiaomi_14`），任何 PC 对话都可以把完整的手机端任务委派给指定手机在原生会话中独立完成；工具描述与系统提示词内建严格的「何时调用 / 严禁用于纯 PC 任务」边界约束。
+- **多手机并发连接与完全环境隔离（`MultiDeviceManager`）**：
+  - 支持通过 USB 与无线调试同时连接多台手机并保持独立 `adb forward` 隧道与心跳；多机同时在线时动态工具自动隔离为 `dshgo__<deviceSlug>__*`，专属 Subagent 按 `phone_agent_<deviceSlug>` 一一对应。
+  - 右侧面板顶部设备菜单与悬浮窗/设置页均支持 1 键切换「当前投屏与默认控制手机」，切换过程不断开后台其余手机。
 - **支持手动断开连接与一键重连**：右侧手机屏幕面板菜单及插件设置页均提供「断开连接」与「连接手机」操作——主动断开会关闭手机悬浮条、停止投屏并暂停后台自动重连，同时**保留已配对授权**，随时点一下「连接手机」即可恢复，无需重新配对。
 - **侧边栏停靠 / 页内自由悬浮窗 / 桌面置顶小窗（Document PiP）**：
   - 默认停靠右侧边栏；当检测到手机进入横屏画面（如横屏游戏、全屏视频）时，画面左上角会自动浮现「横屏画面 · 弹出悬浮窗」提示胶囊，一键切换为宽屏悬浮窗。

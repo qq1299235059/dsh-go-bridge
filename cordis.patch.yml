@@ -16,8 +16,8 @@
       disabled: !!js "process.platform === 'android' || !ctx.get('agentPresets')"
       config:
         id: dsh-go
-        name: DSH Go
-        description: 控制 Android 手机端 dsh-Go（实时投屏、调用手机全部工具，支持切换仅控手机或跨端协作）
+        name: DSH Go · PC控手机
+        description: PC 端模型作为大脑，代理调用已连接手机的工具与技能，支持「仅控手机」或「跨端协作（含 PC 工具）」
         order: 20
         plugins:
           - id: persona
@@ -47,3 +47,15 @@
             name: '@deepseek-ai/dsh-tool-skill'
           - id: dsh-go-preset-tools
             name: 'dsh-go-bridge/preset-tools'
+
+    - id: preset-dsh-go-mirror
+      name: '@deepseek-ai/dsh-agent-preset'
+      disabled: !!js "process.platform === 'android' || !ctx.get('agentPresets')"
+      config:
+        id: dsh-go-mirror
+        name: DSH Go · 手机直连
+        description: 将 PC 对话与图片附件直接转发至手机端 dsh-Go 创建 1:1 原生会话，由手机端模型与工具执行并完整流式镜像回 PC
+        order: 21
+        plugins:
+          - id: dsh-go-preset-mirror
+            name: 'dsh-go-bridge/preset-mirror'

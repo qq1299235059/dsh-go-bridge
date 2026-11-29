@@ -3,6 +3,7 @@ import type {
   AdbDeviceInfo,
   AudioOutputMode,
   AudioStreamState,
+  ConnectedDeviceSummary,
   ControlMode,
   DisplayInfo,
   PhoneHealth,
@@ -17,7 +18,16 @@ import type {
 export const API_BASE = "/dsh-go-bridge/api";
 export const WS_PATH = "/dsh-go-bridge/ws";
 
-export type { AudioOutputMode, AudioStreamState, ControlMode, QualityPreset, ScreenTransportKind, SupervisorState, ToolScopeMode };
+export type {
+  AudioOutputMode,
+  AudioStreamState,
+  ConnectedDeviceSummary,
+  ControlMode,
+  QualityPreset,
+  ScreenTransportKind,
+  SupervisorState,
+  ToolScopeMode,
+};
 
 export interface PairedDeviceSummary {
   bridgeInstanceId: string;
@@ -43,6 +53,8 @@ export interface PhoneLlmModelSummary {
 
 export interface BridgeSnapshotState {
   state: SupervisorState;
+  activeDeviceId?: string | null;
+  connectedDevices?: ConnectedDeviceSummary[];
   errorMessage: string | null;
   statusDetail: string | null;
   activeSerial: string | null;
@@ -62,7 +74,6 @@ export interface BridgeSnapshotState {
   audioError?: string | null;
   rttMs: number | null;
   syncedTools: SyncedProxyToolSummary[];
-  phoneLlmModels: PhoneLlmModelSummary[];
   handoffAlert: { reason: string; at: number } | null;
   displayFallbackAlert: { reason: string; at: number } | null;
   scrcpyAvailable: boolean;
@@ -263,14 +274,20 @@ export function useBridgeClient(options: UseBridgeClientOptions = {}) {
     return next;
   }, []);
 
-  const connect = useCallback(async () => {
-    const next = await apiPost<BridgeSnapshotState>("/connect");
+  const connect = useCallback(async (deviceId?: string) => {
+    const next = await apiPost<BridgeSnapshotState>("/connect", deviceId ? { deviceId } : {});
     setSharedBridgeState(next);
     return next;
   }, []);
 
-  const disconnect = useCallback(async () => {
-    const next = await apiPost<BridgeSnapshotState>("/disconnect");
+  const disconnect = useCallback(async (deviceId?: string) => {
+    const next = await apiPost<BridgeSnapshotState>("/disconnect", deviceId ? { deviceId } : {});
+    setSharedBridgeState(next);
+    return next;
+  }, []);
+
+  const switchActiveDevice = useCallback(async (deviceId: string) => {
+    const next = await apiPost<BridgeSnapshotState>("/active-device", { deviceId });
     setSharedBridgeState(next);
     return next;
   }, []);
@@ -309,10 +326,11 @@ export function useBridgeClient(options: UseBridgeClientOptions = {}) {
     return next;
   }, []);
 
-  const unpair = useCallback(async (opts: { revokeOnPhone?: boolean; bridgeInstanceId?: string } = {}) => {
+  const unpair = useCallback(async (opts: { revokeOnPhone?: boolean; bridgeInstanceId?: string; deviceId?: string } = {}) => {
     const next = await apiPost<BridgeSnapshotState>("/unpair", {
       revokeOnPhone: opts.revokeOnPhone ?? true,
       ...(opts.bridgeInstanceId ? { bridgeInstanceId: opts.bridgeInstanceId } : {}),
+      ...(opts.deviceId ? { deviceId: opts.deviceId } : {}),
     });
     setSharedBridgeState(next);
     return next;
@@ -385,6 +403,7 @@ export function useBridgeClient(options: UseBridgeClientOptions = {}) {
     refreshState,
     connect,
     disconnect,
+    switchActiveDevice,
     reconnect,
     retryScreen,
     endPhoneRun,

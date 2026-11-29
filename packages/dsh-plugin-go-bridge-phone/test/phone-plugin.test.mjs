@@ -534,3 +534,167 @@ test("PhoneSkillProxy & bridge-server: exposes phone skills, companion docs, and
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("PhoneMirrorSessionManager & bridge-server: 1:1 mirror turn streaming, image roundtrip, abort, and removed llm routes", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "dsh-phone-mirror-"));
+  const listeners = new Map();
+  const emitCtx = (ev, ...args) => {
+    for (const fn of listeners.get(ev) || []) fn(...args);
+  };
+  let cancelledCount = 0;
+  let capturedFollowup = null;
+
+  const agentStore = new Map();
+  const mockAgents = {
+    get(sid) {
+      return agentStore.get(sid);
+    },
+    async create(opts) {
+      const sid = opts.id || opts.sessionId;
+      const agent = {
+        id: `agent_${sid}`,
+        options: { provider: "deepseek", model: "deepseek-chat" },
+        followup(msg) {
+          capturedFollowup = msg;
+          setTimeout(() => {
+            const session = { id: sid };
+            emitCtx("session/event", session, { type: "step/start", data: { step: 1 } });
+            emitCtx("agent/assistant-stream", {
+              frame: { attemptId: `${sid}:1`, type: "reasoning-delta", text: "手机思考中..." },
+            });
+            emitCtx("session/event", session, {
+              type: "tool/call",
+              data: { step: 1, callId: "c1", name: "mcp__phone__screen", arguments: "{}" },
+            });
+            emitCtx("session/event", session, {
+              type: "tool/result",
+              data: {
+                step: 1,
+                message: {
+                  toolCallId: "c1",
+                  content: [
+                    { type: "text", text: "截屏成功" },
+                    {
+                      type: "image",
+                      mimeType: "image/png",
+                      data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
+                    },
+                  ],
+                  isError: false,
+                },
+              },
+            });
+            emitCtx("session/event", session, {
+              type: "assistant/message",
+              data: {
+                step: 1,
+                message: { role: "assistant", content: [{ type: "text", text: "手机已完成检查" }] },
+              },
+            });
+            emitCtx("session/event", session, { type: "step/end", data: { step: 1 } });
+            emitCtx("session/event", session, { type: "turn/end", data: { reason: { kind: "completed" } } });
+          }, 10);
+        },
+        cancel() {
+          cancelledCount += 1;
+        },
+      };
+      agentStore.set(sid, agent);
+      return { agent, dispose: async () => agentStore.delete(sid) };
+    },
+    async resume(opts) {
+      return this.create({ sessionId: opts.resumeSessionId || opts.id || opts });
+    },
+  };
+
+  const savedImages = [];
+  const ctx = {
+    get(k) {
+      if (k === "agents") return mockAgents;
+      if (k === "tools") return { definitions: () => [] };
+      if (k === "attachments") {
+        return {
+          async saveImage(opts) {
+            savedImages.push(opts);
+            return { attachmentId: `sha256:pimg_${savedImages.length}`, mediaType: opts.mediaType };
+          },
+        };
+      }
+      return undefined;
+    },
+    inject: () => {},
+    effect: (fn) => fn?.(),
+    on(ev, fn) {
+      if (!listeners.has(ev)) listeners.set(ev, new Set());
+      listeners.get(ev).add(fn);
+      return () => listeners.get(ev)?.delete(fn);
+    },
+  };
+
+  const handle = apply(ctx, {
+    port: 0,
+    authStorePath: join(dir, "auth.json"),
+    deviceName: "Mirror-Phone",
+  });
+
+  try {
+    await handle.ready;
+    const bs = handle.bridgeServer;
+    const paired = await dispatchInProcessHttp(bs, "POST", "/bridge/v1/local-pair", {
+      body: { clientName: "PC", trustConfirmed: true },
+    });
+    const authHeaders = { authorization: `Bearer ${paired.data.clientToken}` };
+
+    // Removed LLM passthrough route returns 404
+    const removedLlm = await dispatchInProcessHttp(bs, "GET", "/bridge/v1/llm/models", { headers: authHeaders });
+    assert.equal(removedLlm.status, 404);
+
+    // Mirror turn streams full session/step/stream/tool-call/tool-result/assistant-message/turn-end NDJSON
+    const turnRes = await dispatchInProcessHttp(bs, "POST", "/bridge/v1/mirror/turn", {
+      headers: authHeaders,
+      body: {
+        pcSessionId: "pc-mirror-1",
+        title: "PC测试会话",
+        content: [
+          { type: "text", text: "看下手机" },
+          {
+            type: "image",
+            mediaType: "image/png",
+            base64: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
+          },
+        ],
+      },
+    });
+    assert.equal(turnRes.status, 200);
+    assert.equal(savedImages.length, 1);
+    assert.ok(capturedFollowup.content.some((b) => b.type === "image" && b.attachment?.attachmentId === "sha256:pimg_1"));
+
+    const lines = String(turnRes.raw || "")
+      .trim()
+      .split(/\r?\n/)
+      .filter(Boolean)
+      .map((l) => JSON.parse(l));
+    assert.equal(lines[0].type, "session");
+    assert.ok(lines.some((e) => e.type === "assistant-stream" && e.frame?.type === "reasoning-delta"));
+    assert.ok(lines.some((e) => e.type === "tool-call" && e.callId === "c1"));
+    const trEv = lines.find((e) => e.type === "tool-result" && e.callId === "c1");
+    assert.ok(trEv && trEv.content.some((b) => b.type === "image" && typeof b.base64 === "string"));
+    assert.equal(lines.at(-1).type, "turn-end");
+
+    const phoneSessionId = lines[0].phoneSessionId;
+    const sessList = await dispatchInProcessHttp(bs, "GET", "/bridge/v1/mirror/sessions", { headers: authHeaders });
+    assert.equal(sessList.status, 200);
+    assert.ok(sessList.data.sessions.some((m) => m.pcSessionId === "pc-mirror-1" && m.phoneSessionId === phoneSessionId));
+
+    const abortRes = await dispatchInProcessHttp(bs, "POST", "/bridge/v1/mirror/abort", {
+      headers: authHeaders,
+      body: { phoneSessionId },
+    });
+    assert.equal(abortRes.status, 200);
+    assert.equal(abortRes.data.ok, true);
+    assert.ok(cancelledCount >= 1);
+  } finally {
+    await handle.bridgeServer.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

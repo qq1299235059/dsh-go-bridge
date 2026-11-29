@@ -184,6 +184,7 @@ export class PhoneBridgeServer {
     this.authStore = authStore;
     this.toolProxy = toolProxy;
     this.skillProxy = skillProxy || null;
+    this.mirrorManager = null;
     this.proxyHook = proxyHook;
     this.bindHost = typeof bindHost === "string" && bindHost.trim() ? bindHost.trim() : "127.0.0.1";
     this.pluginVersion = pluginVersion;
@@ -553,15 +554,26 @@ export class PhoneBridgeServer {
         return sendJson(res, 200, out);
       }
 
-      if (path === "/bridge/v1/llm/models" && req.method === "GET") {
-        const models = await this.listPhoneLlmModels();
-        return sendJson(res, 200, { models });
+      if (path === "/bridge/v1/mirror/sessions" && req.method === "GET") {
+        const sessions = this.mirrorManager ? this.mirrorManager.listSessions() : [];
+        return sendJson(res, 200, { sessions });
       }
 
-      if (path === "/bridge/v1/llm/stream" && req.method === "POST") {
+      if (path === "/bridge/v1/mirror/turn" && req.method === "POST") {
+        if (!this.mirrorManager) {
+          return sendError(res, 503, "mirror_unavailable", "手机端会话镜像管理器未就绪", { retryable: true });
+        }
         const body = await readJsonBody(req);
-        await this.handlePhoneLlmStream(req, res, body);
+        await this.mirrorManager.runMirrorTurn({ req, res, body });
         return;
+      }
+
+      if (path === "/bridge/v1/mirror/abort" && req.method === "POST") {
+        const body = await readJsonBody(req);
+        const out = this.mirrorManager
+          ? this.mirrorManager.abortTurn(typeof body.phoneSessionId === "string" ? body.phoneSessionId : "")
+          : { ok: true, aborted: false };
+        return sendJson(res, 200, out);
       }
 
       return sendError(res, 404, "not_found", `Unknown route: ${path}`, { retryable: false });
@@ -850,331 +862,4 @@ export class PhoneBridgeServer {
       response,
     };
   }
-
-  async listPhoneLlmModels() {
-    const models = [];
-    const seenIds = new Set();
-    let firstMeta = null;
-    try {
-      const llm = this.ctx?.get?.("llm");
-      if (llm && typeof llm.listProviders === "function") {
-        const providers = await Promise.resolve(llm.listProviders());
-        if (Array.isArray(providers)) {
-          for (const p of providers) {
-            if (!p || typeof p.id !== "string") continue;
-            let list = [];
-            try {
-              if (typeof llm.listModels === "function") {
-                list = (await Promise.resolve(llm.listModels(p.id))) || [];
-              }
-            } catch {
-              list = [];
-            }
-            for (const m of list) {
-              if (!m || typeof m.id !== "string") continue;
-              const entryId = seenIds.has(m.id) ? `${p.id}/${m.id}` : m.id;
-              seenIds.add(entryId);
-              let resolved = null;
-              if (typeof llm.resolveModelInfo === "function") {
-                try {
-                  resolved = await Promise.resolve(llm.resolveModelInfo(p.id, m.id));
-                } catch {
-                  resolved = null;
-                }
-              }
-              const contextWindow =
-                Number.isInteger(resolved?.context?.contextWindow) && resolved.context.contextWindow > 0
-                  ? resolved.context.contextWindow
-                  : Number.isInteger(m?.context?.contextWindow) && m.context.contextWindow > 0
-                    ? m.context.contextWindow
-                    : Number.isInteger(m?.contextWindow) && m.contextWindow > 0
-                      ? m.contextWindow
-                      : 131072;
-              const defaultMaxTokens =
-                Number.isSafeInteger(resolved?.defaultMaxTokens) && resolved.defaultMaxTokens > 0
-                  ? resolved.defaultMaxTokens
-                  : Number.isSafeInteger(m?.defaultMaxTokens) && m.defaultMaxTokens > 0
-                    ? m.defaultMaxTokens
-                    : undefined;
-              const inputModalities = Array.isArray(resolved?.inputModalities)
-                ? resolved.inputModalities
-                : Array.isArray(m.inputModalities)
-                  ? m.inputModalities
-                  : undefined;
-              const reasoning =
-                resolved?.reasoning && Array.isArray(resolved.reasoning.efforts) && resolved.reasoning.efforts.length > 0
-                  ? resolved.reasoning
-                  : undefined;
-
-              const entry = {
-                id: entryId,
-                name: resolved?.name || m.name || m.id,
-                provider: p.id,
-                modelId: m.id,
-                contextWindow,
-                ...(defaultMaxTokens !== undefined ? { defaultMaxTokens } : {}),
-                ...(resolved?.description || m.description ? { description: resolved?.description || m.description } : {}),
-                ...(inputModalities ? { inputModalities } : {}),
-                ...(reasoning ? { reasoning } : {}),
-              };
-              if (!firstMeta) firstMeta = entry;
-              models.push(entry);
-            }
-          }
-        }
-      }
-    } catch {
-      // Fallback below.
-    }
-
-    if (!seenIds.has("phone-default")) {
-      models.push({
-        id: "phone-default",
-        name: "手机 dsh-Go 默认",
-        contextWindow: firstMeta?.contextWindow ?? 131072,
-        ...(firstMeta?.defaultMaxTokens !== undefined ? { defaultMaxTokens: firstMeta.defaultMaxTokens } : {}),
-        ...(firstMeta?.inputModalities ? { inputModalities: firstMeta.inputModalities } : {}),
-      });
-    }
-    return models;
-  }
-
-  async resolveLlmTarget(llm, requestedModel, requestedProvider) {
-    if (requestedProvider && requestedModel && requestedModel !== "phone-default") {
-      return { provider: requestedProvider, model: requestedModel };
-    }
-    const providers = (await Promise.resolve(llm.listProviders?.())) || [];
-    let firstAvailable = null;
-    for (const p of providers) {
-      if (!p || typeof p.id !== "string") continue;
-      let list = [];
-      try {
-        list = (await Promise.resolve(llm.listModels?.(p.id))) || [];
-      } catch {
-        list = [];
-      }
-      for (const m of list) {
-        if (!m || typeof m.id !== "string") continue;
-        if (!firstAvailable) firstAvailable = { provider: p.id, model: m.id };
-        if (
-          requestedModel &&
-          (m.id === requestedModel || `${p.id}/${m.id}` === requestedModel || `${p.id}:${m.id}` === requestedModel)
-        ) {
-          return { provider: p.id, model: m.id };
-        }
-      }
-    }
-    if (requestedProvider && firstAvailable?.provider === requestedProvider) return firstAvailable;
-    if (requestedModel === "phone-default" || !requestedModel) return firstAvailable;
-    if (firstAvailable) return { provider: firstAvailable.provider, model: requestedModel };
-    return null;
-  }
-
-  async handlePhoneLlmStream(req, res, body = {}) {
-    res.writeHead(200, {
-      "content-type": "application/x-ndjson; charset=utf-8",
-      "cache-control": "no-store",
-      "x-content-type-options": "nosniff",
-    });
-
-    let ended = false;
-    const writeLine = (obj) => {
-      if (ended || res.writableEnded) return;
-      res.write(`${JSON.stringify(obj)}\n`);
-    };
-    const finishRes = () => {
-      if (ended || res.writableEnded) return;
-      ended = true;
-      res.end();
-    };
-
-    const abortCtrl = new AbortController();
-    const onClose = () => {
-      if (!ended && !res.writableEnded) abortCtrl.abort(new Error("client_disconnected"));
-    };
-    if (typeof res.once === "function") res.once("close", onClose);
-    else if (typeof req.once === "function") req.once("close", onClose);
-
-    try {
-      const llm = this.ctx?.get?.("llm");
-      if (llm && typeof llm.stream === "function") {
-        const target = await this.resolveLlmTarget(llm, body.model, body.provider);
-        if (target) {
-          const messages = normalizeCanonicalMessages(body);
-          let sawFinish = false;
-          for await (const chunk of llm.stream({
-            provider: target.provider,
-            model: target.model,
-            messages,
-            ...(body.maxTokens !== undefined ? { maxTokens: body.maxTokens } : {}),
-            ...(body.temperature !== undefined ? { temperature: body.temperature } : {}),
-            ...(body.reasoningEffort !== undefined ? { reasoningEffort: body.reasoningEffort } : {}),
-            ...(Array.isArray(body.tools) ? { tools: body.tools } : {}),
-            signal: abortCtrl.signal,
-          })) {
-            if (!chunk || typeof chunk !== "object") continue;
-            if (chunk.type === "block-start") {
-              writeLine({ type: "block-start", index: chunk.index, blockType: chunk.blockType });
-            } else if (chunk.type === "text-delta") {
-              writeLine({
-                type: "text-delta",
-                ...(typeof chunk.index === "number" ? { index: chunk.index } : {}),
-                text: chunk.text || "",
-              });
-            } else if (chunk.type === "reasoning-delta") {
-              writeLine({
-                type: "reasoning-delta",
-                ...(typeof chunk.index === "number" ? { index: chunk.index } : {}),
-                text: chunk.text || "",
-              });
-            } else if (chunk.type === "tool-call-delta") {
-              writeLine({
-                type: "tool-call-delta",
-                ...(typeof chunk.index === "number" ? { index: chunk.index } : {}),
-                id: chunk.id,
-                ...(chunk.name !== undefined ? { name: chunk.name } : {}),
-                argumentsDelta: chunk.argumentsDelta || "",
-              });
-            } else if (chunk.type === "block-end") {
-              writeLine({ type: "block-end", index: chunk.index, block: chunk.block });
-            } else if (chunk.type === "usage") {
-              writeLine({ type: "usage", usage: chunk.usage });
-            } else if (chunk.type === "finish") {
-              const reasonObj =
-                typeof chunk.reason === "object" && chunk.reason !== null
-                  ? chunk.reason
-                  : { kind: typeof chunk.reason === "string" ? chunk.reason : "stop" };
-              if (reasonObj.kind === "error") {
-                writeLine({
-                  type: "error",
-                  code: reasonObj.failure?.code || "PHONE_LLM_ERROR",
-                  message: reasonObj.failure?.message || "LLM stream error",
-                });
-              } else {
-                writeLine({ type: "finish", reason: reasonObj });
-              }
-              sawFinish = true;
-            }
-          }
-          if (!sawFinish) writeLine({ type: "finish", reason: { kind: "stop" } });
-          finishRes();
-          return;
-        }
-      }
-
-      const promptText = extractPromptFromBody(body);
-      const out = await this.sendPromptToPhoneDsh({
-        sessionId: body.sessionId,
-        prompt: promptText,
-        waitForReply: true,
-      });
-      const respText = extractReplyText(out?.response);
-      if (respText) {
-        writeLine({ type: "text-delta", text: respText });
-      }
-      writeLine({ type: "finish", reason: { kind: "stop" } });
-      finishRes();
-    } catch (err) {
-      writeLine({
-        type: "error",
-        message: err instanceof Error ? err.message : String(err),
-      });
-      finishRes();
-    }
-  }
-}
-
-function normalizeMessageContentBlocks(content) {
-  if (Array.isArray(content)) {
-    return content
-      .map((block) => {
-        if (typeof block === "string") return { type: "text", text: block };
-        if (block && typeof block === "object") return block;
-        return null;
-      })
-      .filter(Boolean);
-  }
-  if (typeof content === "string") {
-    return content.length === 0 ? [] : [{ type: "text", text: content }];
-  }
-  if (content === undefined || content === null) return [];
-  return [{ type: "text", text: String(content) }];
-}
-
-function normalizeCanonicalMessages(body) {
-  const raw = Array.isArray(body?.messages)
-    ? body.messages
-    : [{ role: "user", content: [{ type: "text", text: String(body?.prompt || "") }] }];
-
-  const out = [];
-  let hasSystem = false;
-  for (let i = 0; i < raw.length; i++) {
-    const m = raw[i];
-    if (!m || typeof m !== "object") continue;
-    const role = typeof m.role === "string" ? m.role : "user";
-    if (role === "system") hasSystem = true;
-    const normalized = {
-      ...m,
-      id: typeof m.id === "string" && m.id ? m.id : `bridge_msg_${i}`,
-      role,
-      content: normalizeMessageContentBlocks(m.content),
-    };
-    if (!normalized.source) {
-      normalized.source =
-        role === "system"
-          ? { kind: "system-prompt" }
-          : role === "tool"
-            ? { kind: "tool", callId: normalized.toolCallId || `call_${i}` }
-            : role === "assistant"
-              ? { kind: "model", provider: body.provider || "dsh-go-phone", model: body.model || "phone-default" }
-              : { kind: "user" };
-    }
-    out.push(normalized);
-  }
-
-  if (!hasSystem && typeof body?.system === "string" && body.system.trim()) {
-    out.unshift({
-      id: "bridge_sys_0",
-      role: "system",
-      content: [{ type: "text", text: body.system }],
-      source: { kind: "system-prompt" },
-    });
-  }
-  return out;
-}
-
-function extractPromptFromBody(body) {
-  if (typeof body?.prompt === "string" && body.prompt.trim()) return body.prompt.trim();
-  const msgs = Array.isArray(body?.messages) ? body.messages : [];
-  for (let i = msgs.length - 1; i >= 0; i--) {
-    const m = msgs[i];
-    if (!m || m.role !== "user") continue;
-    if (typeof m.content === "string" && m.content.trim()) return m.content.trim();
-    if (Array.isArray(m.content)) {
-      const joined = m.content
-        .filter((b) => b && b.type === "text" && typeof b.text === "string")
-        .map((b) => b.text)
-        .join("\n")
-        .trim();
-      if (joined) return joined;
-    }
-  }
-  return "";
-}
-
-function extractReplyText(response) {
-  if (typeof response === "string") return response;
-  if (response && typeof response === "object") {
-    if (typeof response.text === "string") return response.text;
-    if (typeof response.content === "string") return response.content;
-    if (Array.isArray(response.content)) {
-      const joined = response.content
-        .filter((b) => b && b.type === "text" && typeof b.text === "string")
-        .map((b) => b.text)
-        .join("");
-      if (joined) return joined;
-    }
-    return JSON.stringify(response);
-  }
-  return "";
 }

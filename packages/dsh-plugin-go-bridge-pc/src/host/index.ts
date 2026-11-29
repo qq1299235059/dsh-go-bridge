@@ -1,5 +1,5 @@
 import { PcBridgeService, type PcBridgeConfig } from "./pc-bridge-service.js";
-import { mountPhoneLlmAdapter } from "./phone-llm-adapter.js";
+import { mountPhoneSubagents } from "./phone-subagent.js";
 import { mountPcBridgeWebRoutes } from "./web-routes.js";
 
 export const name = "dsh-plugin-go-bridge-pc";
@@ -17,21 +17,22 @@ export function apply(
   ctx.provide?.("dshGoBridge", service);
 
   const webRoutes = mountPcBridgeWebRoutes(ctx, service);
-  const phoneLlm = mountPhoneLlmAdapter(ctx, service);
+  const phoneSubagents = mountPhoneSubagents(ctx, service);
   service.start();
 
   ctx.effect?.(() => () => {
-    phoneLlm.dispose();
+    phoneSubagents.dispose();
     webRoutes.dispose();
     void service.stop();
   }, "dsh-plugin-go-bridge-pc: service");
 
-  return { service, controller: service, webRoutes, phoneLlm };
+  return { service, controller: service, webRoutes, phoneSubagents };
 }
 
 export * from "./pc-bridge-service.js";
-export * from "./phone-llm-adapter.js";
 export * from "./phone-skill-bridge.js";
+export * from "./phone-subagent.js";
+export * from "./preset-mirror.js";
 export * from "./preset-tools.js";
 export * from "./reliable-tool-bus.js";
 export * from "./web-routes.js";

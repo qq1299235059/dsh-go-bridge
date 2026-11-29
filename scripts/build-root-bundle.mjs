@@ -25,9 +25,10 @@ function runEsbuild(args, cwd) {
   });
 }
 
-// 1. Copy compiled PC host & preset-tools bundles into root lib/
+// 1. Copy compiled PC host, preset-tools & preset-mirror bundles into root lib/
 copyFileSync(join(pcPkgDir, "lib", "index.js"), join(rootLibDir, "pc-host.js"));
 copyFileSync(join(pcPkgDir, "lib", "preset-tools.js"), join(rootLibDir, "preset-tools.js"));
+copyFileSync(join(pcPkgDir, "lib", "preset-mirror.js"), join(rootLibDir, "preset-mirror.js"));
 
 const pcScrcpyJar = join(pcPkgDir, "resources", "scrcpy", "scrcpy-server.jar");
 const rootScrcpyDir = join(root, "resources", "scrcpy");

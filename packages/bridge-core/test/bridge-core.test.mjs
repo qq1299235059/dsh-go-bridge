@@ -13,6 +13,7 @@ import {
   ConnectionSupervisor,
   HEARTBEAT_BYTE,
   InputGate,
+  MultiDeviceManager,
   PlainFileCipher,
   ScrcpyEngine,
   align16,
@@ -27,6 +28,7 @@ import {
   parseAdbMdnsServices,
   parseDumpsysDisplays,
   parsePairUri,
+  slugifyDeviceName,
 } from "../dist/index.js";
 
 test("pair URI encode/decode supports full connect URI and bare 8-char code", () => {
@@ -480,7 +482,7 @@ test("BridgeClient guards missing token in-process", async () => {
   assert.equal(client.baseUrl, "http://127.0.0.1:3089");
   await assert.rejects(
     async () => {
-      for await (const _chunk of client.streamPhoneLlm({ messages: [{ role: "user", content: "hi" }] })) {
+      for await (const _chunk of client.streamMirrorTurn({ pcSessionId: "s1", content: [{ type: "text", text: "hi" }] })) {
         // noop
       }
     },
@@ -644,4 +646,140 @@ test("ScrcpyEngine 4-mode audio routing: phone-only / pc-only / both / mute-all 
   assert.equal(audioFrames.length, 2);
 
   await engine.stop();
+});
+
+test("slugifyDeviceName & MultiDeviceManager: concurrent devices, isolation, and active switching", async () => {
+  const usedSlugs = new Set();
+  assert.equal(slugifyDeviceName("vivo V2338A", "id-1", usedSlugs), "vivo_v2338a");
+  assert.equal(slugifyDeviceName("vivo V2338A", "id-1b", usedSlugs), "vivo_v2338a_2");
+  assert.equal(slugifyDeviceName("小米 15 Ultra!", "id-2"), "15_ultra");
+  assert.equal(slugifyDeviceName("测试设备", "abc12345"), "phone_abc123");
+
+  const dir = mkdtempSync(join(tmpdir(), "dsh-multidev-"));
+  const portA = 42001;
+  const portB = 42002;
+
+  try {
+    const vault = new AuthVault({ filePath: join(dir, "vault.json"), cipher: new PlainFileCipher() });
+    vault.set({
+      bridgeInstanceId: "dev-a",
+      deviceName: "Pixel 9",
+      clientId: "c-a",
+      clientToken: "tok-a",
+      createdAt: 1,
+      expiresAt: null,
+      lastUsedAt: 1,
+      lastSerial: "SER-A",
+      androidId: "aid-a",
+      roSerial: "SER-A",
+    });
+    vault.set({
+      bridgeInstanceId: "dev-b",
+      deviceName: "Xiaomi 15",
+      clientId: "c-b",
+      clientToken: "tok-b",
+      createdAt: 2,
+      expiresAt: null,
+      lastUsedAt: 2,
+      lastSerial: "192.168.1.99:5555",
+      androidId: "aid-b",
+      roSerial: "RO-B",
+    });
+
+    const mockAdb = {
+      async listDevices() {
+        return [
+          { serial: "SER-A", state: "device", transport: "usb", model: "Pixel 9", androidId: "aid-a", roSerial: "SER-A" },
+          { serial: "192.168.1.99:5555", state: "device", transport: "wireless", model: "Xiaomi 15", androidId: "aid-b", roSerial: "RO-B" },
+        ];
+      },
+      async listMdnsServices() {
+        return [];
+      },
+      async connectEndpoint() {
+        return "connected";
+      },
+      async forwardPort(serial, remotePort) {
+        return {
+          serial,
+          localPort: serial === "SER-A" ? portA : portB,
+          remotePort,
+        };
+      },
+      async removeForward() {},
+      async cleanupAllTunnels() {},
+    };
+
+    const createClient = (port, token) =>
+      Object.assign(new EventEmitter(), {
+        port,
+        baseUrl: `http://127.0.0.1:${port}`,
+        token,
+        setToken(t) {
+          this.token = t;
+        },
+        async pingWithHealth() {
+          const isA = port === portA;
+          return {
+            rttMs: 5,
+            health: {
+              v: 2,
+              ok: true,
+              bridgeInstanceId: isA ? "dev-a" : "dev-b",
+              deviceName: isA ? "Pixel 9" : "Xiaomi 15",
+              pluginVersion: "0.2.0",
+              dshOrigin: null,
+              dshPort: 3080,
+              bridgePort: 3089,
+              authModes: ["proxy"],
+              pairingActive: false,
+              pairedClientsCount: 1,
+              exposedToolsCount: 0,
+            },
+          };
+        },
+        async getHealth() {
+          return (await this.pingWithHealth()).health;
+        },
+        async listTools() {
+          return { rev: "1", tools: [] };
+        },
+        connectEvents() {},
+        close() {},
+      });
+
+    const mgr = new MultiDeviceManager({
+      vault,
+      adb: mockAdb,
+      healthIntervalMs: 60_000,
+      createClient,
+    });
+    mgr.start();
+    const ok = await mgr.probeAndConnectOnce();
+    assert.equal(ok, true);
+
+    const clientA = await mgr.waitUntilReady("dev-a", 3000);
+    const clientB = await mgr.waitUntilReady("dev-b", 3000);
+    assert.notEqual(clientA.baseUrl, clientB.baseUrl);
+
+    const snap1 = mgr.getSnapshot();
+    assert.equal(snap1.slots.filter((s) => s.state === "ready").length, 2);
+    assert.ok(snap1.activeDeviceId);
+
+    const targetActive = snap1.activeDeviceId === "dev-a" ? "dev-b" : "dev-a";
+    const switched = mgr.setActiveDevice(targetActive);
+    assert.equal(switched.deviceId, targetActive);
+    assert.equal(mgr.getActiveDeviceId(), targetActive);
+
+    // Disconnecting one phone leaves the other phone ready and promotes it if active
+    const snap2 = await mgr.disconnect(targetActive);
+    const remainingId = targetActive === "dev-a" ? "dev-b" : "dev-a";
+    assert.equal(snap2.activeDeviceId, remainingId);
+    assert.equal(mgr.getSlot(remainingId)?.state, "ready");
+    assert.equal(mgr.getSlot(targetActive)?.state, "disconnected");
+
+    await mgr.stop();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

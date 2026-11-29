@@ -1,0 +1,964 @@
+import { EventEmitter } from "node:events";
+import { hostname } from "node:os";
+import type {
+  AdbDeviceInfo,
+  AdbMdnsService,
+  PhoneHealth,
+  StoredVaultEntry,
+  SupervisorState,
+} from "../types.js";
+import { AuthVault } from "../transport/auth-vault.js";
+import { BridgeClient, BridgeHttpError } from "../transport/bridge-client.js";
+import { AdbManager, type ForwardMapping } from "./adb-manager.js";
+import { discoverMdnsConnectEndpoints, parseEndpointHostPort } from "./adb-mdns.js";
+
+export interface DeviceSlotSnapshot {
+  deviceId: string;
+  deviceName: string;
+  state: SupervisorState;
+  serial: string | null;
+  transport: "usb" | "wireless" | "remote" | null;
+  localBridgePort: number | null;
+  health: PhoneHealth | null;
+  rttMs: number | null;
+  statusDetail: string | null;
+  errorMessage: string | null;
+  manualDisconnected: boolean;
+}
+
+export interface MultiDeviceSnapshot {
+  activeDeviceId: string | null;
+  state: SupervisorState;
+  activeSerial: string | null;
+  activeTransport: "usb" | "wireless" | "remote" | null;
+  localBridgePort: number | null;
+  health: PhoneHealth | null;
+  devices: AdbDeviceInfo[];
+  mdnsServices: AdbMdnsService[];
+  pairedDevices: StoredVaultEntry[];
+  slots: DeviceSlotSnapshot[];
+  lastRttMs: number | null;
+  statusDetail: string | null;
+  errorMessage: string | null;
+}
+
+export interface MultiDeviceManagerOptions {
+  adb: AdbManager;
+  vault: AuthVault;
+  remoteBridgePort?: number;
+  clientName?: string;
+  healthIntervalMs?: number;
+  reconnectBaseMs?: number;
+  reconnectMaxMs?: number;
+  createClient?: (
+    port: number,
+    token: string | null,
+    onTunnelError: (err: BridgeHttpError) => Promise<number | null>
+  ) => BridgeClient;
+}
+
+interface ReadyWaiter {
+  deviceId: string;
+  resolve: (client: BridgeClient) => void;
+  reject: (err: Error) => void;
+  timer: NodeJS.Timeout;
+}
+
+interface DeviceConnectionSlot {
+  deviceId: string;
+  deviceName: string;
+  state: SupervisorState;
+  serial: string | null;
+  transport: "usb" | "wireless" | "remote" | null;
+  forward: ForwardMapping | null;
+  client: BridgeClient | null;
+  health: PhoneHealth | null;
+  rttMs: number | null;
+  statusDetail: string | null;
+  errorMessage: string | null;
+  manualDisconnected: boolean;
+  readyWaiters: Set<ReadyWaiter>;
+}
+
+/**
+ * Multi-phone concurrent connection supervisor.
+ * - Maintains independent ADB forward tunnels, BridgeClients, event WebSockets,
+ *   and manual disconnect states per paired `bridgeInstanceId` (`deviceId`).
+ * - Tracks one user-selected `activeDeviceId` for primary UI screen/audio rendering,
+ *   while all other ready phones stay live for isolated tools, mirror sessions, and Subagents.
+ */
+export class MultiDeviceManager extends EventEmitter {
+  readonly adb: AdbManager;
+  readonly vault: AuthVault;
+
+  private readonly remoteBridgePort: number;
+  private readonly clientName: string;
+  private readonly healthIntervalMs: number;
+  private readonly reconnectBaseMs: number;
+  private readonly reconnectMaxMs: number;
+  private readonly createClientFn: NonNullable<MultiDeviceManagerOptions["createClient"]>;
+
+  private readonly slots = new Map<string, DeviceConnectionSlot>();
+  private activeDeviceId: string | null = null;
+  private devices: AdbDeviceInfo[] = [];
+  private mdnsServices: AdbMdnsService[] = [];
+  private lastError: string | null = null;
+  private lastDetail: string | null = null;
+  private revokedMode = false;
+
+  private started = false;
+  private tickInFlight: Promise<boolean> | null = null;
+  private tickTimer: NodeJS.Timeout | null = null;
+  private reconnectAttempt = 0;
+
+  constructor(options: MultiDeviceManagerOptions) {
+    super();
+    this.adb = options.adb;
+    this.vault = options.vault;
+    this.remoteBridgePort = options.remoteBridgePort ?? 3089;
+    this.clientName = options.clientName ?? `${hostname()} (DSH PC)`;
+    this.healthIntervalMs = options.healthIntervalMs ?? 5000;
+    this.reconnectBaseMs = options.reconnectBaseMs ?? 1000;
+    this.reconnectMaxMs = options.reconnectMaxMs ?? 8000;
+    this.createClientFn =
+      options.createClient ??
+      ((port, token, onTunnelError) => new BridgeClient(port, token, { onTunnelError }));
+
+    this.syncSlotsFromVault();
+  }
+
+  getActiveDeviceId(): string | null {
+    this.ensureActiveDeviceSelection();
+    return this.activeDeviceId;
+  }
+
+  get state(): SupervisorState {
+    const active = this.getActiveSlot();
+    if (active) return active.state;
+    if (this.revokedMode && this.vault.list().length === 0) return "revoked";
+    return this.vault.list().length === 0 ? "unpaired" : "connecting";
+  }
+
+  get client(): BridgeClient | null {
+    const active = this.getActiveSlot();
+    return active?.state === "ready" ? active.client : null;
+  }
+
+  get serial(): string | null {
+    return this.getActiveSlot()?.serial ?? null;
+  }
+
+  getClient(deviceId?: string): BridgeClient | null {
+    const id = deviceId ?? this.getActiveDeviceId();
+    if (!id) return null;
+    const slot = this.slots.get(id);
+    return slot?.state === "ready" ? slot.client : null;
+  }
+
+  getSlot(deviceId?: string): DeviceSlotSnapshot | null {
+    const id = deviceId ?? this.getActiveDeviceId();
+    if (!id) return null;
+    const slot = this.slots.get(id);
+    return slot ? this.toSlotSnapshot(slot) : null;
+  }
+
+  listSlots(): DeviceSlotSnapshot[] {
+    this.syncSlotsFromVault();
+    return [...this.slots.values()].map((s) => this.toSlotSnapshot(s));
+  }
+
+  getSnapshot(): MultiDeviceSnapshot {
+    this.syncSlotsFromVault();
+    this.ensureActiveDeviceSelection();
+    const active = this.getActiveSlot();
+    const state = active
+      ? active.state
+      : this.revokedMode && this.vault.list().length === 0
+        ? "revoked"
+        : "unpaired";
+
+    return {
+      activeDeviceId: active?.deviceId ?? null,
+      state,
+      activeSerial: active?.serial ?? null,
+      activeTransport: active?.transport ?? null,
+      localBridgePort: active?.forward?.localPort ?? null,
+      health: active?.health ?? null,
+      devices: [...this.devices],
+      mdnsServices: [...this.mdnsServices],
+      pairedDevices: this.vault.list(),
+      slots: [...this.slots.values()].map((s) => this.toSlotSnapshot(s)),
+      lastRttMs: active?.rttMs ?? null,
+      statusDetail: active?.statusDetail ?? this.lastDetail,
+      errorMessage: active?.errorMessage ?? this.lastError,
+    };
+  }
+
+  start(): void {
+    if (this.started) return;
+    this.started = true;
+    this.syncSlotsFromVault();
+    void this.refreshDiscovery();
+    if (this.vault.list().length > 0) {
+      void this.probeAndConnectOnce();
+    } else {
+      this.scheduleNextTick(3500);
+    }
+  }
+
+  async stop(): Promise<void> {
+    this.started = false;
+    this.clearTimer();
+    for (const slot of this.slots.values()) {
+      this.rejectSlotWaiters(slot, new Error("MultiDeviceManager stopped"));
+      await this.teardownSlotLink(slot, false);
+    }
+    await this.adb.cleanupAllTunnels();
+  }
+
+  setActiveDevice(deviceId: string): DeviceSlotSnapshot {
+    this.syncSlotsFromVault();
+    const slot = this.slots.get(deviceId);
+    if (!slot) {
+      throw new Error(`未找到已配对设备：${deviceId}`);
+    }
+    const prev = this.activeDeviceId;
+    this.activeDeviceId = deviceId;
+    if (prev !== deviceId) {
+      this.emit("active-device-changed", { prevDeviceId: prev, deviceId });
+    }
+    this.emitState();
+    return this.toSlotSnapshot(slot);
+  }
+
+  waitUntilReady(deviceId?: string, timeoutMs = 8000): Promise<BridgeClient> {
+    this.syncSlotsFromVault();
+    const targetId = deviceId ?? this.getActiveDeviceId();
+    if (!targetId) {
+      if (this.revokedMode && this.vault.list().length === 0) {
+        return Promise.reject(new BridgeHttpError(401, "token_revoked", "手机端已撤销授权，请重新配对", false));
+      }
+      return Promise.reject(new BridgeHttpError(401, "not_paired", "尚未配对手机，请先在右侧面板完成首次配对", false));
+    }
+    const slot = this.slots.get(targetId);
+    if (!slot) {
+      return Promise.reject(new BridgeHttpError(404, "device_not_found", `未找到设备 ${targetId}`, false));
+    }
+    if (slot.state === "ready" && slot.client) {
+      return Promise.resolve(slot.client);
+    }
+    if (slot.state === "revoked") {
+      return Promise.reject(new BridgeHttpError(401, "token_revoked", "手机端已撤销授权，请重新配对", false));
+    }
+    if (slot.state === "disconnected" || slot.manualDisconnected) {
+      return Promise.reject(
+        new BridgeHttpError(503, "manual_disconnected", `已手动断开设备「${slot.deviceName}」，请点击「连接」恢复`, false)
+      );
+    }
+
+    void this.probeAndConnectOnce();
+
+    return new Promise<BridgeClient>((resolve, reject) => {
+      const waiter: ReadyWaiter = {
+        deviceId: targetId,
+        resolve,
+        reject,
+        timer: setTimeout(() => {
+          slot.readyWaiters.delete(waiter);
+          reject(
+            new BridgeHttpError(
+              503,
+              "reconnect_timeout",
+              `等待手机「${slot.deviceName}」重连超时 (${timeoutMs}ms)，请检查 Wi-Fi 或 USB 连接`,
+              true,
+              "确保手机 dsh-Go 正在运行且与电脑在同一网络或已插 USB"
+            )
+          );
+        }, timeoutMs),
+      };
+      waiter.timer.unref?.();
+      slot.readyWaiters.add(waiter);
+    });
+  }
+
+  async refreshDiscovery(): Promise<{ devices: AdbDeviceInfo[]; mdnsServices: AdbMdnsService[] }> {
+    try {
+      this.devices = await this.adb.listDevices(true);
+    } catch {
+      this.devices = [];
+    }
+    try {
+      this.mdnsServices = await this.adb.listMdnsServices();
+    } catch {
+      this.mdnsServices = [];
+    }
+    this.emitState();
+    return { devices: this.devices, mdnsServices: this.mdnsServices };
+  }
+
+  /** Pair an existing or newly attached USB device without disrupting other connected phones. */
+  async pairUsbDevice(
+    serial?: string,
+    options: { enableWireless?: boolean; tcpipPort?: number; fallbackCode?: string } = {}
+  ): Promise<MultiDeviceSnapshot> {
+    this.revokedMode = false;
+    this.lastError = null;
+    await this.refreshDiscovery();
+
+    const activeSerials = new Set(
+      [...this.slots.values()].filter((s) => s.state === "ready" && s.serial).map((s) => s.serial as string)
+    );
+
+    const online = this.devices.filter((d) => d.state === "device");
+    const targetDev =
+      (serial ? online.find((d) => d.serial === serial) : undefined) ??
+      online.find((d) => d.transport === "usb" && !activeSerials.has(d.serial)) ??
+      online.find((d) => !activeSerials.has(d.serial)) ??
+      online.find((d) => d.transport === "usb") ??
+      online[0];
+
+    if (!targetDev) {
+      this.lastError = "未检测到已开启 USB 调试的手机，请插上数据线并在手机上点击「允许 USB 调试」";
+      this.emitState();
+      throw new Error(this.lastError);
+    }
+
+    this.lastDetail = `正在通过 USB 配对 ${targetDev.model || targetDev.serial}…`;
+    this.emitState();
+
+    try {
+      const slot = await this.attachAndAuthorize(targetDev, {
+        allowLocalPair: true,
+        fallbackCode: options.fallbackCode,
+      });
+
+      this.activeDeviceId = slot.deviceId;
+
+      if (options.enableWireless !== false && targetDev.transport === "usb") {
+        try {
+          const switched = await this.adb.switchUsbToWireless(targetDev.serial, options.tcpipPort ?? 5555);
+          this.vault.updateMetadata(slot.deviceId, {
+            lastWlanIp: switched.wlanIp,
+            lastWirelessEndpoint: switched.endpoint,
+          });
+          slot.statusDetail = `已配对并开启无线模式 (${switched.endpoint})，拔线可自动续连`;
+        } catch {
+          // Best effort.
+        }
+      }
+
+      this.lastDetail = null;
+      this.emitState();
+      return this.getSnapshot();
+    } catch (err) {
+      this.lastError = err instanceof Error ? err.message : String(err);
+      this.emitState();
+      throw err;
+    }
+  }
+
+  /** One-step Android 11+ wireless debugging pairing for an additional or primary device. */
+  async pairWirelessOneStep(
+    pairAddress: string,
+    pairingCode: string,
+    options: { connectAddress?: string; fallbackCode?: string } = {}
+  ): Promise<MultiDeviceSnapshot> {
+    const cleanPairAddr = pairAddress.trim();
+    const cleanCode = pairingCode.trim();
+    if (!cleanPairAddr || !cleanCode) {
+      throw new Error("请填写无线调试配对地址 (IP:端口) 与 6 位配对码");
+    }
+
+    this.revokedMode = false;
+    this.lastError = null;
+    this.lastDetail = "正在执行 Android 无线调试配对…";
+    this.emitState();
+
+    try {
+      await this.adb.pairWireless(cleanPairAddr, cleanCode);
+
+      let connectTarget = options.connectAddress?.trim() || "";
+      if (!connectTarget) {
+        this.lastDetail = "配对成功，正在通过 mDNS 自动发现连接端口…";
+        this.emitState();
+        const parsedPair = parseEndpointHostPort(cleanPairAddr);
+        const discovered = await discoverMdnsConnectEndpoints(this.adb, {
+          preferredHost: parsedPair?.host,
+          waitMs: 4500,
+          pollIntervalMs: 300,
+        });
+        this.mdnsServices = discovered;
+        connectTarget = discovered[0]?.endpoint || "";
+      }
+
+      if (!connectTarget) {
+        throw new Error("无线调试配对已成功，但未自动发现连接端口；请确认手机「无线调试」保持开启并重试");
+      }
+
+      this.lastDetail = `正在连接 ${connectTarget}…`;
+      this.emitState();
+      await this.adb.connectEndpoint(connectTarget);
+
+      await this.refreshDiscovery();
+      const matchedDev =
+        this.devices.find((d) => d.serial === connectTarget && d.state === "device") ??
+        this.devices.find((d) => d.state === "device" && d.transport === "wireless");
+
+      if (!matchedDev) {
+        throw new Error(`已连接 ${connectTarget}，但 ADB 设备尚未就绪`);
+      }
+
+      const slot = await this.attachAndAuthorize(matchedDev, {
+        allowLocalPair: true,
+        fallbackCode: options.fallbackCode,
+      });
+      this.activeDeviceId = slot.deviceId;
+      this.lastDetail = null;
+      this.emitState();
+      return this.getSnapshot();
+    } catch (err) {
+      this.lastError = err instanceof Error ? err.message : String(err);
+      this.emitState();
+      throw err;
+    }
+  }
+
+  /** Explicitly connect a specific device (or active/all devices). */
+  async connect(deviceId?: string): Promise<boolean> {
+    this.revokedMode = false;
+    this.lastError = null;
+    this.syncSlotsFromVault();
+
+    if (deviceId) {
+      const slot = this.slots.get(deviceId);
+      if (slot) {
+        slot.manualDisconnected = false;
+        slot.errorMessage = null;
+        slot.state = "connecting";
+        slot.statusDetail = `正在连接 ${slot.deviceName}…`;
+      }
+    } else {
+      for (const slot of this.slots.values()) {
+        slot.manualDisconnected = false;
+        slot.errorMessage = null;
+        if (slot.state === "disconnected") {
+          slot.state = "connecting";
+          slot.statusDetail = `正在连接 ${slot.deviceName}…`;
+        }
+      }
+    }
+
+    if (this.slots.size === 0) {
+      await this.refreshDiscovery();
+      this.emitState();
+      return false;
+    }
+
+    this.reconnectAttempt = 0;
+    this.emitState();
+    return this.probeAndConnectOnce();
+  }
+
+  /** Explicitly disconnect a specific device (or active device) while preserving pairing credentials. */
+  async disconnect(deviceId?: string): Promise<MultiDeviceSnapshot> {
+    this.syncSlotsFromVault();
+    const targetId = deviceId ?? this.getActiveDeviceId();
+    if (!targetId) return this.getSnapshot();
+
+    const slot = this.slots.get(targetId);
+    if (!slot) return this.getSnapshot();
+
+    slot.manualDisconnected = true;
+    this.rejectSlotWaiters(
+      slot,
+      new BridgeHttpError(503, "manual_disconnected", `已手动断开设备「${slot.deviceName}」，请点击「连接」恢复`, false)
+    );
+    await this.teardownSlotLink(slot, true);
+    slot.health = null;
+    slot.rttMs = null;
+    slot.errorMessage = null;
+    slot.state = "disconnected";
+    slot.statusDetail = "已手动断开连接（配对授权已保留）";
+    if (this.activeDeviceId === targetId) {
+      const nextReady = [...this.slots.values()].find(
+        (s) => s.deviceId !== targetId && s.state === "ready"
+      );
+      if (nextReady) {
+        this.activeDeviceId = nextReady.deviceId;
+        this.emit("active-device-changed", { prevDeviceId: targetId, deviceId: nextReady.deviceId });
+      }
+    }
+    this.emitState();
+    return this.getSnapshot();
+  }
+
+  async triggerReconnect(): Promise<boolean> {
+    return this.connect();
+  }
+
+  /** Unpair a specific device (or active device) and optionally revoke its token on the phone. */
+  async unpair(options: { revokeOnPhone?: boolean; bridgeInstanceId?: string } = {}): Promise<MultiDeviceSnapshot> {
+    this.syncSlotsFromVault();
+    const targetId = options.bridgeInstanceId ?? this.getActiveDeviceId() ?? this.vault.getPrimary()?.bridgeInstanceId;
+
+    if (targetId) {
+      const slot = this.slots.get(targetId);
+      const entry = this.vault.get(targetId);
+      if (options.revokeOnPhone !== false && entry && slot?.client) {
+        try {
+          await slot.client.revokeClient(entry.clientId);
+        } catch {
+          // Best-effort remote revoke.
+        }
+      }
+      this.vault.remove(targetId);
+      if (slot) {
+        this.rejectSlotWaiters(slot, new BridgeHttpError(401, "not_paired", "已解除设备配对", false));
+        await this.teardownSlotLink(slot, true);
+        this.slots.delete(targetId);
+      }
+      if (this.activeDeviceId === targetId) {
+        this.activeDeviceId = null;
+      }
+    }
+
+    this.ensureActiveDeviceSelection();
+    this.emitState();
+    return this.getSnapshot();
+  }
+
+  async probeAndConnectOnce(): Promise<boolean> {
+    if (this.tickInFlight) return this.tickInFlight;
+    this.tickInFlight = this.runProbe().finally(() => {
+      this.tickInFlight = null;
+    });
+    return this.tickInFlight;
+  }
+
+  private async runProbe(): Promise<boolean> {
+    this.syncSlotsFromVault();
+    const entries = this.vault.list();
+    if (entries.length === 0) {
+      await this.refreshDiscovery();
+      if (this.started) this.scheduleNextTick(3500);
+      return false;
+    }
+
+    // 1. Check health on all currently `ready` slots concurrently
+    const readySlots = [...this.slots.values()].filter((s) => s.state === "ready" && s.client && s.serial);
+    await Promise.all(
+      readySlots.map(async (slot) => {
+        if (!slot.client) return;
+        try {
+          const { rttMs, health } = await slot.client.pingWithHealth(3000);
+          slot.rttMs = rttMs;
+          slot.health = health;
+          slot.deviceName = health.deviceName || slot.deviceName;
+          this.emit("health", { deviceId: slot.deviceId, rttMs, health });
+        } catch (err) {
+          if (err instanceof BridgeHttpError && err.status === 401) {
+            this.handleSlotRevoked(slot.deviceId);
+            return;
+          }
+          await this.teardownSlotLink(slot, true);
+          if (!slot.manualDisconnected) {
+            slot.state = "connecting";
+            slot.statusDetail = "连接中断，正在自动恢复…";
+          }
+        }
+      })
+    );
+
+    // 2. Discover online ADB devices + mDNS for any non-ready, non-manually-disconnected slots
+    const pendingSlots = [...this.slots.values()].filter(
+      (s) => !s.manualDisconnected && s.state !== "ready" && s.state !== "revoked"
+    );
+
+    if (pendingSlots.length > 0) {
+      await this.refreshDiscovery();
+
+      // Track ADB serials already owned by ready slots so we never steal a connected tunnel
+      const usedSerials = new Set(
+        [...this.slots.values()].filter((s) => s.state === "ready" && s.serial).map((s) => s.serial as string)
+      );
+
+      // Try connecting saved/discovered mDNS & tcpip endpoints for pending devices
+      const pendingWlanIps = new Set<string>();
+      const pendingSerialHints = new Set<string>();
+      const tcpipEndpoints = new Set<string>();
+      for (const s of pendingSlots) {
+        const entry = this.vault.get(s.deviceId);
+        if (!entry) continue;
+        if (entry.lastWlanIp) pendingWlanIps.add(entry.lastWlanIp);
+        if (entry.roSerial) pendingSerialHints.add(entry.roSerial);
+        if (entry.lastSerial) pendingSerialHints.add(entry.lastSerial);
+        if (entry.lastWirelessEndpoint) tcpipEndpoints.add(entry.lastWirelessEndpoint);
+        if (entry.lastWlanIp) tcpipEndpoints.add(`${entry.lastWlanIp}:5555`);
+      }
+
+      const mdns = await discoverMdnsConnectEndpoints(this.adb, { waitMs: 0 });
+      this.mdnsServices = mdns;
+      const onlineSerials = new Set(this.devices.filter((d) => d.state === "device").map((d) => d.serial));
+
+      for (const svc of mdns) {
+        if (!onlineSerials.has(svc.endpoint)) {
+          try {
+            await this.adb.connectEndpoint(svc.endpoint);
+          } catch {
+            // Best effort.
+          }
+        }
+      }
+      for (const ep of tcpipEndpoints) {
+        if (!onlineSerials.has(ep)) {
+          try {
+            await this.adb.connectEndpoint(ep);
+          } catch {
+            // Best effort.
+          }
+        }
+      }
+
+      // Refresh after silent connects
+      try {
+        this.devices = await this.adb.listDevices(true);
+      } catch {
+        // Keep previous list.
+      }
+
+      const availableDevs = this.devices
+        .filter((d) => d.state === "device" && !usedSerials.has(d.serial))
+        .sort((a, b) => (a.transport === "usb" ? -1 : 1) - (b.transport === "usb" ? -1 : 1));
+
+      for (const dev of availableDevs) {
+        try {
+          const attached = await this.attachAndAuthorize(dev, { allowLocalPair: false });
+          usedSerials.add(dev.serial);
+          if (!this.activeDeviceId) {
+            this.activeDeviceId = attached.deviceId;
+          }
+        } catch {
+          // Device might be unpaired or bridge-host not running yet.
+        }
+      }
+    }
+
+    this.ensureActiveDeviceSelection();
+    const anyReady = [...this.slots.values()].some((s) => s.state === "ready");
+    const stillConnecting = [...this.slots.values()].some(
+      (s) => !s.manualDisconnected && s.state === "connecting"
+    );
+
+    this.emitState();
+
+    if (this.started) {
+      if (stillConnecting) {
+        const delay = Math.min(this.reconnectMaxMs, this.reconnectBaseMs * Math.pow(2, this.reconnectAttempt));
+        this.reconnectAttempt = Math.min(this.reconnectAttempt + 1, 6);
+        this.scheduleNextTick(delay);
+      } else if (anyReady) {
+        this.reconnectAttempt = 0;
+        this.scheduleNextTick(this.healthIntervalMs);
+      } else {
+        this.scheduleNextTick(3500);
+      }
+    }
+    return anyReady;
+  }
+
+  private async attachAndAuthorize(
+    dev: AdbDeviceInfo,
+    options: { allowLocalPair: boolean; fallbackCode?: string }
+  ): Promise<DeviceConnectionSlot> {
+    const forward = await this.adb.forwardPort(dev.serial, this.remoteBridgePort);
+    const client = this.createClientFn(forward.localPort, null, async () => {
+      await this.probeAndConnectOnce();
+      const owner = [...this.slots.values()].find((s) => s.serial === dev.serial && s.state === "ready");
+      return owner?.forward?.localPort ?? null;
+    });
+
+    let health: PhoneHealth;
+    let rttMs: number;
+    try {
+      const ping = await client.pingWithHealth(4500);
+      health = ping.health;
+      rttMs = ping.rttMs;
+    } catch {
+      client.close();
+      throw new BridgeHttpError(
+        503,
+        "phone_bridge_unreachable",
+        `已通过 ADB 连接设备 ${dev.model || dev.serial}，但未检测到手机端 dsh-Go 桥接服务`,
+        true,
+        "请确认手机已打开 dsh-Go 且已安装 dsh-plugin-go-bridge-phone 插件"
+      );
+    }
+
+    const existingSlot = this.slots.get(health.bridgeInstanceId);
+    if (existingSlot?.manualDisconnected && !options.allowLocalPair) {
+      client.close();
+      throw new BridgeHttpError(503, "manual_disconnected", "Device manually disconnected", false);
+    }
+
+    let stored = this.vault.findByFingerprint({
+      bridgeInstanceId: health.bridgeInstanceId,
+      androidId: dev.androidId ?? health.selfCheck?.androidId,
+      roSerial: dev.roSerial ?? health.selfCheck?.roSerial,
+      serial: dev.serial,
+    });
+
+    if (stored && stored.bridgeInstanceId !== health.bridgeInstanceId) {
+      stored = undefined;
+    }
+
+    if (stored) {
+      client.setToken(stored.clientToken);
+      try {
+        await client.listTools();
+      } catch (err) {
+        client.close();
+        if (err instanceof BridgeHttpError && err.status === 401) {
+          this.handleSlotRevoked(health.bridgeInstanceId);
+        }
+        throw err;
+      }
+    } else if (options.allowLocalPair) {
+      const transportTag = dev.transport === "usb" ? "adb-usb" : "adb-wireless";
+      let pairRes;
+      try {
+        pairRes = await client.localPair(this.clientName, process.platform, transportTag);
+      } catch (err) {
+        if (options.fallbackCode) {
+          pairRes = await client.pair(options.fallbackCode, this.clientName, process.platform);
+        } else {
+          client.close();
+          throw err;
+        }
+      }
+      const entry: StoredVaultEntry = {
+        bridgeInstanceId: pairRes.bridgeInstanceId,
+        deviceName: pairRes.deviceName || dev.model || "Android Phone",
+        clientId: pairRes.clientId,
+        clientToken: pairRes.clientToken,
+        createdAt: pairRes.createdAt,
+        expiresAt: pairRes.expiresAt,
+        lastUsedAt: Date.now(),
+        androidId: dev.androidId ?? health.selfCheck?.androidId,
+        roSerial: dev.roSerial ?? health.selfCheck?.roSerial,
+        lastSerial: dev.serial,
+        lastWlanIp: dev.wlanIp ?? health.selfCheck?.lanIps?.[0],
+        lastWirelessEndpoint: dev.transport === "wireless" ? dev.serial : undefined,
+        lastBridgePort: health.bridgePort ?? this.remoteBridgePort,
+      };
+      this.vault.set(entry);
+      stored = entry;
+      health = await client.getHealth(4500);
+    } else {
+      client.close();
+      throw new BridgeHttpError(401, "unpaired_device", "设备尚未配对", false);
+    }
+
+    this.vault.updateMetadata(health.bridgeInstanceId, {
+      deviceName: health.deviceName || dev.model || stored.deviceName,
+      androidId: dev.androidId ?? health.selfCheck?.androidId,
+      roSerial: dev.roSerial ?? health.selfCheck?.roSerial,
+      lastSerial: dev.serial,
+      lastWlanIp: dev.wlanIp ?? health.selfCheck?.lanIps?.[0],
+      ...(dev.transport === "wireless" ? { lastWirelessEndpoint: dev.serial } : {}),
+      lastBridgePort: health.bridgePort ?? this.remoteBridgePort,
+    });
+
+    this.syncSlotsFromVault();
+    const slot = this.slots.get(health.bridgeInstanceId)!;
+    // Close any prior link on this slot (e.g. USB replacing wireless for the same deviceId)
+    if (slot.client && slot.client !== client) {
+      await this.teardownSlotLink(slot, false);
+    }
+
+    slot.deviceName = health.deviceName || dev.model || stored.deviceName;
+    slot.serial = dev.serial;
+    slot.transport = dev.transport;
+    slot.forward = forward;
+    slot.client = client;
+    slot.health = health;
+    slot.rttMs = rttMs;
+    slot.errorMessage = null;
+    slot.statusDetail = null;
+    slot.manualDisconnected = false;
+    slot.state = "ready";
+
+    const deviceId = slot.deviceId;
+    client.on("revoked", () => {
+      this.handleSlotRevoked(deviceId);
+    });
+    client.on("tools-changed", (msg) => {
+      this.emit("tools-changed", { deviceId, ...msg });
+    });
+    client.on("skills-changed", (msg) => {
+      this.emit("skills-changed", { deviceId, ...msg });
+    });
+    client.on("handoff", (msg) => {
+      this.emit("handoff", { deviceId, ...msg });
+    });
+    client.on("events-close", () => {
+      const cur = this.slots.get(deviceId);
+      if (cur && cur.client === client && cur.state === "ready" && this.started) {
+        void this.probeAndConnectOnce();
+      }
+    });
+    client.connectEvents();
+
+    this.ensureActiveDeviceSelection();
+    this.resolveSlotWaiters(slot, client);
+    this.emit("ready", { deviceId, serial: dev.serial, transport: dev.transport, client, health });
+    this.emitState();
+    return slot;
+  }
+
+  private handleSlotRevoked(deviceId: string): void {
+    const slot = this.slots.get(deviceId);
+    this.vault.remove(deviceId);
+    if (slot) {
+      void this.teardownSlotLink(slot, false);
+      this.rejectSlotWaiters(slot, new BridgeHttpError(401, "token_revoked", "手机端已撤销授权，请重新配对", false));
+      this.slots.delete(deviceId);
+    }
+    if (this.activeDeviceId === deviceId) {
+      this.activeDeviceId = null;
+    }
+    this.revokedMode = this.vault.list().length === 0;
+    this.lastError = "手机端已撤销授权，请重新配对";
+    this.lastDetail = "手机端已撤销授权";
+    this.ensureActiveDeviceSelection();
+    this.emit("revoked", { deviceId, bridgeInstanceId: deviceId });
+    this.emitState();
+  }
+
+  private async teardownSlotLink(slot: DeviceConnectionSlot, emitDisconnect: boolean): Promise<void> {
+    const prevClient = slot.client;
+    const prevSerial = slot.serial;
+    slot.client = null;
+    slot.serial = null;
+    slot.transport = null;
+    slot.forward = null;
+
+    if (prevClient) {
+      prevClient.removeAllListeners();
+      prevClient.close();
+    }
+    if (prevSerial) {
+      // Only remove adb forward if no other ready slot shares that serial
+      const stillUsed = [...this.slots.values()].some((s) => s !== slot && s.serial === prevSerial);
+      if (!stillUsed) {
+        await this.adb.removeForward(prevSerial, this.remoteBridgePort);
+      }
+      if (emitDisconnect) {
+        this.emit("disconnected", { deviceId: slot.deviceId, serial: prevSerial });
+      }
+    }
+  }
+
+  private syncSlotsFromVault(): void {
+    const entries = this.vault.list();
+    const presentIds = new Set(entries.map((e) => e.bridgeInstanceId));
+
+    for (const [id, slot] of this.slots.entries()) {
+      if (!presentIds.has(id)) {
+        void this.teardownSlotLink(slot, false);
+        this.slots.delete(id);
+      }
+    }
+
+    for (const entry of entries) {
+      if (!this.slots.has(entry.bridgeInstanceId)) {
+        this.slots.set(entry.bridgeInstanceId, {
+          deviceId: entry.bridgeInstanceId,
+          deviceName: entry.deviceName,
+          state: "connecting",
+          serial: null,
+          transport: null,
+          forward: null,
+          client: null,
+          health: null,
+          rttMs: null,
+          statusDetail: "等待自动连接…",
+          errorMessage: null,
+          manualDisconnected: false,
+          readyWaiters: new Set(),
+        });
+      }
+    }
+  }
+
+  private ensureActiveDeviceSelection(): void {
+    if (this.activeDeviceId && this.slots.has(this.activeDeviceId)) {
+      return;
+    }
+    const readySlot = [...this.slots.values()].find((s) => s.state === "ready");
+    if (readySlot) {
+      this.activeDeviceId = readySlot.deviceId;
+      return;
+    }
+    const firstSlot = this.slots.values().next().value as DeviceConnectionSlot | undefined;
+    this.activeDeviceId = firstSlot?.deviceId ?? null;
+  }
+
+  private getActiveSlot(): DeviceConnectionSlot | null {
+    this.ensureActiveDeviceSelection();
+    if (!this.activeDeviceId) return null;
+    return this.slots.get(this.activeDeviceId) ?? null;
+  }
+
+  private toSlotSnapshot(slot: DeviceConnectionSlot): DeviceSlotSnapshot {
+    return {
+      deviceId: slot.deviceId,
+      deviceName: slot.deviceName,
+      state: slot.state,
+      serial: slot.serial,
+      transport: slot.transport,
+      localBridgePort: slot.forward?.localPort ?? null,
+      health: slot.health,
+      rttMs: slot.rttMs,
+      statusDetail: slot.statusDetail,
+      errorMessage: slot.errorMessage,
+      manualDisconnected: slot.manualDisconnected,
+    };
+  }
+
+  private resolveSlotWaiters(slot: DeviceConnectionSlot, client: BridgeClient): void {
+    for (const waiter of [...slot.readyWaiters]) {
+      clearTimeout(waiter.timer);
+      slot.readyWaiters.delete(waiter);
+      waiter.resolve(client);
+    }
+  }
+
+  private rejectSlotWaiters(slot: DeviceConnectionSlot, err: Error): void {
+    for (const waiter of [...slot.readyWaiters]) {
+      clearTimeout(waiter.timer);
+      slot.readyWaiters.delete(waiter);
+      waiter.reject(err);
+    }
+  }
+
+  private scheduleNextTick(delayMs: number): void {
+    if (this.tickTimer) clearTimeout(this.tickTimer);
+    this.tickTimer = setTimeout(() => {
+      this.tickTimer = null;
+      if (!this.started) return;
+      void this.probeAndConnectOnce();
+    }, delayMs);
+    this.tickTimer.unref?.();
+  }
+
+  private clearTimer(): void {
+    if (this.tickTimer) {
+      clearTimeout(this.tickTimer);
+      this.tickTimer = null;
+    }
+  }
+
+  private emitState(): void {
+    this.emit("snapshot", this.getSnapshot());
+  }
+}

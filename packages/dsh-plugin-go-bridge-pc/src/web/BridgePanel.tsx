@@ -179,6 +179,7 @@ export function BridgePanel(_props: BridgePanelProps) {
     registerFrameHandler,
     connect,
     disconnect,
+    switchActiveDevice,
     reconnect,
     retryScreen,
     endPhoneRun,
@@ -198,6 +199,9 @@ export function BridgePanel(_props: BridgePanelProps) {
   });
 
   const [menuOpen, setMenuOpen] = useState(false);
+  const [addPhoneOpen, setAddPhoneOpen] = useState(false);
+  const [addPairAddr, setAddPairAddr] = useState("");
+  const [addPairCode, setAddPairCode] = useState("");
   const [audioMenuOpen, setAudioMenuOpen] = useState(false);
   const [audioNeedsUnlock, setAudioNeedsUnlock] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -273,8 +277,12 @@ export function BridgePanel(_props: BridgePanelProps) {
   const audioMode: AudioOutputMode = state?.audioMode ?? "phone-only";
   const audioError = state?.audioError ?? null;
   const pcAudioActive = audioMode === "pc-only" || audioMode === "both";
+  const activeDeviceId = state?.activeDeviceId ?? null;
+  const connectedDevices = state?.connectedDevices ?? [];
+  const activeDevice = connectedDevices.find((d) => d.isActive) ?? connectedDevices[0] ?? null;
   const activeDisplayId = state?.activeDisplayId ?? 0;
-  const deviceTitle = state?.health?.deviceName || state?.pairedDevices?.[0]?.deviceName || "手机屏幕";
+  const deviceTitle = activeDevice?.deviceName || state?.health?.deviceName || state?.pairedDevices?.[0]?.deviceName || "手机屏幕";
+  const readyCount = connectedDevices.filter((d) => d.state === "ready").length;
   const isLandscape = videoDims.width > videoDims.height;
 
   // Single persistent PCM audio player shared seamlessly across sidebar / floating / PiP modes
@@ -835,10 +843,24 @@ export function BridgePanel(_props: BridgePanelProps) {
             aria-haspopup="menu"
             aria-expanded={menuOpen}
             onClick={() => setMenuOpen((v) => !v)}
-            style={{ minWidth: 0, maxWidth: "54%" }}
+            style={{ minWidth: 0, maxWidth: "56%" }}
           >
             <PhoneIcon size={14} />
             <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>{deviceTitle}</span>
+            {connectedDevices.length > 1 && (
+              <span
+                style={{
+                  fontSize: 10.5,
+                  padding: "0 5px",
+                  borderRadius: 999,
+                  background: "var(--dsw-alias-interactive-bg-hover, rgba(38, 49, 72, 0.1))",
+                  flexShrink: 0,
+                }}
+                title={`已配置 ${connectedDevices.length} 台手机，其中 ${readyCount} 台在线`}
+              >
+                {readyCount}/{connectedDevices.length}
+              </span>
+            )}
           </button>
 
           <span className={`dshgb-status-pill ${statusTone}`}>{statusCapsuleText}</span>
@@ -945,6 +967,70 @@ export function BridgePanel(_props: BridgePanelProps) {
       {/* Compact Popover Menu */}
       {menuOpen && (
         <div ref={popoverRef} className="dshgb-popover" role="menu">
+          {connectedDevices.length > 0 && (
+            <>
+              <div className="dshgb-menu-section">
+                已配对手机{connectedDevices.length > 1 ? "（点击切换投屏）" : ""}
+              </div>
+              {connectedDevices.map((dev) => {
+                const toneColor =
+                  dev.state === "ready" ? "#16a34a" : dev.state === "connecting" ? "#d97706" : "#9ca3af";
+                const transportText =
+                  dev.state === "ready"
+                    ? `${dev.transport === "usb" ? "USB" : "无线"} · ${dev.syncedToolsCount} 工具`
+                    : dev.state === "connecting"
+                      ? "连接中…"
+                      : "已断开";
+                return (
+                  <div
+                    key={dev.deviceId}
+                    style={{ display: "flex", alignItems: "center", gap: 4 }}
+                  >
+                    <button
+                      type="button"
+                      className="dshgb-menu-item"
+                      style={{ flex: 1, minWidth: 0 }}
+                      onClick={() => {
+                        if (dev.deviceId !== activeDeviceId) {
+                          void runAction(async () => {
+                            await switchActiveDevice(dev.deviceId);
+                            showNotice(`已切换投屏至「${dev.deviceName}」`);
+                          });
+                        }
+                        setMenuOpen(false);
+                      }}
+                    >
+                      <span className="dshgb-menu-item-col" style={{ flex: 1 }}>
+                        <span style={{ display: "flex", alignItems: "center", gap: 5 }}>
+                          <span style={{ width: 6, height: 6, borderRadius: 999, background: toneColor, flexShrink: 0 }} />
+                          <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                            {dev.deviceName}
+                          </span>
+                        </span>
+                        <span className="dshgb-menu-item-sub">
+                          {transportText} · Subagent: phone_agent_{dev.deviceSlug}
+                        </span>
+                      </span>
+                      {dev.deviceId === activeDeviceId && <CheckIcon />}
+                    </button>
+                  </div>
+                );
+              })}
+              <button
+                type="button"
+                className="dshgb-menu-item"
+                style={{ color: "var(--dsw-alias-state-business-primary, #4176e6)" }}
+                onClick={() => {
+                  setMenuOpen(false);
+                  setAddPhoneOpen(true);
+                }}
+              >
+                <span>+ 添加另一台手机…</span>
+              </button>
+              <div className="dshgb-menu-divider" />
+            </>
+          )}
+
           <div className="dshgb-menu-section">协作范围</div>
           <button
             type="button"
@@ -1131,6 +1217,78 @@ export function BridgePanel(_props: BridgePanelProps) {
         </div>
       )}
 
+      {/* Inline Compact Multi-Device Pairing Modal */}
+      {addPhoneOpen && (
+        <div className="dshgb-popover" style={{ width: 290, padding: 10 }}>
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 8 }}>
+            <span style={{ fontWeight: 600, fontSize: 13 }}>添加新手机（多手机并发）</span>
+            <button
+              type="button"
+              className="dshgb-ghost-btn"
+              style={{ height: 22, padding: "0 6px" }}
+              onClick={() => setAddPhoneOpen(false)}
+            >
+              ×
+            </button>
+          </div>
+          <p style={{ fontSize: 11.5, color: "var(--dsw-alias-label-tertiary, #61666b)", margin: "0 0 8px" }}>
+            新手机会与已连接设备并行工作，工具与专属 Subagent 按设备名严格隔离。
+          </p>
+          <button
+            type="button"
+            className="dshgb-btn-primary"
+            style={{ width: "100%", marginBottom: 8 }}
+            disabled={busy}
+            onClick={() => {
+              void runAction(async () => {
+                await pairUsb(undefined, true);
+                setAddPhoneOpen(false);
+                showNotice("新 USB 手机已配对并设为当前投屏");
+              });
+            }}
+          >
+            检测并配对新 USB 手机
+          </button>
+          <form
+            style={{ display: "flex", flexDirection: "column", gap: 6 }}
+            onSubmit={(e) => {
+              e.preventDefault();
+              if (!addPairAddr.trim() || !addPairCode.trim() || busy) return;
+              void runAction(async () => {
+                await pairWireless(addPairAddr, addPairCode);
+                setAddPairAddr("");
+                setAddPairCode("");
+                setAddPhoneOpen(false);
+                showNotice("新无线手机已配对并设为当前投屏");
+              });
+            }}
+          >
+            <input
+              className="dshgb-input"
+              placeholder="无线配对 IP:端口 (如 192.168.1.9:37123)"
+              value={addPairAddr}
+              onChange={(e) => setAddPairAddr(e.target.value)}
+            />
+            <div style={{ display: "flex", gap: 6 }}>
+              <input
+                className="dshgb-input"
+                style={{ flex: 1 }}
+                placeholder="6 位配对码"
+                value={addPairCode}
+                onChange={(e) => setAddPairCode(e.target.value)}
+              />
+              <button
+                type="submit"
+                className="dshgb-btn-outline"
+                disabled={busy || !addPairAddr.trim() || !addPairCode.trim()}
+              >
+                无线配对
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
       {/* 2. Main Stage */}
       <div className="dshgb-stage-wrap">
         {supState === "unpaired" || supState === "revoked" ? (
@@ -1305,6 +1463,25 @@ export function BridgePanel(_props: BridgePanelProps) {
             <div style={{ display: "flex", alignItems: "center", gap: 2, flexShrink: 0 }}>
               {!floatCollapsed && (
                 <>
+                  {connectedDevices.length > 1 && (
+                    <select
+                      aria-label="切换悬浮窗手机"
+                      className="dshgb-quality-select"
+                      style={{ height: 24, fontSize: 11, maxWidth: 96 }}
+                      value={activeDeviceId || ""}
+                      disabled={busy}
+                      onChange={(e) => {
+                        const id = e.target.value;
+                        if (id) void runAction(() => switchActiveDevice(id).then(() => {}));
+                      }}
+                    >
+                      {connectedDevices.map((d) => (
+                        <option key={d.deviceId} value={d.deviceId}>
+                          {d.deviceName}
+                        </option>
+                      ))}
+                    </select>
+                  )}
                   <select
                     aria-label="声音输出模式"
                     className="dshgb-quality-select"

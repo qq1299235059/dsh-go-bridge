@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs";
 import { PhoneAuthStore } from "./auth-store.js";
 import { PhoneBridgeServer } from "./bridge-server.js";
 import { installLoopbackProxyGuardHook } from "./dsh-cookie.js";
+import { PhoneMirrorSessionManager } from "./mirror-session.js";
 import { registerDshGoNativeUi } from "./native-ui.js";
 import { PhoneSkillProxy } from "./skill-proxy.js";
 import { PhoneToolProxy } from "./tool-proxy.js";
@@ -72,6 +73,8 @@ export function apply(ctx, config = {}) {
   // Strictly loopback by default in v2 (PC reaches phone via `adb forward`)
   const bindHost = typeof opts.bindHost === "string" && opts.bindHost.trim() ? opts.bindHost.trim() : "127.0.0.1";
 
+  let mirrorManager = null;
+
   bridgeServer = new PhoneBridgeServer({
     ctx,
     authStore,
@@ -86,6 +89,13 @@ export function apply(ctx, config = {}) {
     getDshOrigin,
     onStateChange: () => uiNotifier.notifyAll(),
   });
+
+  mirrorManager = new PhoneMirrorSessionManager({
+    ctx,
+    authStore,
+    sendPromptFallback: (payload) => bridgeServer.sendPromptToPhoneDsh(payload),
+  });
+  bridgeServer.mirrorManager = mirrorManager;
 
   uiNotifier = registerDshGoNativeUi(ctx, { authStore, bridgeServer, toolProxy });
 
@@ -106,10 +116,11 @@ export function apply(ctx, config = {}) {
     });
 
   ctx.effect?.(() => () => {
+    void mirrorManager?.dispose();
     proxyHook?.dispose();
     toolProxy.dispose();
     void bridgeServer.stop();
   }, "dsh-plugin-go-bridge-phone: lifecycle");
 
-  return { authStore, toolProxy, bridgeServer, proxyHook, ready: startPromise };
+  return { authStore, toolProxy, mirrorManager, bridgeServer, proxyHook, ready: startPromise };
 }

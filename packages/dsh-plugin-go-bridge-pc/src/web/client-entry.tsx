@@ -7,8 +7,7 @@ export const name = "dsh-go-bridge";
 
 const TAB_ID = "dsh-go-bridge";
 const TAB_KIND = "dsh-go-bridge";
-const PHONE_PROVIDER_ID = "dsh-go-phone";
-const DSH_GO_PRESET_ID = "dsh-go";
+const DSH_GO_PRESET_IDS = new Set(["dsh-go", "dsh-go-mirror"]);
 
 interface SlotRegistryLike {
   register?: (options: Record<string, unknown>, Component: React.ComponentType<any>) => unknown;
@@ -43,48 +42,6 @@ interface SessionsServiceLike {
   };
 }
 
-interface ModelGroupLike {
-  id: string;
-  name: string;
-  models: Array<{ id: string; name: string; provider?: string; [key: string]: unknown }>;
-  [key: string]: unknown;
-}
-
-interface ModelDirectorySnapshotLike {
-  current: { provider: string; model: string; reasoningEffort?: string } | null;
-  routable: boolean | null;
-  groups: ModelGroupLike[];
-  failures: unknown[];
-  status: string;
-  pending: unknown;
-  error: string | null;
-  retainedEffort?: string;
-}
-
-interface ModelDirectoryLike {
-  sessionId?: string;
-  disposed?: boolean;
-  store: {
-    getSnapshot: () => ModelDirectorySnapshotLike;
-    subscribe: (listener: () => void) => () => void;
-  };
-  load: () => Promise<ModelDirectorySnapshotLike>;
-  select?: (selection: { provider: string; model: string; reasoningEffort?: string }) => Promise<unknown>;
-  syncInputs?: () => void;
-  resetConnected?: () => void;
-  dispose?: () => void;
-  [key: string]: unknown;
-}
-
-interface ModelDirectoriesLike {
-  directoryFor: (sessionId: string) => ModelDirectoryLike;
-  live?: {
-    directories?: {
-      values?: Iterable<ModelDirectoryLike>;
-    };
-  };
-}
-
 interface UiSessionLike {
   adapter?: {
     current?: {
@@ -101,7 +58,6 @@ export interface DshWebClientContext {
   slots?: SlotRegistryLike;
   sidebarRight?: SidebarRightLike;
   sidebarRightTabs?: SidebarRightTabsLike;
-  modelDirectories?: ModelDirectoriesLike;
   sessions?: SessionsServiceLike;
   uiSession?: UiSessionLike;
 }
@@ -142,227 +98,18 @@ function BridgeSidebarTabTitle() {
   );
 }
 
+export function isDshGoPresetId(preset: unknown): boolean {
+  return typeof preset === "string" && DSH_GO_PRESET_IDS.has(preset);
+}
+
 function isSessionDshGo(sessions: SessionsServiceLike | undefined, sessionId: string): boolean {
   const summary = sessions?.list?.getSnapshot?.().byId?.[sessionId];
-  return summary?.projectionValues?.agentPreset === DSH_GO_PRESET_ID;
-}
-
-function filterDirectorySnapshot(
-  raw: ModelDirectorySnapshotLike,
-  isDshGo: boolean
-): ModelDirectorySnapshotLike {
-  if (isDshGo) return raw;
-
-  const filteredGroups = raw.groups
-    .filter((group) => group.id !== PHONE_PROVIDER_ID)
-    .map((group) => {
-      const hasPhoneModels = group.models.some((model) => model.provider === PHONE_PROVIDER_ID);
-      if (!hasPhoneModels) return group;
-      return {
-        ...group,
-        models: group.models.filter((model) => model.provider !== PHONE_PROVIDER_ID),
-      };
-    })
-    .filter((group) => group.models.length > 0 || raw.groups.some((orig) => orig.id === group.id && orig.models.length === 0));
-
-  const routable =
-    raw.routable === null
-      ? null
-      : raw.current !== null &&
-        filteredGroups.some(
-          (group) =>
-            group.id === raw.current!.provider &&
-            group.models.some((model) => model.id === raw.current!.model)
-        );
-
-  return {
-    ...raw,
-    groups: filteredGroups,
-    routable,
-  };
-}
-
-const patchedDirectoryResolvers = new WeakSet<object>();
-const patchedDirectories = new WeakSet<object>();
-
-/**
- * Installs per-session `ModelDirectory` filtering so `dsh-go-phone` (`手机 dsh-Go`)
- * is strictly visible ONLY when `session.projectionValues.agentPreset === "dsh-go"`.
- * Patches existing and future `ModelDirectory` instances in-place so pre-captured
- * `rawDir.store` references and prototype methods (`this` bindings) remain intact.
- * Exported cleanly for unit testing.
- */
-export function installDshGoModelFilter(ctx: DshWebClientContext): () => void {
-  const disposers: Array<() => void> = [];
-
-  const attach = (modelDirectories: ModelDirectoriesLike, sessions: SessionsServiceLike) => {
-    if (!modelDirectories || typeof modelDirectories.directoryFor !== "function") return;
-    if (patchedDirectoryResolvers.has(modelDirectories)) return;
-    patchedDirectoryResolvers.add(modelDirectories);
-
-    const originalDirectoryFor = modelDirectories.directoryFor.bind(modelDirectories);
-    const fallbackAttempts = new Set<string>();
-
-    const patchDirectoryInPlace = (sessionId: string, rawDir: ModelDirectoryLike): ModelDirectoryLike => {
-      if (!rawDir || !rawDir.store || patchedDirectories.has(rawDir)) return rawDir;
-      patchedDirectories.add(rawDir);
-
-      const origGetSnapshot = rawDir.store.getSnapshot.bind(rawDir.store);
-      const origSubscribe = rawDir.store.subscribe.bind(rawDir.store);
-      const hasOwnLoad = Object.prototype.hasOwnProperty.call(rawDir, "load");
-      const origLoad = typeof rawDir.load === "function" ? rawDir.load.bind(rawDir) : undefined;
-      const subscribers = new Set<() => void>();
-
-      let cachedRaw: ModelDirectorySnapshotLike | undefined;
-      let cachedIsDshGo: boolean | undefined;
-      let cachedFiltered: ModelDirectorySnapshotLike | undefined;
-
-      const getFilteredSnapshot = (): ModelDirectorySnapshotLike => {
-        const rawSnap = origGetSnapshot();
-        const dshGo = isSessionDshGo(sessions, sessionId);
-        if (cachedFiltered !== undefined && cachedRaw === rawSnap && cachedIsDshGo === dshGo) {
-          return cachedFiltered;
-        }
-        cachedRaw = rawSnap;
-        cachedIsDshGo = dshGo;
-        cachedFiltered = filterDirectorySnapshot(rawSnap, dshGo);
-        return cachedFiltered;
-      };
-
-      const maybeFallbackBlankSession = () => {
-        const summary = sessions.list?.getSnapshot?.().byId?.[sessionId];
-        if (!summary?.blank || isSessionDshGo(sessions, sessionId)) return;
-        const rawSnap = origGetSnapshot();
-        if (rawSnap.current?.provider !== PHONE_PROVIDER_ID) return;
-        const filtered = getFilteredSnapshot();
-        const firstGroup = filtered.groups.find((g) => g.models.length > 0);
-        const firstModel = firstGroup?.models[0];
-        if (!firstGroup || !firstModel || typeof rawDir.select !== "function") return;
-        const attemptKey = `${sessionId}:${rawSnap.current.provider}/${rawSnap.current.model}`;
-        if (fallbackAttempts.has(attemptKey)) return;
-        fallbackAttempts.add(attemptKey);
-        void rawDir.select({ provider: firstGroup.id, model: firstModel.id }).catch(() => {
-          // Ignore fallback errors.
-        });
-      };
-
-      rawDir.store.getSnapshot = getFilteredSnapshot;
-      rawDir.store.subscribe = (listener: () => void) => {
-        subscribers.add(listener);
-        const offOrig = origSubscribe(listener);
-        return () => {
-          subscribers.delete(listener);
-          offOrig();
-        };
-      };
-
-      if (origLoad) {
-        rawDir.load = async () => {
-          await origLoad();
-          return getFilteredSnapshot();
-        };
-      }
-
-      let lastDshGo = isSessionDshGo(sessions, sessionId);
-      const offSessions =
-        typeof sessions.list?.subscribe === "function"
-          ? sessions.list.subscribe(() => {
-              const nextDshGo = isSessionDshGo(sessions, sessionId);
-              if (nextDshGo !== lastDshGo) {
-                lastDshGo = nextDshGo;
-                maybeFallbackBlankSession();
-                if (typeof rawDir.syncInputs === "function" && !rawDir.disposed) {
-                  rawDir.syncInputs();
-                } else {
-                  for (const fn of subscribers) fn();
-                }
-              }
-            })
-          : () => {};
-
-      const hasOwnDispose = Object.prototype.hasOwnProperty.call(rawDir, "dispose");
-      const origDispose = typeof rawDir.dispose === "function" ? rawDir.dispose.bind(rawDir) : undefined;
-      if (origDispose) {
-        rawDir.dispose = () => {
-          offSessions();
-          origDispose();
-        };
-      }
-
-      disposers.push(() => {
-        offSessions();
-        rawDir.store.getSnapshot = origGetSnapshot;
-        rawDir.store.subscribe = origSubscribe;
-        if (origLoad) {
-          if (hasOwnLoad) rawDir.load = origLoad;
-          else delete (rawDir as Record<string, unknown>).load;
-        }
-        if (origDispose) {
-          if (hasOwnDispose) rawDir.dispose = origDispose;
-          else delete (rawDir as Record<string, unknown>).dispose;
-        }
-        patchedDirectories.delete(rawDir);
-        if (typeof rawDir.syncInputs === "function" && !rawDir.disposed) {
-          rawDir.syncInputs();
-        }
-      });
-
-      return rawDir;
-    };
-
-    // Patch any already-created ModelDirectory instances (e.g. initial active session before plugin load).
-    const existingDirs = modelDirectories.live?.directories?.values;
-    if (existingDirs && typeof existingDirs[Symbol.iterator] === "function") {
-      for (const rawDir of existingDirs) {
-        if (rawDir && typeof rawDir.sessionId === "string") {
-          patchDirectoryInPlace(rawDir.sessionId, rawDir);
-          if (typeof rawDir.syncInputs === "function" && !rawDir.disposed) {
-            rawDir.syncInputs();
-          }
-        }
-      }
-    }
-
-    modelDirectories.directoryFor = (sessionId: string) => {
-      const rawDir = originalDirectoryFor(sessionId);
-      return patchDirectoryInPlace(sessionId, rawDir);
-    };
-
-    disposers.push(() => {
-      modelDirectories.directoryFor = originalDirectoryFor;
-      patchedDirectoryResolvers.delete(modelDirectories);
-    });
-  };
-
-  if (typeof ctx.inject === "function") {
-    ctx.inject(["modelDirectories", "sessions"], (scoped) => {
-      if (scoped.modelDirectories && scoped.sessions) {
-        attach(scoped.modelDirectories as ModelDirectoriesLike, scoped.sessions as SessionsServiceLike);
-      }
-    });
-  } else {
-    const modelDirectories = (ctx.get?.("modelDirectories") ?? ctx.modelDirectories) as ModelDirectoriesLike | undefined;
-    const sessions = (ctx.get?.("sessions") ?? ctx.sessions) as SessionsServiceLike | undefined;
-    if (modelDirectories && sessions) {
-      attach(modelDirectories, sessions);
-    }
-  }
-
-  return () => {
-    for (const dispose of disposers) {
-      try {
-        dispose();
-      } catch {
-        // Ignore.
-      }
-    }
-    disposers.length = 0;
-  };
+  return isDshGoPresetId(summary?.projectionValues?.agentPreset);
 }
 
 /**
  * Watches the active session's `agentPreset` and automatically opens the right-sidebar
- * `dsh-go-bridge` tab once per session when entering `dsh-go` mode.
+ * `dsh-go-bridge` tab once per session when entering `dsh-go` or `dsh-go-mirror` mode.
  */
 function installDshGoAutoOpenPane(ctx: DshWebClientContext): () => void {
   const disposers: Array<() => void> = [];
@@ -448,8 +195,8 @@ function installDshGoAutoOpenPane(ctx: DshWebClientContext): () => void {
 }
 
 /**
- * PC `dsh web` client plugin entry (compatible with DSH 0.2.2-rc.1 `slots.register`,
- * `sidebarRightTabs`, `modelDirectories` per-session filtering, and `settings.plugins.tab`).
+ * PC `dsh web` client plugin entry (multi-device phone pane, `dsh-go` & `dsh-go-mirror` auto-open,
+ * floating/PiP window, 4-mode audio, and settings tab — without any `dsh-go-phone` LLM passthrough).
  */
 export function apply(ctx: DshWebClientContext) {
   injectDshNativeStyles();
@@ -472,7 +219,7 @@ export function apply(ctx: DshWebClientContext) {
             id: "open",
             order: 40,
             title: () => "手机屏幕",
-            description: () => "实时查看与接管 Android 手机屏幕",
+            description: () => "实时查看与接管多台 Android 手机屏幕",
             icon: PhoneGuideIcon,
           },
         ],
@@ -511,7 +258,6 @@ export function apply(ctx: DshWebClientContext) {
     if (ctx.slots) mountSlots(ctx.slots);
   }
 
-  track(installDshGoModelFilter(ctx));
   track(installDshGoAutoOpenPane(ctx));
 
   ctx.effect?.(() => () => {
@@ -526,4 +272,4 @@ export function apply(ctx: DshWebClientContext) {
   }, "dsh-go-bridge: web client");
 }
 
-export default { name, apply, installDshGoModelFilter };
+export default { name, apply, isDshGoPresetId };

@@ -8,11 +8,13 @@ import vm from "node:vm";
 import { encodeBinaryVideoFrame } from "@dsh-go-bridge/core";
 import {
   PcBridgeService,
-  PhoneLlmAdapter,
   ReliableToolBus,
+  buildPhoneSubagentProviderName,
+  buildPhoneSubagentToolName,
   buildProxyToolName,
+  mountMirrorPresetForController,
   mountPcBridgeWebRoutes,
-  mountPhoneLlmAdapter,
+  mountPhoneSubagents,
   mountPresetToolsForController,
   sanitizeLosslessJson,
 } from "../lib/index.js";
@@ -245,45 +247,293 @@ test("buildProxyToolName prevents >64 char collisions with deterministic 8-char 
   assert.match(nameA, /_[0-9a-f]{8}$/);
 });
 
-test("PhoneLlmAdapter: providerInfo, listModels, contextWindow, and stream chunks", async () => {
-  let authorized = true;
-  const host = Object.assign(new EventEmitter(), {
-    isAuthorized: () => authorized,
-    getPhoneLlmModels: () => [{ id: "deepseek-chat", name: "Phone DeepSeek Chat", contextWindow: 131072 }],
-    async *streamPhoneLlm() {
-      yield { type: "text-delta", text: "你好" };
-      yield { type: "finish", reason: "stop" };
+test("mountMirrorPresetForController: intercepts agent/pre-step, forwards image, and streams mirror events", async () => {
+  const preStepHooks = [];
+  const sessionEvents = [];
+  const emittedStreams = [];
+  let binding = null;
+  let capturedReq = null;
+
+  const mockController = {
+    getActiveDeviceId: () => "dev-pixel9",
+    resolveDeviceId: (sel) => sel || "dev-pixel9",
+    getConnectedDevices: () => [
+      { deviceId: "dev-pixel9", deviceName: "Pixel 9", deviceSlug: "pixel-9", state: "ready" },
+    ],
+    getMirrorBinding: () => binding,
+    setMirrorBinding: (_pcId, patch) => {
+      binding = {
+        pcSessionId: "pc-sess-1",
+        deviceId: patch.deviceId,
+        deviceName: "Pixel 9",
+        deviceSlug: "pixel-9",
+        phoneSessionId: patch.phoneSessionId || "phone-sess-1",
+        updatedAt: Date.now(),
+      };
+      return binding;
     },
+    async *streamPhoneMirrorTurn(_sel, req) {
+      capturedReq = req;
+      yield { type: "session", phoneSessionId: "phone-sess-1" };
+      yield { type: "step-start", step: 1 };
+      yield { type: "assistant-stream", frame: { attemptId: "phone-sess-1:1", type: "reasoning-delta", text: "手机端思考中..." } };
+      yield { type: "assistant-stream", frame: { attemptId: "phone-sess-1:1", type: "text-delta", text: "好的，正在查看手机。" } };
+      yield { type: "tool-call", step: 1, callId: "call-p1", name: "mcp__phone__screen", arguments: "{}" };
+      yield {
+        type: "tool-result",
+        step: 1,
+        callId: "call-p1",
+        isError: false,
+        content: [
+          { type: "text", text: "截图完成" },
+          {
+            type: "image",
+            mediaType: "image/png",
+            base64: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
+          },
+        ],
+      };
+      yield {
+        type: "assistant-message",
+        step: 1,
+        message: {
+          role: "assistant",
+          content: [{ type: "text", text: "好的，正在查看手机。" }],
+        },
+      };
+      yield { type: "step-end", step: 1 };
+      yield { type: "turn-end", reason: { kind: "completed" } };
+    },
+    abortPhoneMirrorTurn: async () => {},
+  };
+
+  const savedImages = [];
+  const fakeAgent = {
+    id: "agent-mirror-1",
+    session: {
+      id: "pc-sess-1",
+      append(type, data) {
+        sessionEvents.push({ type, data });
+        return { seq: sessionEvents.length };
+      },
+    },
+    dispatch: {
+      emit(ev, payload) {
+        emittedStreams.push({ ev, payload });
+      },
+    },
+    ctx: {
+      on(ev, listener) {
+        if (ev === "agent/pre-step") preStepHooks.push(listener);
+        return () => {};
+      },
+    },
+  };
+
+  let createdCb = null;
+  const ctx = {
+    on(ev, cb) {
+      if (ev === "agent/created") createdCb = cb;
+      return () => {};
+    },
+    get(k) {
+      if (k === "attachments") {
+        return {
+          async saveImage(opts) {
+            savedImages.push({ len: opts.data.byteLength, mediaType: opts.mediaType });
+            return { attachmentId: "sha256:mirrorimg1", mediaType: opts.mediaType, bytes: opts.data.byteLength, width: 1, height: 1 };
+          },
+          async readImage() {
+            return {
+              data: Buffer.from(
+                "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
+                "base64"
+              ),
+              mediaType: "image/png",
+            };
+          },
+        };
+      }
+      return undefined;
+    },
+  };
+
+  const handle = mountMirrorPresetForController(ctx, mockController);
+  try {
+    assert.ok(typeof createdCb === "function");
+    createdCb({ agent: fakeAgent });
+    assert.equal(preStepHooks.length, 1);
+
+    let nextCalled = false;
+    const result = await preStepHooks[0](
+      {
+        agent: fakeAgent,
+        messages: [
+          {
+            role: "user",
+            source: { kind: "user" },
+            content: [
+              { type: "text", text: "帮我看看这张图" },
+              { type: "image", mimeType: "image/png", attachment: { attachmentId: "sha256:pc-img" } },
+            ],
+          },
+        ],
+        signal: new AbortController().signal,
+      },
+      async () => {
+        nextCalled = true;
+        return { kind: "continue", messages: [] };
+      }
+    );
+
+    assert.equal(nextCalled, false, "Mirror preset must bypass local PC LLM loop");
+    assert.deepEqual(result, { kind: "enter", messages: [] });
+    assert.equal(capturedReq.content.length, 2);
+    assert.equal(capturedReq.content[1].type, "image");
+    assert.ok(capturedReq.content[1].base64.length > 10);
+    assert.equal(binding.phoneSessionId, "phone-sess-1");
+
+    const toolMsgEv = sessionEvents.find(
+      (e) => e.type === "tool/result" && e.data?.message?.role === "tool"
+    );
+    assert.ok(toolMsgEv, "Mirrored tool-result must append to PC session");
+    const toolImg = toolMsgEv.data.message.content.find((b) => b.type === "image");
+    assert.equal(toolImg?.attachment?.attachmentId, "sha256:mirrorimg1");
+    assert.equal("data" in toolImg, false, "Mirrored tool image must not keep inline base64");
+    assert.ok(emittedStreams.some((e) => e.ev === "agent/assistant-stream"));
+  } finally {
+    handle.dispose();
+  }
+});
+
+test("mountPhoneSubagents: registers per-device Subagent & tool, enforces anti-misuse prompt, and cleans up on disconnect", async () => {
+  const registeredProviders = new Map();
+  const registeredTools = new Map();
+  let connected = [
+    { deviceId: "d1", deviceName: "vivo V2338A", deviceSlug: "vivo-v2338a", state: "ready", transport: "adb-usb" },
+    { deviceId: "d2", deviceName: "Pixel 9", deviceSlug: "pixel-9", state: "ready", transport: "adb-wireless" },
+  ];
+
+  const controller = Object.assign(new EventEmitter(), {
+    getConnectedDevices: () => connected,
+    resolveDeviceId: (sel) => connected.find((d) => d.deviceId === sel || d.deviceSlug === sel)?.deviceId || null,
+    async *streamPhoneMirrorTurn(sel) {
+      yield { type: "session", phoneSessionId: `ps-${sel}`, created: true };
+      yield {
+        type: "assistant-message",
+        message: { role: "assistant", content: [{ type: "text", text: `来自 ${sel} 的完成报告` }] },
+      };
+      yield { type: "turn-end", phoneSessionId: `ps-${sel}`, finishReason: "stop" };
+    },
+    abortPhoneMirrorTurn: async () => {},
   });
 
-  const registered = new Map();
-  const mounted = mountPhoneLlmAdapter(
+  const ctx = {
+    get(k) {
+      if (k === "subagents") {
+        return {
+          registerProvider(provider) {
+            registeredProviders.set(provider.name, provider);
+            return () => registeredProviders.delete(provider.name);
+          },
+          async startActivation(spec) {
+            const p = registeredProviders.get(spec.provider);
+            const run = await p.start({ prompt: spec.request.prompt, parent: spec.request.parent, signal: spec.signal });
+            return { childId: run.id, result: run.result };
+          },
+        };
+      }
+      if (k === "tools") {
+        return {
+          register(def) {
+            registeredTools.set(def.name, def);
+            return () => registeredTools.delete(def.name);
+          },
+        };
+      }
+      return undefined;
+    },
+  };
+
+  const handle = mountPhoneSubagents(ctx, controller);
+  try {
+    const prov1 = buildPhoneSubagentProviderName("vivo-v2338a");
+    const prov2 = buildPhoneSubagentProviderName("pixel-9");
+    const tool1 = buildPhoneSubagentToolName("vivo-v2338a");
+    const tool2 = buildPhoneSubagentToolName("pixel-9");
+
+    assert.ok(registeredProviders.has(prov1) && registeredProviders.has(prov2));
+    assert.ok(registeredTools.has(tool1) && registeredTools.has(tool2));
+    assert.ok(registeredTools.get(tool1).description.includes("绝对不要用于纯 PC 端任务"));
+    assert.ok(registeredTools.get(tool1).description.includes("vivo V2338A"));
+
+    const out = await registeredTools.get(tool2).execute({ description: "查日历", prompt: "查一下手机日历" }, {});
+    assert.equal(out.phoneSessionId, "ps-d2");
+    assert.ok(String(out.output).includes("来自 d2 的完成报告"));
+
+    // Simulate d1 disconnect -> its Subagent provider & tool must unregister immediately while d2 stays
+    connected = connected.filter((d) => d.deviceId !== "d1");
+    controller.emit("state", { connectedDevices: connected });
+    assert.equal(registeredProviders.has(prov1), false);
+    assert.equal(registeredTools.has(tool1), false);
+    assert.equal(registeredProviders.has(prov2), true);
+    assert.equal(registeredTools.has(tool2), true);
+  } finally {
+    handle.dispose();
+  }
+  assert.equal(registeredProviders.size, 0);
+  assert.equal(registeredTools.size, 0);
+});
+
+test("ReliableToolBus multi-device isolation: namespaces tools per deviceSlug when 2+ devices ready", () => {
+  const registeredTools = new Map();
+  const mockHost = {
+    getStateSummary: () => ({ state: "ready", activeDeviceId: "d1" }),
+    getSupervisorState: () => "ready",
+    getToolScope: () => "all",
+    getControlMode: () => "view-only",
+    getAllDeviceTools: () => [
+      {
+        deviceId: "d1",
+        deviceName: "Pixel 9",
+        deviceSlug: "pixel-9",
+        prefix: "dshgo__pixel-9__",
+        tools: [{ name: "mcp__phone__tap", description: "Tap", parameters: {} }],
+      },
+      {
+        deviceId: "d2",
+        deviceName: "Xiaomi 15",
+        deviceSlug: "xiaomi-15",
+        prefix: "dshgo__xiaomi-15__",
+        tools: [{ name: "mcp__phone__tap", description: "Tap", parameters: {} }],
+      },
+    ],
+    waitUntilReady: async () => ({}),
+    executePhoneTool: async () => ({ ok: true }),
+    capturePhoneScreenshot: async () => ({ base64Png: "", width: 1, height: 1, displayId: 0 }),
+    runAdbAction: async () => ({ ok: true }),
+  };
+
+  const bus = new ReliableToolBus(
     {
       get: (k) =>
-        k === "llm"
+        k === "tools"
           ? {
-              registerAdapter: (ps, a) => {
-                for (const p of ps) registered.set(p, a);
-                return () => ps.forEach((p) => registered.delete(p));
+              register(def) {
+                registeredTools.set(def.name, def);
+                return () => registeredTools.delete(def.name);
               },
             }
           : undefined,
     },
-    host
+    mockHost
   );
-  try {
-    const adapter = registered.get("dsh-go-phone");
-    assert.ok(adapter instanceof PhoneLlmAdapter);
-    const list = await adapter.listModels("dsh-go-phone");
-    assert.equal(list.length, 1);
-    const chunks = [];
-    for await (const c of adapter.stream({ provider: "dsh-go-phone", model: "deepseek-chat", messages: [] })) {
-      chunks.push(c);
-    }
-    assert.equal(chunks.at(-1)?.type, "finish");
-  } finally {
-    mounted.dispose();
-  }
+  bus.attach();
+  bus.syncPhoneTools(mockHost.getAllDeviceTools());
+  assert.ok(registeredTools.has("dshgo__pixel-9__mcp__phone__tap"));
+  assert.ok(registeredTools.has("dshgo__xiaomi-15__mcp__phone__tap"));
+  assert.equal(registeredTools.has("dshgo__mcp__phone__tap"), false);
+  bus.dispose();
 });
 
 test("PcBridgeService & mountPcBridgeWebRoutes: v2 4-state snapshot, quality/tool-scope routes, and auth guard", async () => {
@@ -358,7 +608,7 @@ test("PcBridgeService & mountPcBridgeWebRoutes: v2 4-state snapshot, quality/too
   }
 });
 
-test("wrapped lib/client.js loads in window.__ModuleLoader__ and filters dsh-go-phone by agentPreset", () => {
+test("wrapped lib/client.js loads in window.__ModuleLoader__ and exposes isDshGoPresetId", () => {
   const rootClientUrl = new URL("../../../lib/client.js", import.meta.url);
   const pkgClientUrl = new URL("../lib/client.js", import.meta.url);
   const clientPath = existsSync(rootClientUrl) ? rootClientUrl : pkgClientUrl;
@@ -410,6 +660,9 @@ test("wrapped lib/client.js loads in window.__ModuleLoader__ and filters dsh-go-
   });
   assert.equal(modExports.name, "dsh-go-bridge");
   assert.equal(typeof modExports.apply, "function");
+  assert.equal(modExports.isDshGoPresetId?.("dsh-go"), true);
+  assert.equal(modExports.isDshGoPresetId?.("dsh-go-mirror"), true);
+  assert.equal(modExports.isDshGoPresetId?.("default"), false);
 });
 
 test("Regressions (P0 missing jar diagnostics, P1 lossless JSON status, P3 live system prompt & overlay auto-dismiss)", async () => {

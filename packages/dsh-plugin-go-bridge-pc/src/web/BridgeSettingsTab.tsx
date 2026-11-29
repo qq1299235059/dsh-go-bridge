@@ -12,7 +12,7 @@ const STATE_LABELS: Record<string, string> = {
 };
 
 export function BridgeSettingsTab() {
-  const { state, connect, disconnect, reconnect, retryScreen, pairUsb, pairWireless, unpair, setToolScope, setQualityPreset } =
+  const { state, connect, disconnect, switchActiveDevice, reconnect, retryScreen, pairUsb, pairWireless, unpair, setToolScope, setQualityPreset } =
     useBridgeClient();
 
   const [pairAddress, setPairAddress] = useState("");
@@ -39,6 +39,7 @@ export function BridgeSettingsTab() {
 
   const toolScope: ToolScopeMode = state?.toolScope ?? "phone-only";
   const qualityPreset: QualityPreset = state?.qualityPreset ?? "balanced";
+  const connectedDevices = state?.connectedDevices ?? [];
   const pairedDevices = state?.pairedDevices ?? [];
 
   return (
@@ -204,14 +205,16 @@ export function BridgeSettingsTab() {
         </div>
       </section>
 
-      {/* 3. Tool Scope */}
+      {/* 3. Dual Modes & Tool Scope */}
       <section className="dshgb-settings-section">
-        <h3 className="dshgb-settings-title">DSH Go 模式协作范围</h3>
+        <h3 className="dshgb-settings-title">双模式分工 &amp; 专属手机 Subagent</h3>
         <p className="dshgb-settings-desc">
-          决定「DSH Go」模式会话中挂载的工具范围；普通标准模式不会挂载手机工具。
+          <strong>DSH Go · PC控手机</strong>：由 PC 端模型作大脑调用手机工具（支持下方切换仅控手机 / 跨端协作）。<br />
+          <strong>DSH Go · 手机直连</strong>：将 PC 消息和图片转发到手机端创建 1:1 原生会话，由手机端模型、Skills 与工具执行并流式镜像回 PC。<br />
+          <strong>专属 Subagent</strong>：连接就绪的每台手机还会自动注册为独立子智能体 <code>phone_agent_&lt;设备名&gt;</code>，供任意 PC 对话按需委派手机任务（含严格防误调用约束）。
         </p>
 
-        <div className="dshgb-segmented" role="radiogroup" aria-label="DSH Go 协作范围">
+        <div className="dshgb-segmented" role="radiogroup" aria-label="DSH Go PC控手机 协作范围">
           <button
             type="button"
             role="radio"
@@ -245,66 +248,121 @@ export function BridgeSettingsTab() {
         </div>
       </section>
 
-      {/* 4. Paired Devices */}
+      {/* 4. Multi-Device Management */}
       <section className="dshgb-settings-section">
-        <h3 className="dshgb-settings-title">已配对设备</h3>
-        {pairedDevices.length === 0 ? (
+        <h3 className="dshgb-settings-title">已配对与多设备管理（支持同时连接多台手机）</h3>
+        {connectedDevices.length === 0 && pairedDevices.length === 0 ? (
           <p className="dshgb-settings-desc">暂无已配对设备。</p>
         ) : (
-          pairedDevices.map((dev) => (
-            <div key={dev.bridgeInstanceId} className="dshgb-row-card">
-              <div style={{ minWidth: 0 }}>
-                <div style={{ fontWeight: 500 }}>{dev.deviceName}</div>
-                <div style={{ fontSize: 12, color: "var(--dsw-alias-label-tertiary, #61666b)" }}>
-                  {dev.lastWirelessEndpoint || dev.lastWlanIp || dev.lastSerial || dev.bridgeInstanceId}
+          (connectedDevices.length > 0
+            ? connectedDevices
+            : pairedDevices.map((p) => ({
+                deviceId: p.bridgeInstanceId,
+                deviceName: p.deviceName,
+                deviceSlug: p.deviceName.toLowerCase().replace(/[^a-z0-9]+/g, "_") || "phone",
+                state: (state?.state ?? "connecting") as "ready" | "connecting" | "disconnected" | "unpaired" | "revoked",
+                serial: p.lastSerial ?? null,
+                transport: null,
+                localBridgePort: null,
+                health: null,
+                rttMs: null,
+                statusDetail: null,
+                errorMessage: null,
+                syncedToolsCount: 0,
+                syncedSkillsCount: 0,
+                isActive: true,
+                manualDisconnected: false,
+              }))
+          ).map((dev) => {
+            const devStateLabel = STATE_LABELS[dev.state] ?? dev.state;
+            return (
+              <div key={dev.deviceId} className="dshgb-row-card">
+                <div style={{ minWidth: 0 }}>
+                  <div style={{ fontWeight: 500, display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                    <span>{dev.deviceName}</span>
+                    {dev.isActive && (
+                      <span
+                        style={{
+                          fontSize: 11,
+                          padding: "1px 6px",
+                          borderRadius: 999,
+                          background: "color-mix(in srgb, var(--dsw-alias-state-business-primary, #4176e6) 14%, transparent)",
+                          color: "var(--dsw-alias-state-business-primary, #4176e6)",
+                        }}
+                      >
+                        当前投屏
+                      </span>
+                    )}
+                    <span style={{ fontSize: 11, color: "var(--dsw-alias-label-tertiary, #61666b)" }}>
+                      {devStateLabel}
+                    </span>
+                  </div>
+                  <div style={{ fontSize: 12, color: "var(--dsw-alias-label-tertiary, #61666b)" }}>
+                    {dev.serial || dev.deviceId} · 工具 {dev.syncedToolsCount} · Subagent: <code>phone_agent_{dev.deviceSlug}</code>
+                  </div>
+                </div>
+                <div style={{ display: "flex", gap: 6, flexShrink: 0, flexWrap: "wrap" }}>
+                  {!dev.isActive && (
+                    <button
+                      type="button"
+                      className="dshgb-btn-outline"
+                      disabled={busy}
+                      onClick={() =>
+                        void runAction(async () => {
+                          await switchActiveDevice(dev.deviceId);
+                          setFeedback({ kind: "info", text: `已将「${dev.deviceName}」设为当前投屏与默认控制设备` });
+                        })
+                      }
+                    >
+                      设为当前投屏
+                    </button>
+                  )}
+                  {dev.state === "disconnected" ? (
+                    <button
+                      type="button"
+                      className="dshgb-btn-primary"
+                      disabled={busy}
+                      onClick={() =>
+                        void runAction(async () => {
+                          await connect(dev.deviceId);
+                          setFeedback({ kind: "info", text: `正在连接 ${dev.deviceName}…` });
+                        })
+                      }
+                    >
+                      连接
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      className="dshgb-btn-outline"
+                      disabled={busy}
+                      onClick={() =>
+                        void runAction(async () => {
+                          await disconnect(dev.deviceId);
+                          setFeedback({ kind: "info", text: `已断开 ${dev.deviceName} 连接` });
+                        })
+                      }
+                    >
+                      断开
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="dshgb-btn-danger"
+                    disabled={busy}
+                    onClick={() =>
+                      void runAction(async () => {
+                        await unpair({ revokeOnPhone: true, deviceId: dev.deviceId });
+                        setFeedback({ kind: "info", text: `已解除 ${dev.deviceName} 的配对授权` });
+                      })
+                    }
+                  >
+                    解除配对
+                  </button>
                 </div>
               </div>
-              <div style={{ display: "flex", gap: 6, flexShrink: 0 }}>
-                {state?.state === "disconnected" ? (
-                  <button
-                    type="button"
-                    className="dshgb-btn-primary"
-                    disabled={busy}
-                    onClick={() =>
-                      void runAction(async () => {
-                        await connect();
-                        setFeedback({ kind: "info", text: `正在连接 ${dev.deviceName}…` });
-                      })
-                    }
-                  >
-                    连接
-                  </button>
-                ) : (
-                  <button
-                    type="button"
-                    className="dshgb-btn-outline"
-                    disabled={busy}
-                    onClick={() =>
-                      void runAction(async () => {
-                        await disconnect();
-                        setFeedback({ kind: "info", text: `已断开 ${dev.deviceName} 连接` });
-                      })
-                    }
-                  >
-                    断开
-                  </button>
-                )}
-                <button
-                  type="button"
-                  className="dshgb-btn-danger"
-                  disabled={busy}
-                  onClick={() =>
-                    void runAction(async () => {
-                      await unpair({ revokeOnPhone: true, bridgeInstanceId: dev.bridgeInstanceId });
-                      setFeedback({ kind: "info", text: `已解除 ${dev.deviceName} 的配对授权` });
-                    })
-                  }
-                >
-                  解除配对
-                </button>
-              </div>
-            </div>
-          ))
+            );
+          })
         )}
       </section>
 

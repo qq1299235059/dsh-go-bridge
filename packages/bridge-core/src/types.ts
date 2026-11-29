@@ -82,36 +82,82 @@ export function normalizeQualityPreset(raw: unknown, fallback: QualityPreset = "
   return fallback;
 }
 
-export interface PhoneLlmReasoningEffort {
-  id: string;
-  name: string;
-  description?: string;
-}
+export type MirrorContentBlock =
+  | { type: "text"; text: string }
+  | { type: "image"; mediaType: string; base64: string; name?: string };
 
-export interface PhoneLlmModelInfo {
-  id: string;
-  name: string;
-  provider?: string;
-  modelId?: string;
-  description?: string;
-  inputModalities?: string[];
-  contextWindow?: number;
-  defaultMaxTokens?: number;
-  reasoning?: {
-    efforts: PhoneLlmReasoningEffort[];
-    defaultEffort?: string;
-  };
-}
-
-export type PhoneLlmStreamChunk =
-  | { type: "block-start"; index: number; blockType: "text" | "reasoning" | "tool-call" }
-  | { type: "text-delta"; index?: number; text: string }
-  | { type: "reasoning-delta"; index?: number; text: string }
-  | { type: "tool-call-delta"; index?: number; id: string; name?: string; argumentsDelta: string }
-  | { type: "block-end"; index: number; block: Record<string, unknown> }
-  | { type: "usage"; usage: Record<string, unknown> }
-  | { type: "finish"; reason?: string | Record<string, unknown> }
+export type MirrorStreamEvent =
+  | { type: "session"; phoneSessionId: string; deviceName?: string; provider?: string; model?: string }
+  | { type: "step-start"; step: number }
+  | { type: "assistant-stream"; frame: Record<string, unknown> }
+  | {
+      type: "assistant-message";
+      step: number;
+      message: Record<string, unknown>;
+      usage?: Record<string, unknown>;
+      stream?: unknown[];
+      interrupted?: boolean;
+    }
+  | { type: "tool-call"; step: number; callId: string; name: string; arguments: string }
+  | {
+      type: "tool-result";
+      step: number;
+      callId: string;
+      content: MirrorContentBlock[];
+      isError?: boolean;
+      error?: Record<string, unknown>;
+      meta?: Record<string, unknown>;
+    }
+  | { type: "step-end"; step: number }
+  | { type: "turn-end"; reason: Record<string, unknown> }
   | { type: "error"; message: string; code?: string };
+
+export interface ConnectedDeviceSummary {
+  deviceId: string;
+  deviceName: string;
+  deviceSlug: string;
+  state: SupervisorState;
+  serial: string | null;
+  transport: "usb" | "wireless" | "remote" | null;
+  localBridgePort: number | null;
+  health: PhoneHealth | null;
+  rttMs: number | null;
+  statusDetail: string | null;
+  errorMessage: string | null;
+  syncedToolsCount: number;
+  syncedSkillsCount: number;
+  isActive: boolean;
+  manualDisconnected: boolean;
+}
+
+/**
+ * Deterministically normalize a phone display name into a compact ASCII identifier slug
+ * suitable for tool names (`dshgo__<slug>__*`) and subagent names (`phone_agent_<slug>`).
+ */
+export function slugifyDeviceName(deviceName: string, fallbackId: string, usedSlugs?: Set<string>): string {
+  const cleaned = String(deviceName || "")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "_")
+    .replace(/^_+|_+$/g, "")
+    .slice(0, 20);
+  const shortId = String(fallbackId || "dev")
+    .toLowerCase()
+    .replace(/[^a-z0-9]/g, "")
+    .slice(0, 6) || "dev";
+  const base = cleaned || `phone_${shortId}`;
+  if (!usedSlugs) return base;
+  if (!usedSlugs.has(base)) {
+    usedSlugs.add(base);
+    return base;
+  }
+  let idx = 2;
+  while (usedSlugs.has(`${base}_${idx}`)) {
+    idx += 1;
+  }
+  const unique = `${base}_${idx}`;
+  usedSlugs.add(unique);
+  return unique;
+}
 
 export interface AdbDeviceInfo {
   serial: string;

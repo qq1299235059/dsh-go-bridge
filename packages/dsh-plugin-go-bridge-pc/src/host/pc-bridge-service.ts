@@ -11,20 +11,22 @@ import {
   AdbManager,
   AuthVault,
   BridgeClient,
-  ConnectionSupervisor,
+  MultiDeviceManager,
   SCRCPY_QUALITY_PROFILES,
   ScrcpyEngine,
   detectImageMimeAndSize,
   normalizeAudioOutputMode,
   normalizeQualityPreset,
+  slugifyDeviceName,
   type AdbDeviceInfo,
   type AudioOutputMode,
   type AudioStreamState,
+  type ConnectedDeviceSummary,
   type ControlMode,
   type DisplayInfo,
+  type MirrorContentBlock,
+  type MirrorStreamEvent,
   type PhoneHealth,
-  type PhoneLlmModelInfo,
-  type PhoneLlmStreamChunk,
   type PhoneSkillDocument,
   type PhoneSkillResourceDoc,
   type PhoneSkillSummary,
@@ -37,7 +39,6 @@ import {
   type ToolScopeMode,
   type VideoFramePacket,
 } from "@dsh-go-bridge/core";
-import { DEFAULT_PHONE_LLM_MODEL, type PhoneLlmHost } from "./phone-llm-adapter.js";
 import {
   filterAndProjectPhoneTools,
   sanitizeLosslessJson,
@@ -171,8 +172,31 @@ export interface PairedDeviceSummary {
   lastWirelessEndpoint?: string;
 }
 
+export interface MirrorSessionBinding {
+  pcSessionId: string;
+  deviceId: string;
+  phoneSessionId?: string;
+  updatedAt: number;
+}
+
+export interface DeviceToolBucket {
+  deviceId: string;
+  deviceName: string;
+  deviceSlug: string;
+  tools: PhoneToolDefinition[];
+}
+
+export interface DeviceSkillBucket {
+  deviceId: string;
+  deviceName: string;
+  deviceSlug: string;
+  skills: PhoneSkillSummary[];
+}
+
 export interface BridgeSnapshotState {
   state: SupervisorState;
+  activeDeviceId: string | null;
+  connectedDevices: ConnectedDeviceSummary[];
   errorMessage: string | null;
   statusDetail: string | null;
   activeSerial: string | null;
@@ -192,7 +216,6 @@ export interface BridgeSnapshotState {
   audioError: string | null;
   rttMs: number | null;
   syncedTools: SyncedProxyToolInfo[];
-  phoneLlmModels: PhoneLlmModelInfo[];
   handoffAlert: { reason: string; at: number } | null;
   displayFallbackAlert: { reason: string; at: number } | null;
   scrcpyAvailable: boolean;
@@ -211,21 +234,26 @@ interface BridgePrefsFile {
 }
 
 /**
- * Clean v2 PC bridge service orchestrating:
- * - `ConnectionSupervisor` (single ADB + forward + mDNS state machine)
- * - `ScrcpyEngine` (pure H.264 scrcpy v3.2 over ADB, locked to physical main screen by default)
- * - `PhoneLlmHost` & `BridgeToolHost` interfaces for `ReliableToolBus` and `PhoneLlmAdapter`
+ * Multi-device v2 PC bridge service orchestrating:
+ * - `MultiDeviceManager`: concurrent ADB forward tunnels + BridgeClients for 1..N paired phones
+ * - `ScrcpyEngine`: pure H.264 scrcpy v3.2 + 4-mode PCM audio for the currently active screen device
+ * - Strictly device-isolated tools, skills, Subagents, and 1:1 mirrored phone sessions
  */
-export class PcBridgeService extends EventEmitter implements BridgeToolHost, PhoneLlmHost {
+export class PcBridgeService extends EventEmitter implements BridgeToolHost {
   readonly adb: AdbManager;
   readonly vault: AuthVault;
-  readonly supervisor: ConnectionSupervisor;
+  readonly manager: MultiDeviceManager;
+  /** Back-compat alias pointing to `manager`. */
+  readonly supervisor: MultiDeviceManager;
 
   private readonly config: PcBridgeConfig;
   private scrcpyServerPath: string;
   private readonly prefsPath: string;
+  private readonly mirrorBindingsPath: string;
 
   private scrcpyEngine: ScrcpyEngine | null = null;
+  private scrcpyDeviceId: string | null = null;
+  private scrcpySerial: string | null = null;
   private scrcpyAvailableReason: string | null = null;
   private screenStarted = false;
   private screenError: string | null = null;
@@ -235,18 +263,21 @@ export class PcBridgeService extends EventEmitter implements BridgeToolHost, Pho
   private snapshotFallbackSeq = 0;
   private lastSnapshotFrame: Extract<VideoFramePacket, { kind: "snapshot" }> | null = null;
   private scrcpyDownloadPromise: Promise<boolean> | null = null;
-  private displays: DisplayInfo[] = [];
-  private activeDisplayId = 0;
+
+  // Per-device state buckets keyed by `deviceId` (`bridgeInstanceId`)
+  private readonly deviceTools = new Map<string, PhoneToolDefinition[]>();
+  private readonly deviceSkills = new Map<string, PhoneSkillSummary[]>();
+  private readonly deviceDisplays = new Map<string, DisplayInfo[]>();
+  private readonly deviceActiveDisplayId = new Map<string, number>();
+  private readonly deviceHandoffAlerts = new Map<string, { reason: string; at: number }>();
+  private readonly mirrorBindings = new Map<string, MirrorSessionBinding>();
+
   private toolScope: ToolScopeMode;
   private controlMode: ControlMode;
   private qualityPreset: QualityPreset;
   private audioMode: AudioOutputMode;
   private audioState: AudioStreamState = "off";
   private audioError: string | null = null;
-  private latestPhoneTools: PhoneToolDefinition[] = [];
-  private latestPhoneSkills: PhoneSkillSummary[] = [];
-  private phoneLlmModels: PhoneLlmModelInfo[] = [];
-  private handoffAlert: { reason: string; at: number } | null = null;
   private displayFallbackAlert: { reason: string; at: number } | null = null;
 
   constructor(
@@ -276,6 +307,7 @@ export class PcBridgeService extends EventEmitter implements BridgeToolHost, Pho
     this.adb = new AdbManager({ adbPath: config.adbPath });
     this.vault = new AuthVault({ filePath: config.vaultPath });
     this.prefsPath = config.prefsPath ?? join(dirname(this.vault.filePath), "prefs.json");
+    this.mirrorBindingsPath = join(dirname(this.prefsPath), "mirror-bindings.json");
 
     const loadedPrefs = this.loadPrefs();
     this.toolScope = loadedPrefs?.toolScope ?? config.defaultToolScope ?? "phone-only";
@@ -288,42 +320,69 @@ export class PcBridgeService extends EventEmitter implements BridgeToolHost, Pho
       loadedPrefs?.audioMode ?? config.defaultAudioMode,
       "phone-only"
     );
+    this.loadMirrorBindings();
 
-    this.supervisor = new ConnectionSupervisor({
+    this.manager = new MultiDeviceManager({
       adb: this.adb,
       vault: this.vault,
       remoteBridgePort: config.bridgeRemotePort ?? 3089,
     });
+    this.supervisor = this.manager;
 
-    this.supervisor.on("snapshot", () => this.emitState());
-    this.supervisor.on("ready", ({ serial, transport, client }: { serial: string; transport: "usb" | "wireless" | "remote"; client: BridgeClient }) => {
-      void this.onSupervisorReady(serial, transport, client);
-    });
-    this.supervisor.on("disconnected", () => {
-      void this.stopScrcpy();
-    });
-    this.supervisor.on("revoked", () => {
-      this.latestPhoneTools = [];
-      this.latestPhoneSkills = [];
-      this.phoneLlmModels = [];
-      void this.stopScrcpy();
-      this.emit("tools-updated", this.latestPhoneTools);
-      this.emit("skills-updated", this.latestPhoneSkills);
-      this.emit("llm-updated", this.phoneLlmModels);
+    this.manager.on("snapshot", () => this.emitState());
+    this.manager.on(
+      "ready",
+      ({
+        deviceId,
+        serial,
+        transport,
+        client,
+      }: {
+        deviceId: string;
+        serial: string;
+        transport: "usb" | "wireless" | "remote";
+        client: BridgeClient;
+      }) => {
+        void this.onDeviceReady(deviceId, serial, transport, client);
+      }
+    );
+    this.manager.on("disconnected", ({ deviceId }: { deviceId: string }) => {
+      if (this.scrcpyDeviceId === deviceId) {
+        void this.stopScrcpy();
+      }
       this.emitState();
     });
-    this.supervisor.on("tools-changed", () => {
-      void this.syncPhoneCapabilities();
-    });
-    this.supervisor.on("skills-changed", () => {
-      void this.syncPhoneSkills();
-    });
-    this.supervisor.on("handoff", (msg: { reason?: string; at?: number }) => {
-      this.handoffAlert = {
-        reason: typeof msg?.reason === "string" ? msg.reason : "手机端请求人工接管",
-        at: typeof msg?.at === "number" ? msg.at : Date.now(),
-      };
+    this.manager.on("revoked", ({ deviceId }: { deviceId: string }) => {
+      this.deviceTools.delete(deviceId);
+      this.deviceSkills.delete(deviceId);
+      this.deviceDisplays.delete(deviceId);
+      this.deviceActiveDisplayId.delete(deviceId);
+      this.deviceHandoffAlerts.delete(deviceId);
+      if (this.scrcpyDeviceId === deviceId) {
+        void this.stopScrcpy();
+      }
+      this.emit("tools-updated", this.getPhoneTools());
+      this.emit("skills-updated", this.getPhoneSkills());
+      this.emit("device-revoked", { deviceId });
       this.emitState();
+    });
+    this.manager.on("tools-changed", ({ deviceId }: { deviceId: string }) => {
+      const client = this.manager.getClient(deviceId);
+      if (client) void this.syncDeviceTools(deviceId, client);
+    });
+    this.manager.on("skills-changed", ({ deviceId }: { deviceId: string }) => {
+      const client = this.manager.getClient(deviceId);
+      if (client) void this.syncDeviceSkills(deviceId, client);
+    });
+    this.manager.on("handoff", ({ deviceId, reason, at }: { deviceId: string; reason?: string; at?: number }) => {
+      this.deviceHandoffAlerts.set(deviceId, {
+        reason: typeof reason === "string" ? reason : "手机端请求人工接管",
+        at: typeof at === "number" ? at : Date.now(),
+      });
+      this.emitState();
+    });
+    this.manager.on("active-device-changed", ({ deviceId }: { deviceId: string }) => {
+      void this.onActiveDeviceSwitched(deviceId);
     });
   }
 
@@ -358,27 +417,89 @@ export class PcBridgeService extends EventEmitter implements BridgeToolHost, Pho
     }
   }
 
+  private loadMirrorBindings(): void {
+    if (!existsSync(this.mirrorBindingsPath)) return;
+    try {
+      const raw = JSON.parse(readFileSync(this.mirrorBindingsPath, "utf8")) as {
+        bindings?: Record<string, MirrorSessionBinding>;
+      };
+      if (raw?.bindings && typeof raw.bindings === "object") {
+        for (const [k, v] of Object.entries(raw.bindings)) {
+          if (v && typeof v.deviceId === "string" && v.deviceId) {
+            this.mirrorBindings.set(k, {
+              pcSessionId: k,
+              deviceId: v.deviceId,
+              ...(typeof v.phoneSessionId === "string" ? { phoneSessionId: v.phoneSessionId } : {}),
+              updatedAt: typeof v.updatedAt === "number" ? v.updatedAt : Date.now(),
+            });
+          }
+        }
+      }
+    } catch {
+      // Ignore corrupt cache.
+    }
+  }
+
+  private saveMirrorBindings(): void {
+    try {
+      mkdirSync(dirname(this.mirrorBindingsPath), { recursive: true });
+      const bindings: Record<string, MirrorSessionBinding> = {};
+      for (const [k, v] of this.mirrorBindings.entries()) {
+        bindings[k] = v;
+      }
+      const tmp = `${this.mirrorBindingsPath}.${process.pid}.${Date.now()}.tmp`;
+      writeFileSync(tmp, JSON.stringify({ v: 1, bindings }, null, 2) + "\n", "utf8");
+      renameSync(tmp, this.mirrorBindingsPath);
+    } catch {
+      // Best-effort persistence.
+    }
+  }
+
   start(): void {
     if (this.config.autoConnect !== false) {
-      this.supervisor.start();
+      this.manager.start();
     }
   }
 
   async stop(): Promise<void> {
     await this.stopScrcpy();
-    await this.supervisor.stop();
+    await this.manager.stop();
+  }
+
+  getActiveDeviceId(): string | null {
+    return this.manager.getActiveDeviceId();
   }
 
   getSupervisorState(): SupervisorState {
-    return this.supervisor.state;
+    return this.manager.state;
   }
 
-  isAuthorized(): boolean {
-    return this.supervisor.state === "ready" && this.supervisor.client !== null;
+  isAuthorized(deviceSelector?: string): boolean {
+    const id = this.resolveDeviceId(deviceSelector);
+    if (!id) return false;
+    return this.manager.getClient(id) !== null;
   }
 
-  waitUntilReady(timeoutMs = 8000): Promise<BridgeClient> {
-    return this.supervisor.waitUntilReady(timeoutMs);
+  resolveDeviceId(selector?: string): string | null {
+    if (!selector || !selector.trim()) {
+      return this.manager.getActiveDeviceId();
+    }
+    const clean = selector.trim();
+    const list = this.computeConnectedDeviceSummaries();
+    const exactId = list.find((d) => d.deviceId === clean);
+    if (exactId) return exactId.deviceId;
+    const bySlug = list.find((d) => d.deviceSlug.toLowerCase() === clean.toLowerCase());
+    if (bySlug) return bySlug.deviceId;
+    const byName = list.find((d) => d.deviceName.toLowerCase() === clean.toLowerCase());
+    if (byName) return byName.deviceId;
+    const bySerial = list.find((d) => d.serial === clean);
+    if (bySerial) return bySerial.deviceId;
+    return clean;
+  }
+
+  waitUntilReady(timeoutMs = 8000, deviceSelector?: string): Promise<BridgeClient> {
+    const id = this.resolveDeviceId(deviceSelector) ?? undefined;
+    return this.manager.waitUntilReady(id, timeoutMs);
   }
 
   getToolOptions(): { prefix?: string; include?: string[]; exclude?: string[] } {
@@ -389,19 +510,99 @@ export class PcBridgeService extends EventEmitter implements BridgeToolHost, Pho
     };
   }
 
-  getPhoneTools(): PhoneToolDefinition[] {
-    return [...this.latestPhoneTools];
+  getDeviceSlugs(): Map<string, string> {
+    const used = new Set<string>();
+    const map = new Map<string, string>();
+    const slots = this.manager.listSlots().sort((a, b) => a.deviceId.localeCompare(b.deviceId));
+    for (const slot of slots) {
+      map.set(slot.deviceId, slugifyDeviceName(slot.deviceName, slot.deviceId, used));
+    }
+    return map;
   }
 
-  getPhoneSkills(): PhoneSkillSummary[] {
-    return this.latestPhoneSkills.map((s) => ({
+  getConnectedDevices(): ConnectedDeviceSummary[] {
+    return this.computeConnectedDeviceSummaries();
+  }
+
+  private computeConnectedDeviceSummaries(): ConnectedDeviceSummary[] {
+    const snap = this.manager.getSnapshot();
+    const used = new Set<string>();
+    // Sort deterministically by deviceId so slugs stay stable across reconnects
+    const sorted = [...snap.slots].sort((a, b) => a.deviceId.localeCompare(b.deviceId));
+    const slugMap = new Map<string, string>();
+    for (const slot of sorted) {
+      slugMap.set(slot.deviceId, slugifyDeviceName(slot.deviceName, slot.deviceId, used));
+    }
+    return snap.slots.map((slot) => ({
+      deviceId: slot.deviceId,
+      deviceName: slot.deviceName,
+      deviceSlug: slugMap.get(slot.deviceId) || slugifyDeviceName(slot.deviceName, slot.deviceId),
+      state: slot.state,
+      serial: slot.serial,
+      transport: slot.transport,
+      localBridgePort: slot.localBridgePort,
+      health: slot.health,
+      rttMs: slot.rttMs,
+      statusDetail: slot.statusDetail,
+      errorMessage: slot.errorMessage,
+      syncedToolsCount: (this.deviceTools.get(slot.deviceId) ?? []).length,
+      syncedSkillsCount: (this.deviceSkills.get(slot.deviceId) ?? []).length,
+      isActive: slot.deviceId === snap.activeDeviceId,
+      manualDisconnected: slot.manualDisconnected,
+    }));
+  }
+
+  getPhoneTools(deviceId?: string): PhoneToolDefinition[] {
+    const targetId = this.resolveDeviceId(deviceId);
+    if (!targetId) return [];
+    return [...(this.deviceTools.get(targetId) ?? [])];
+  }
+
+  getAllDeviceTools(): DeviceToolBucket[] {
+    const devices = this.computeConnectedDeviceSummaries();
+    const out: DeviceToolBucket[] = [];
+    for (const dev of devices) {
+      if (dev.state !== "ready") continue;
+      out.push({
+        deviceId: dev.deviceId,
+        deviceName: dev.deviceName,
+        deviceSlug: dev.deviceSlug,
+        tools: [...(this.deviceTools.get(dev.deviceId) ?? [])],
+      });
+    }
+    return out;
+  }
+
+  getPhoneSkills(deviceId?: string): PhoneSkillSummary[] {
+    const targetId = this.resolveDeviceId(deviceId);
+    if (!targetId) return [];
+    return (this.deviceSkills.get(targetId) ?? []).map((s) => ({
       ...s,
       ...(s.resourceFiles ? { resourceFiles: [...s.resourceFiles] } : {}),
     }));
   }
 
-  async getPhoneSkillDocument(name: string): Promise<PhoneSkillDocument | null> {
-    const client = this.supervisor.client;
+  getAllDeviceSkills(): DeviceSkillBucket[] {
+    const devices = this.computeConnectedDeviceSummaries();
+    const out: DeviceSkillBucket[] = [];
+    for (const dev of devices) {
+      if (dev.state !== "ready") continue;
+      out.push({
+        deviceId: dev.deviceId,
+        deviceName: dev.deviceName,
+        deviceSlug: dev.deviceSlug,
+        skills: (this.deviceSkills.get(dev.deviceId) ?? []).map((s) => ({
+          ...s,
+          ...(s.resourceFiles ? { resourceFiles: [...s.resourceFiles] } : {}),
+        })),
+      });
+    }
+    return out;
+  }
+
+  async getPhoneSkillDocument(name: string, deviceSelector?: string): Promise<PhoneSkillDocument | null> {
+    const id = this.resolveDeviceId(deviceSelector);
+    const client = id ? this.manager.getClient(id) : null;
     if (!client) return null;
     try {
       return await client.getSkill(name);
@@ -410,13 +611,13 @@ export class PcBridgeService extends EventEmitter implements BridgeToolHost, Pho
     }
   }
 
-  async readPhoneSkillResource(skillName: string, relPath: string): Promise<PhoneSkillResourceDoc> {
-    const client = await this.waitUntilReady(8000);
+  async readPhoneSkillResource(
+    skillName: string,
+    relPath: string,
+    deviceSelector?: string
+  ): Promise<PhoneSkillResourceDoc> {
+    const client = await this.waitUntilReady(8000, deviceSelector);
     return client.readSkillResource(skillName, relPath);
-  }
-
-  getPhoneLlmModels(): PhoneLlmModelInfo[] {
-    return this.phoneLlmModels.map((m) => ({ ...m }));
   }
 
   getToolScope(): ToolScopeMode {
@@ -438,8 +639,9 @@ export class PcBridgeService extends EventEmitter implements BridgeToolHost, Pho
 
   setControlMode(mode: ControlMode): ControlMode {
     this.controlMode = mode;
-    if (mode === "takeover") {
-      this.handoffAlert = null;
+    const activeId = this.manager.getActiveDeviceId();
+    if (mode === "takeover" && activeId) {
+      this.deviceHandoffAlerts.delete(activeId);
     }
     this.scrcpyEngine?.setControlMode(mode);
     this.emitState();
@@ -478,9 +680,22 @@ export class PcBridgeService extends EventEmitter implements BridgeToolHost, Pho
     return this.audioMode;
   }
 
+  async setActiveDevice(deviceSelector: string): Promise<BridgeSnapshotState> {
+    const targetId = this.resolveDeviceId(deviceSelector);
+    if (!targetId) {
+      throw new Error("当前没有已配对的手机设备");
+    }
+    this.manager.setActiveDevice(targetId);
+    await this.onActiveDeviceSwitched(targetId);
+    return this.getState();
+  }
+
   async setActiveDisplay(displayId: number): Promise<void> {
     const target = Number.isInteger(displayId) && displayId >= 0 ? displayId : 0;
-    this.activeDisplayId = target;
+    const activeId = this.manager.getActiveDeviceId();
+    if (activeId) {
+      this.deviceActiveDisplayId.set(activeId, target);
+    }
     this.displayFallbackAlert = null;
     if (this.scrcpyEngine) {
       await this.scrcpyEngine.setDisplayId(target);
@@ -505,96 +720,113 @@ export class PcBridgeService extends EventEmitter implements BridgeToolHost, Pho
   }
 
   async retryScreenStream(): Promise<BridgeSnapshotState> {
-    const serial = this.supervisor.serial;
-    if (!serial) {
+    const activeId = this.manager.getActiveDeviceId();
+    const slot = activeId ? this.manager.getSlot(activeId) : null;
+    if (!activeId || !slot?.serial) {
       return this.triggerReconnect();
     }
-    await this.startScrcpy(serial);
+    await this.startScrcpy(activeId, slot.serial);
     return this.getState();
   }
 
-  async endPhoneRun(options: { sessionId?: string; runId?: string; completion?: string } = {}): Promise<{
+  async endPhoneRun(options: { device?: string; sessionId?: string; runId?: string; completion?: string } = {}): Promise<{
     ok: boolean;
     ended?: boolean;
     reason?: string;
   }> {
-    const client = this.supervisor.client;
+    const targetId = this.resolveDeviceId(options.device);
+    const client = targetId ? this.manager.getClient(targetId) : this.manager.client;
     if (!client) {
       return { ok: true, ended: false, reason: "not_connected" };
     }
     try {
-      return await client.endPhoneRun(options);
+      const res = await client.endPhoneRun({
+        sessionId: options.sessionId,
+        runId: options.runId,
+        completion: options.completion ?? "other",
+      });
+      return { ok: Boolean(res?.ok), ended: true };
     } catch (err) {
-      return { ok: false, ended: false, reason: err instanceof Error ? err.message : String(err) };
+      return {
+        ok: false,
+        ended: false,
+        reason: err instanceof Error ? err.message : String(err),
+      };
     }
   }
 
   async pairUsbDevice(serial?: string, enableWireless = true): Promise<BridgeSnapshotState> {
-    await this.supervisor.pairUsbDevice(serial, { enableWireless });
-    return this.getState();
-  }
-
-  async pairWirelessOneStep(
-    pairAddress: string,
-    pairingCode: string,
-    connectAddress?: string
-  ): Promise<BridgeSnapshotState> {
-    await this.supervisor.pairWirelessOneStep(pairAddress, pairingCode, { connectAddress });
-    return this.getState();
-  }
-
-  async connect(): Promise<BridgeSnapshotState> {
-    await this.supervisor.refreshDiscovery();
-    await this.supervisor.connect();
-    if (this.supervisor.serial) {
-      await this.refreshDisplays();
+    const prevActive = this.manager.getActiveDeviceId();
+    await this.manager.pairUsbDevice(serial, { enableWireless });
+    const nextActive = this.manager.getActiveDeviceId();
+    if (nextActive && nextActive !== prevActive) {
+      await this.onActiveDeviceSwitched(nextActive);
     }
     return this.getState();
   }
 
-  async disconnect(): Promise<BridgeSnapshotState> {
-    await this.endPhoneRun({ completion: "other" }).catch(() => undefined);
-    await this.stopScrcpy();
-    await this.supervisor.disconnect();
+  async pairWirelessOneStep(pairAddress: string, pairingCode: string, connectAddress?: string): Promise<BridgeSnapshotState> {
+    const prevActive = this.manager.getActiveDeviceId();
+    await this.manager.pairWirelessOneStep(pairAddress, pairingCode, { connectAddress });
+    const nextActive = this.manager.getActiveDeviceId();
+    if (nextActive && nextActive !== prevActive) {
+      await this.onActiveDeviceSwitched(nextActive);
+    }
+    return this.getState();
+  }
+
+  async connect(deviceSelector?: string): Promise<BridgeSnapshotState> {
+    const id = deviceSelector ? this.resolveDeviceId(deviceSelector) ?? undefined : undefined;
+    await this.manager.connect(id);
+    return this.getState();
+  }
+
+  async disconnect(deviceSelector?: string): Promise<BridgeSnapshotState> {
+    const id = this.resolveDeviceId(deviceSelector);
+    await this.manager.disconnect(id ?? undefined);
+    if (!id || this.scrcpyDeviceId === id) {
+      await this.stopScrcpy();
+    }
     this.emitState();
     return this.getState();
   }
 
   async triggerReconnect(): Promise<BridgeSnapshotState> {
-    await this.supervisor.refreshDiscovery();
-    await this.supervisor.triggerReconnect();
-    if (this.supervisor.serial) {
-      await this.refreshDisplays();
-    }
+    await this.manager.triggerReconnect();
     return this.getState();
   }
 
-  async unpair(options: { revokeOnPhone?: boolean; bridgeInstanceId?: string } = {}): Promise<BridgeSnapshotState> {
-    await this.supervisor.unpair(options);
-    if (this.supervisor.state === "unpaired") {
-      this.latestPhoneTools = [];
-      this.latestPhoneSkills = [];
-      this.phoneLlmModels = [];
-      this.displays = [];
-      this.activeDisplayId = 0;
-      this.emit("tools-updated", this.latestPhoneTools);
-      this.emit("skills-updated", this.latestPhoneSkills);
-      this.emit("llm-updated", this.phoneLlmModels);
+  async unpair(options: { revokeOnPhone?: boolean; bridgeInstanceId?: string; deviceId?: string } = {}): Promise<BridgeSnapshotState> {
+    const rawTarget = options.deviceId || options.bridgeInstanceId;
+    const targetId = rawTarget ? this.resolveDeviceId(rawTarget) ?? rawTarget : this.manager.getActiveDeviceId() ?? undefined;
+    if (targetId && this.scrcpyDeviceId === targetId) {
+      await this.stopScrcpy();
+    }
+    await this.manager.unpair({
+      revokeOnPhone: options.revokeOnPhone,
+      bridgeInstanceId: targetId,
+    });
+    if (targetId) {
+      this.deviceTools.delete(targetId);
+      this.deviceSkills.delete(targetId);
+      this.deviceDisplays.delete(targetId);
+      this.deviceActiveDisplayId.delete(targetId);
+      this.deviceHandoffAlerts.delete(targetId);
+      this.emit("tools-updated", this.getPhoneTools());
+      this.emit("skills-updated", this.getPhoneSkills());
     }
     this.emitState();
     return this.getState();
   }
 
-  async refreshDisplays(): Promise<DisplayInfo[]> {
-    const serial = this.supervisor.serial;
-    if (!serial) return [];
-    try {
-      this.displays = await this.adb.listDisplays(serial);
-    } catch {
-      this.displays = [];
-    }
+  async refreshDisplays(deviceSelector?: string): Promise<DisplayInfo[]> {
+    const targetId = this.resolveDeviceId(deviceSelector);
+    const slot = targetId ? this.manager.getSlot(targetId) : null;
+    if (!targetId || !slot?.serial) return [];
+    const list = await this.adb.listDisplays(slot.serial);
+    this.deviceDisplays.set(targetId, list);
     this.emitState();
-    return this.displays;
+    return list;
   }
 
   async sendScreenControl(command: ScreenControlCommand): Promise<{ ok: boolean; code?: string; message?: string }> {
@@ -602,23 +834,25 @@ export class PcBridgeService extends EventEmitter implements BridgeToolHost, Pho
       return this.scrcpyEngine.sendHumanControl(command);
     }
     if (this.snapshotFallbackActive) {
-      if (this.controlMode !== "takeover") {
-        return { ok: false, code: "view_only", message: "当前为仅查看模式，请先开启「接管」(Ctrl+Shift+T)" };
-      }
-      const serial = this.supervisor.serial;
+      const slot = this.manager.getSlot();
+      const serial = slot?.serial;
       if (!serial) {
         return { ok: false, code: "not_connected", message: "当前未连接手机设备" };
       }
+      if (this.controlMode !== "takeover") {
+        return { ok: false, code: "CONTROL_MODE_VIEW_ONLY", message: "当前处于「仅查看」模式，点击「接管」即可操作" };
+      }
+      const displayId = slot ? this.deviceActiveDisplayId.get(slot.deviceId) ?? 0 : 0;
       if (command.type === "touch-up") {
-        await this.adb.runInputCommand(serial, "tap", { x: command.x, y: command.y }, this.activeDisplayId);
+        await this.adb.runInputCommand(serial, "tap", { x: command.x, y: command.y }, displayId);
         return { ok: true };
       }
       if (command.type === "key") {
-        await this.adb.runInputCommand(serial, "keyevent", { keyCode: command.keyCode }, this.activeDisplayId);
+        await this.adb.runInputCommand(serial, "keyevent", { keyCode: command.keyCode }, displayId);
         return { ok: true };
       }
       if (command.type === "text") {
-        await this.adb.runInputCommand(serial, "text", { text: command.text }, this.activeDisplayId);
+        await this.adb.runInputCommand(serial, "text", { text: command.text }, displayId);
         return { ok: true };
       }
       return { ok: true };
@@ -629,22 +863,25 @@ export class PcBridgeService extends EventEmitter implements BridgeToolHost, Pho
   /** Agent ADB action: NEVER gated by human `view-only` panel mode. */
   async runAdbAction(
     action: "tap" | "swipe" | "text" | "keyevent" | "launch",
-    params: Record<string, unknown>
+    params: Record<string, unknown>,
+    deviceSelector?: string
   ): Promise<{ ok: boolean; code?: string; message?: string; output?: string }> {
-    const serial = this.supervisor.serial;
-    if (!serial) {
-      return { ok: false, code: "not_connected", message: "当前未连接手机设备" };
+    const targetId = this.resolveDeviceId(deviceSelector);
+    const slot = targetId ? this.manager.getSlot(targetId) : null;
+    if (!targetId || !slot?.serial) {
+      return { ok: false, code: "not_connected", message: "当前未连接指定手机设备" };
     }
-    const output = await this.adb.runInputCommand(serial, action, params, this.activeDisplayId);
+    const displayId = this.deviceActiveDisplayId.get(targetId) ?? 0;
+    const output = await this.adb.runInputCommand(slot.serial, action, params, displayId);
     return { ok: true, output: output.trim() };
   }
 
   async executePhoneTool(
     name: string,
     args: Record<string, unknown>,
-    options: { signal?: AbortSignal; idempotent?: boolean; sessionId?: string; runId?: string } = {}
+    options: { device?: string; signal?: AbortSignal; idempotent?: boolean; sessionId?: string; runId?: string } = {}
   ) {
-    const client = await this.waitUntilReady(8000);
+    const client = await this.waitUntilReady(8000, options.device);
     return client.executeTool(name, args, {
       signal: options.signal,
       idempotent: options.idempotent,
@@ -653,36 +890,74 @@ export class PcBridgeService extends EventEmitter implements BridgeToolHost, Pho
     });
   }
 
-  streamPhoneLlm(req: {
-    provider?: string;
-    model?: string;
-    messages: Array<Record<string, unknown>>;
-    system?: string;
-    tools?: Array<Record<string, unknown>>;
-    reasoningEffort?: string;
-    maxTokens?: number;
-    temperature?: number;
-    signal?: AbortSignal;
-  }): AsyncIterable<PhoneLlmStreamChunk> {
-    const client = this.supervisor.client;
-    if (!client) {
-      throw new Error("未连接到已授权的手机 dsh-Go");
-    }
-    const matched = req.model ? this.phoneLlmModels.find((m) => m.id === req.model) : undefined;
-    return client.streamPhoneLlm({
-      ...req,
-      ...(matched?.provider && matched.provider !== "dsh-go-phone" && !req.provider ? { provider: matched.provider } : {}),
-      ...(matched?.modelId ? { model: matched.modelId } : {}),
-    });
+  getMirrorBinding(pcSessionId: string): MirrorSessionBinding | null {
+    return this.mirrorBindings.get(pcSessionId) ?? null;
   }
 
-  async capturePhoneScreenshot(displayId?: number) {
-    const serial = this.supervisor.serial;
-    if (!serial) {
-      throw new Error("未连接任何 Android 设备");
+  listMirrorBindings(): MirrorSessionBinding[] {
+    return [...this.mirrorBindings.values()].sort((a, b) => b.updatedAt - a.updatedAt);
+  }
+
+  setMirrorBinding(
+    pcSessionId: string,
+    patch: { deviceId: string; phoneSessionId?: string }
+  ): MirrorSessionBinding {
+    const prev = this.mirrorBindings.get(pcSessionId);
+    const next: MirrorSessionBinding = {
+      pcSessionId,
+      deviceId: patch.deviceId,
+      phoneSessionId: patch.phoneSessionId ?? prev?.phoneSessionId,
+      updatedAt: Date.now(),
+    };
+    this.mirrorBindings.set(pcSessionId, next);
+    this.saveMirrorBindings();
+    return next;
+  }
+
+  async *streamPhoneMirrorTurn(
+    deviceSelector: string | undefined,
+    req: {
+      pcSessionId: string;
+      phoneSessionId?: string;
+      content: MirrorContentBlock[];
+      source?: "mirror-preset" | "subagent";
+      title?: string;
+      signal?: AbortSignal;
+      timeoutMs?: number;
     }
-    const targetDisplay = displayId ?? this.activeDisplayId;
-    const imgBuf = await this.adb.captureScreenshotPng(serial, targetDisplay);
+  ): AsyncIterable<MirrorStreamEvent> {
+    const targetId = this.resolveDeviceId(deviceSelector);
+    if (!targetId) {
+      throw new Error("当前没有已连接的手机设备，请先在右侧面板配对并连接 Android 手机");
+    }
+    const client = await this.waitUntilReady(8000, targetId);
+    for await (const ev of client.streamMirrorTurn(req)) {
+      if (ev.type === "session" && typeof ev.phoneSessionId === "string" && req.source !== "subagent") {
+        this.setMirrorBinding(req.pcSessionId, {
+          deviceId: targetId,
+          phoneSessionId: ev.phoneSessionId,
+        });
+      }
+      yield ev;
+    }
+  }
+
+  async abortPhoneMirrorTurn(deviceSelector: string | undefined, phoneSessionId: string): Promise<void> {
+    if (!phoneSessionId) return;
+    const id = this.resolveDeviceId(deviceSelector);
+    const client = id ? this.manager.getClient(id) : null;
+    if (!client) return;
+    await client.abortMirrorTurn(phoneSessionId).catch(() => {});
+  }
+
+  async capturePhoneScreenshot(displayId?: number, deviceSelector?: string) {
+    const targetId = this.resolveDeviceId(deviceSelector);
+    const slot = targetId ? this.manager.getSlot(targetId) : null;
+    if (!targetId || !slot?.serial) {
+      throw new Error("未连接指定的 Android 设备");
+    }
+    const targetDisplay = displayId ?? this.deviceActiveDisplayId.get(targetId) ?? 0;
+    const imgBuf = await this.adb.captureScreenshotPng(slot.serial, targetDisplay);
     const info = detectImageMimeAndSize(imgBuf);
     const b64 = imgBuf.toString("base64");
     return {
@@ -696,10 +971,14 @@ export class PcBridgeService extends EventEmitter implements BridgeToolHost, Pho
   }
 
   getState(): BridgeSnapshotState {
-    const snap = this.supervisor.getSnapshot();
+    const snap = this.manager.getSnapshot();
+    const activeId = snap.activeDeviceId;
+    const connectedDevices = this.computeConnectedDeviceSummaries();
+    const activeToolsRaw = activeId ? this.deviceTools.get(activeId) ?? [] : [];
+    const activeSlot = activeId ? snap.slots.find((s) => s.deviceId === activeId) : undefined;
     const syncedTools =
-      snap.state === "ready" || (snap.state === "connecting" && this.latestPhoneTools.length > 0)
-        ? filterAndProjectPhoneTools(this.latestPhoneTools, this.getToolOptions()).map((x) => x.info)
+      activeSlot && (activeSlot.state === "ready" || (activeSlot.state === "connecting" && activeToolsRaw.length > 0))
+        ? filterAndProjectPhoneTools(activeToolsRaw, this.getToolOptions()).map((x) => x.info)
         : [];
 
     const pairedDevices: PairedDeviceSummary[] = snap.pairedDevices.map((entry) => ({
@@ -720,6 +999,8 @@ export class PcBridgeService extends EventEmitter implements BridgeToolHost, Pho
 
     return sanitizeLosslessJson<BridgeSnapshotState>({
       state: snap.state,
+      activeDeviceId: activeId,
+      connectedDevices,
       errorMessage: snap.errorMessage,
       statusDetail: this.screenError && snap.state === "ready" ? this.screenError : snap.statusDetail,
       activeSerial: snap.activeSerial,
@@ -728,8 +1009,8 @@ export class PcBridgeService extends EventEmitter implements BridgeToolHost, Pho
       localBridgePort: snap.localBridgePort,
       devices: snap.devices,
       health: snap.health,
-      displays: this.displays,
-      activeDisplayId: this.activeDisplayId,
+      displays: activeId ? this.deviceDisplays.get(activeId) ?? [] : [],
+      activeDisplayId: activeId ? this.deviceActiveDisplayId.get(activeId) ?? 0 : 0,
       toolScope: this.toolScope,
       controlMode: this.controlMode,
       qualityPreset: this.qualityPreset,
@@ -739,8 +1020,7 @@ export class PcBridgeService extends EventEmitter implements BridgeToolHost, Pho
       audioError: this.audioError,
       rttMs: snap.lastRttMs,
       syncedTools,
-      phoneLlmModels: this.isAuthorized() ? this.getPhoneLlmModels() : [],
-      handoffAlert: this.handoffAlert,
+      handoffAlert: activeId ? this.deviceHandoffAlerts.get(activeId) ?? null : null,
       displayFallbackAlert: this.displayFallbackAlert,
       scrcpyAvailable,
       scrcpyServerPath: this.scrcpyServerPath,
@@ -753,8 +1033,20 @@ export class PcBridgeService extends EventEmitter implements BridgeToolHost, Pho
 
   getStateSummary(): Record<string, unknown> {
     const s = this.getState();
+    const activeSkills = this.getPhoneSkills();
     return sanitizeLosslessJson({
       state: s.state,
+      activeDeviceId: s.activeDeviceId,
+      connectedDevices: s.connectedDevices.map((d) => ({
+        deviceId: d.deviceId,
+        deviceSlug: d.deviceSlug,
+        deviceName: d.deviceName,
+        state: d.state,
+        transport: d.transport,
+        isActive: d.isActive,
+        syncedToolsCount: d.syncedToolsCount,
+        syncedSkillsCount: d.syncedSkillsCount,
+      })),
       activeSerial: s.activeSerial,
       activeLinkTransport: s.activeLinkTransport,
       activeScreenTransport: s.activeScreenTransport,
@@ -775,59 +1067,73 @@ export class PcBridgeService extends EventEmitter implements BridgeToolHost, Pho
       screenError: s.screenError,
       syncedPhoneToolsCount: s.syncedTools.length,
       syncedPhoneTools: s.syncedTools.map((t) => t.proxyName),
-      syncedPhoneSkillsCount: this.latestPhoneSkills.length,
-      syncedPhoneSkills: this.latestPhoneSkills.map((sk) => sk.name),
-      phoneLlmModelsCount: s.phoneLlmModels.length,
+      syncedPhoneSkillsCount: activeSkills.length,
+      syncedPhoneSkills: activeSkills.map((sk) => sk.name),
     });
   }
 
-  private async onSupervisorReady(serial: string, transport: "usb" | "wireless" | "remote", client: BridgeClient): Promise<void> {
-    await this.syncPhoneCapabilities(client);
-    await this.refreshDisplays();
+  private async onDeviceReady(
+    deviceId: string,
+    serial: string,
+    transport: "usb" | "wireless" | "remote",
+    client: BridgeClient
+  ): Promise<void> {
+    await this.syncDeviceTools(deviceId, client);
+    await this.syncDeviceSkills(deviceId, client);
+    await this.refreshDisplays(deviceId);
 
-    // Default physical main display = 0
-    this.activeDisplayId = 0;
+    if (!this.deviceActiveDisplayId.has(deviceId)) {
+      this.deviceActiveDisplayId.set(deviceId, 0);
+    }
 
-    // Auto-select 60fps over USB if user never customized quality, or respect saved preset
     if (!this.loadPrefs()?.qualityPreset) {
       this.qualityPreset = transport === "usb" ? "high" : "balanced";
     }
 
-    await this.startScrcpy(serial);
+    if (this.manager.getActiveDeviceId() === deviceId) {
+      await this.startScrcpy(deviceId, serial);
+    }
+    this.emit("device-ready", { deviceId, serial, transport });
     this.emitState();
   }
 
-  private async syncPhoneSkills(client = this.supervisor.client): Promise<void> {
-    if (!client) return;
-    try {
-      const { skills } = await client.listSkills();
-      this.latestPhoneSkills = Array.isArray(skills) ? skills : [];
-      this.emit("skills-updated", this.latestPhoneSkills);
-    } catch {
-      // Older phone plugin without /bridge/v1/skills -> gracefully keep empty list.
+  private async onActiveDeviceSwitched(deviceId: string): Promise<void> {
+    const slot = this.manager.getSlot(deviceId);
+    if (!slot || slot.state !== "ready" || !slot.serial) {
+      await this.stopScrcpy();
+      this.emit("tools-updated", this.getPhoneTools());
+      this.emit("skills-updated", this.getPhoneSkills());
+      this.emitState();
+      return;
     }
+    if (this.scrcpyDeviceId !== deviceId || this.scrcpySerial !== slot.serial || !this.scrcpyEngine) {
+      await this.startScrcpy(deviceId, slot.serial);
+    }
+    this.emit("tools-updated", this.getPhoneTools());
+    this.emit("skills-updated", this.getPhoneSkills());
+    this.emitState();
   }
 
-  private async syncPhoneCapabilities(client = this.supervisor.client): Promise<void> {
-    if (!client) return;
+  private async syncDeviceTools(deviceId: string, client: BridgeClient): Promise<void> {
     try {
       const { tools } = await client.listTools();
-      this.latestPhoneTools = Array.isArray(tools) ? tools : [];
-      this.emit("tools-updated", this.latestPhoneTools);
+      this.deviceTools.set(deviceId, Array.isArray(tools) ? tools : []);
+      this.emit("tools-updated", this.getPhoneTools());
+      this.emitState();
     } catch {
       // Keep existing tools on transient error.
     }
+  }
 
-    await this.syncPhoneSkills(client);
-
+  private async syncDeviceSkills(deviceId: string, client: BridgeClient): Promise<void> {
     try {
-      const models = await client.listPhoneLlmModels();
-      this.phoneLlmModels = models.length > 0 ? models : [DEFAULT_PHONE_LLM_MODEL];
+      const { skills } = await client.listSkills();
+      this.deviceSkills.set(deviceId, Array.isArray(skills) ? skills : []);
+      this.emit("skills-updated", this.getPhoneSkills());
+      this.emitState();
     } catch {
-      this.phoneLlmModels = [DEFAULT_PHONE_LLM_MODEL];
+      // Older phone plugin without /bridge/v1/skills -> keep empty.
     }
-    this.emit("llm-updated", this.phoneLlmModels);
-    this.emitState();
   }
 
   private async ensureScrcpyServerJar(): Promise<boolean> {
@@ -896,28 +1202,31 @@ export class PcBridgeService extends EventEmitter implements BridgeToolHost, Pho
     }
   }
 
-  private startSnapshotFallback(serial: string, reason: string): void {
+  private startSnapshotFallback(deviceId: string, serial: string, reason: string): void {
     this.stopSnapshotFallback();
     this.snapshotFallbackActive = true;
+    this.scrcpyDeviceId = deviceId;
+    this.scrcpySerial = serial;
     this.screenError = reason;
     const seq = ++this.snapshotFallbackSeq;
 
     const tick = async () => {
       if (!this.snapshotFallbackActive || seq !== this.snapshotFallbackSeq) return;
-      if (this.supervisor.serial !== serial) {
+      if (this.manager.getActiveDeviceId() !== deviceId) {
         this.stopSnapshotFallback();
         return;
       }
+      const displayId = this.deviceActiveDisplayId.get(deviceId) ?? 0;
       try {
-        const imgBuf = await this.adb.captureScreenshotPng(serial, this.activeDisplayId);
+        const imgBuf = await this.adb.captureScreenshotPng(serial, displayId);
         if (!this.snapshotFallbackActive || seq !== this.snapshotFallbackSeq) return;
         const info = detectImageMimeAndSize(imgBuf);
         const pkt: Extract<VideoFramePacket, { kind: "snapshot" }> = {
           kind: "snapshot",
-          mimeType: (info.mimeType === "image/jpeg" || info.mimeType === "image/webp" ? info.mimeType : "image/png"),
+          mimeType: info.mimeType === "image/jpeg" || info.mimeType === "image/webp" ? info.mimeType : "image/png",
           width: info.width,
           height: info.height,
-          displayId: this.activeDisplayId,
+          displayId,
           data: new Uint8Array(imgBuf.buffer, imgBuf.byteOffset, imgBuf.byteLength),
         };
         this.lastSnapshotFrame = pkt;
@@ -940,25 +1249,28 @@ export class PcBridgeService extends EventEmitter implements BridgeToolHost, Pho
     void tick();
   }
 
-  private async startScrcpy(serial: string): Promise<void> {
+  private async startScrcpy(deviceId: string, serial: string): Promise<void> {
     await this.stopScrcpy();
     this.screenStarted = false;
     this.screenError = null;
+    this.scrcpyDeviceId = deviceId;
+    this.scrcpySerial = serial;
 
     const jarReady = await this.ensureScrcpyServerJar();
     if (!jarReady) {
       const reason =
         this.scrcpyAvailableReason ||
         `缺少 scrcpy-server.jar（预期路径：${this.scrcpyServerPath}），已降级为 ADB 静帧模式`;
-      this.startSnapshotFallback(serial, reason);
+      this.startSnapshotFallback(deviceId, serial, reason);
       return;
     }
 
+    const activeDisplay = this.deviceActiveDisplayId.get(deviceId) ?? 0;
     const engine = new ScrcpyEngine({
       adbManager: this.adb,
       serial,
       scrcpyServerPath: this.scrcpyServerPath,
-      displayId: this.activeDisplayId,
+      displayId: activeDisplay,
       initialControlMode: this.controlMode,
       initialQuality: this.qualityPreset,
       initialAudioMode: this.audioMode,
@@ -966,6 +1278,7 @@ export class PcBridgeService extends EventEmitter implements BridgeToolHost, Pho
     this.scrcpyEngine = engine;
 
     engine.on("frame", (pkt: VideoFramePacket) => {
+      if (this.scrcpyEngine !== engine) return;
       if (pkt.kind === "scrcpy-config" || pkt.kind === "scrcpy-frame") {
         this.clearFirstFrameTimer();
         if (this.snapshotFallbackActive) {
@@ -980,7 +1293,7 @@ export class PcBridgeService extends EventEmitter implements BridgeToolHost, Pho
       this.emit("frame", pkt);
     });
     engine.on("display-change", (id: number) => {
-      this.activeDisplayId = id;
+      this.deviceActiveDisplayId.set(deviceId, id);
       this.emitState();
     });
     engine.on("display-fallback", (evt: { reason: string }) => {
@@ -1009,8 +1322,8 @@ export class PcBridgeService extends EventEmitter implements BridgeToolHost, Pho
       if (this.scrcpyEngine === engine && !this.screenStarted) {
         const reason = "硬件投屏启动超时（8 秒内未收到 H.264 视频帧），已切换为显式 ADB 静帧模式，可随时点击「重试硬件投屏」";
         void this.stopScrcpy().then(() => {
-          if (this.supervisor.serial === serial) {
-            this.startSnapshotFallback(serial, reason);
+          if (this.manager.getActiveDeviceId() === deviceId) {
+            this.startSnapshotFallback(deviceId, serial, reason);
           }
         });
       }
@@ -1028,7 +1341,7 @@ export class PcBridgeService extends EventEmitter implements BridgeToolHost, Pho
       }
       engine.removeAllListeners();
       await engine.stop().catch(() => undefined);
-      this.startSnapshotFallback(serial, `硬件投屏启动失败：${msg}（已切换为显式 ADB 静帧模式）`);
+      this.startSnapshotFallback(deviceId, serial, `硬件投屏启动失败：${msg}（已切换为显式 ADB 静帧模式）`);
     }
   }
 
@@ -1036,6 +1349,8 @@ export class PcBridgeService extends EventEmitter implements BridgeToolHost, Pho
     this.clearFirstFrameTimer();
     this.stopSnapshotFallback();
     this.screenStarted = false;
+    this.scrcpyDeviceId = null;
+    this.scrcpySerial = null;
     this.audioState = "off";
     this.audioError = null;
     const cur = this.scrcpyEngine;

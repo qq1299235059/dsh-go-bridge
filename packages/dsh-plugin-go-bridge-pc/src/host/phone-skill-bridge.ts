@@ -43,10 +43,11 @@ export interface DshSkillsServiceLike {
 }
 
 export interface PhoneSkillsHostLike {
-  isAuthorized(): boolean;
-  getPhoneSkills(): PhoneSkillSummary[];
-  getPhoneSkillDocument(name: string): Promise<PhoneSkillDocument | null>;
-  readPhoneSkillResource(skillName: string, relPath: string): Promise<PhoneSkillResourceDoc>;
+  isAuthorized(deviceSelector?: string): boolean;
+  getPhoneSkills(deviceId?: string): PhoneSkillSummary[];
+  getAllDeviceSkills?: () => Array<{ deviceId: string; deviceName: string; deviceSlug: string; skills: PhoneSkillSummary[] }>;
+  getPhoneSkillDocument(name: string, deviceSelector?: string): Promise<PhoneSkillDocument | null>;
+  readPhoneSkillResource(skillName: string, relPath: string, deviceSelector?: string): Promise<PhoneSkillResourceDoc>;
   on(event: string, listener: (...args: unknown[]) => void): unknown;
   off(event: string, listener: (...args: unknown[]) => void): unknown;
 }
@@ -166,39 +167,57 @@ export function mountScopedPhoneSkills(
               return candidates;
             }
 
+            const buckets =
+              typeof host.getAllDeviceSkills === "function"
+                ? host.getAllDeviceSkills()
+                : [{ deviceId: "", deviceName: "手机 dsh-Go", deviceSlug: "phone", skills: host.getPhoneSkills() }];
+
+            const multiDevice = buckets.length > 1;
             const seen = new Set<string>([BUILTIN_DSH_GO_GUIDE_SKILL.name]);
-            for (const s of host.getPhoneSkills()) {
-              if (!s || typeof s.name !== "string" || !SKILL_NAME_RE.test(s.name)) continue;
-              if (seen.has(s.name)) continue;
-              if (typeof s.description !== "string" || !s.description.trim()) continue;
-              seen.add(s.name);
 
-              const inv =
-                s.invocation && typeof s.invocation === "object"
-                  ? {
-                      modelInvocable: Boolean(s.invocation.modelInvocable),
-                      userInvocable: Boolean(s.invocation.userInvocable),
-                    }
-                  : { modelInvocable: true, userInvocable: true };
-              if (!inv.modelInvocable && !inv.userInvocable) continue;
+            for (const bucket of buckets) {
+              for (const s of bucket.skills) {
+                if (!s || typeof s.name !== "string" || !SKILL_NAME_RE.test(s.name)) continue;
+                if (typeof s.description !== "string" || !s.description.trim()) continue;
 
-              const hasDocs = Array.isArray(s.resourceFiles) && s.resourceFiles.length > 0;
-              candidates.push({
-                name: s.name,
-                description: `[手机 dsh-Go] ${s.description}`,
-                ...(typeof s.whenToUse === "string" && s.whenToUse ? { whenToUse: s.whenToUse } : {}),
-                invocation: inv,
-                source: "dsh-go-phone",
-                provider: PHONE_SKILL_PROVIDER_NAME,
-                rank: 590,
-                locator: `phone:${s.name}`,
-                resourceBase: {
-                  kind: "opaque",
-                  description: hasDocs
-                    ? `手机端 dsh-Go 技能（含 ${s.resourceFiles!.length} 份附带文档），请使用 dshgo_read_phone_skill_doc({ skillName: "${s.name}", path }) 读取。`
-                    : `手机端 dsh-Go 同步技能（${s.name}）。`,
-                },
-              });
+                const inv =
+                  s.invocation && typeof s.invocation === "object"
+                    ? {
+                        modelInvocable: Boolean(s.invocation.modelInvocable),
+                        userInvocable: Boolean(s.invocation.userInvocable),
+                      }
+                    : { modelInvocable: true, userInvocable: true };
+                if (!inv.modelInvocable && !inv.userInvocable) continue;
+
+                let exportedName = s.name;
+                if (seen.has(exportedName) && multiDevice && bucket.deviceSlug) {
+                  const slugPart = bucket.deviceSlug.replace(/_/g, "-").replace(/[^a-z0-9-]/g, "");
+                  const prefixed = `${slugPart}-${s.name}`;
+                  if (SKILL_NAME_RE.test(prefixed)) exportedName = prefixed;
+                }
+                if (seen.has(exportedName)) continue;
+                seen.add(exportedName);
+
+                const hasDocs = Array.isArray(s.resourceFiles) && s.resourceFiles.length > 0;
+                const devTag = multiDevice ? `手机 ${bucket.deviceName}` : "手机 dsh-Go";
+                const devHint = multiDevice && bucket.deviceSlug ? `, device: "${bucket.deviceSlug}"` : "";
+                candidates.push({
+                  name: exportedName,
+                  description: `[${devTag}] ${s.description}`,
+                  ...(typeof s.whenToUse === "string" && s.whenToUse ? { whenToUse: s.whenToUse } : {}),
+                  invocation: inv,
+                  source: "dsh-go-phone",
+                  provider: PHONE_SKILL_PROVIDER_NAME,
+                  rank: 590,
+                  locator: bucket.deviceId ? `phone:${bucket.deviceId}:${s.name}` : `phone::${s.name}`,
+                  resourceBase: {
+                    kind: "opaque",
+                    description: hasDocs
+                      ? `${devTag} 技能（含 ${s.resourceFiles!.length} 份附带文档），请使用 dshgo_read_phone_skill_doc({ skillName: "${s.name}", path${devHint} }) 读取。`
+                      : `${devTag} 同步技能（${s.name}）。`,
+                  },
+                });
+              }
             }
             return candidates;
           },
@@ -208,8 +227,11 @@ export function mountScopedPhoneSkills(
               return BUILTIN_DSH_GO_GUIDE_SKILL;
             }
             if (!candidate.locator.startsWith("phone:")) return undefined;
-            const phoneName = candidate.locator.slice("phone:".length);
-            const doc = await host.getPhoneSkillDocument(phoneName);
+            const rest = candidate.locator.slice("phone:".length);
+            const sep = rest.indexOf(":");
+            const deviceId = sep >= 0 ? rest.slice(0, sep) : "";
+            const phoneName = sep >= 0 ? rest.slice(sep + 1) : rest;
+            const doc = await host.getPhoneSkillDocument(phoneName, deviceId || undefined);
             if (!doc || typeof doc.content !== "string") return undefined;
 
             const hasDocs = Array.isArray(doc.resourceFiles) && doc.resourceFiles.length > 0;

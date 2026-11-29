@@ -1,15 +1,17 @@
 import type { PhoneSkillDocument, PhoneSkillResourceDoc, PhoneSkillSummary, PhoneToolDefinition, ToolScopeMode } from "@dsh-go-bridge/core";
 import { mountScopedPhoneSkills } from "./phone-skill-bridge.js";
-import { ReliableToolBus, type BridgeToolHost } from "./reliable-tool-bus.js";
+import { ReliableToolBus, type BridgeToolHost, type DeviceToolBucketLike } from "./reliable-tool-bus.js";
 
 export const name = "dsh-go-preset-tools";
 
 export interface PresetBridgeControllerLike extends BridgeToolHost {
-  isAuthorized(): boolean;
-  getPhoneTools(): PhoneToolDefinition[];
-  getPhoneSkills?: () => PhoneSkillSummary[];
-  getPhoneSkillDocument?: (name: string) => Promise<PhoneSkillDocument | null>;
-  readPhoneSkillResource?: (skillName: string, relPath: string) => Promise<PhoneSkillResourceDoc>;
+  isAuthorized(deviceSelector?: string): boolean;
+  getPhoneTools(deviceId?: string): PhoneToolDefinition[];
+  getAllDeviceTools?: () => DeviceToolBucketLike[];
+  getPhoneSkills?: (deviceId?: string) => PhoneSkillSummary[];
+  getAllDeviceSkills?: () => Array<{ deviceId: string; deviceName: string; deviceSlug: string; skills: PhoneSkillSummary[] }>;
+  getPhoneSkillDocument?: (name: string, deviceSelector?: string) => Promise<PhoneSkillDocument | null>;
+  readPhoneSkillResource?: (skillName: string, relPath: string, deviceSelector?: string) => Promise<PhoneSkillResourceDoc>;
   getToolOptions?: () => { prefix?: string; include?: string[]; exclude?: string[] };
   on(event: string, listener: (...args: unknown[]) => void): unknown;
   off(event: string, listener: (...args: unknown[]) => void): unknown;
@@ -70,12 +72,15 @@ export function mountPresetToolsForController(
   const toolOpts = controller.getToolOptions?.() ?? { prefix: "dshgo__" };
   const toolBus = new ReliableToolBus(ctx, controller, toolOpts);
   const scopedSkills = mountScopedPhoneSkills(ctx, {
-    isAuthorized: () => controller.isAuthorized(),
-    getPhoneSkills: () => controller.getPhoneSkills?.() ?? [],
-    getPhoneSkillDocument: (skillName) => controller.getPhoneSkillDocument?.(skillName) ?? Promise.resolve(null),
-    readPhoneSkillResource: (skillName, relPath) => {
+    isAuthorized: (dev) => controller.isAuthorized(dev),
+    getPhoneSkills: (dev) => controller.getPhoneSkills?.(dev) ?? [],
+    ...(typeof controller.getAllDeviceSkills === "function"
+      ? { getAllDeviceSkills: () => controller.getAllDeviceSkills!() }
+      : {}),
+    getPhoneSkillDocument: (skillName, dev) => controller.getPhoneSkillDocument?.(skillName, dev) ?? Promise.resolve(null),
+    readPhoneSkillResource: (skillName, relPath, dev) => {
       if (typeof controller.readPhoneSkillResource === "function") {
-        return controller.readPhoneSkillResource(skillName, relPath);
+        return controller.readPhoneSkillResource(skillName, relPath, dev);
       }
       return Promise.reject(new Error("readPhoneSkillResource is unavailable"));
     },
@@ -119,14 +124,19 @@ export function mountPresetToolsForController(
   const syncPhoneTools = () => {
     if (disposed) return;
     const supState = controller.getSupervisorState();
-    const tools = supState === "ready" ? controller.getPhoneTools() : [];
-    const skillsCount = supState === "ready" ? (controller.getPhoneSkills?.().length ?? 0) : 0;
+    const buckets =
+      typeof controller.getAllDeviceTools === "function"
+        ? controller.getAllDeviceTools()
+        : [{ deviceId: "__active__", deviceName: "手机", deviceSlug: "phone", tools: supState === "ready" ? controller.getPhoneTools() : [] }];
+    const hasAnyReady = buckets.some((b) => b.tools.length > 0) || supState === "ready";
+    const totalTools = buckets.reduce((acc, b) => acc + b.tools.length, 0);
+    const skillsCount = controller.getPhoneSkills?.().length ?? 0;
     const summary = controller.getStateSummary();
     const deviceName = typeof summary?.deviceName === "string" ? summary.deviceName : "";
-    const promptKey = `${supState}:${controller.getToolScope()}:${controller.getControlMode()}:${tools.length}:${skillsCount}:${deviceName}`;
+    const promptKey = `${supState}:${buckets.map((b) => b.deviceId).join(",")}:${controller.getToolScope()}:${controller.getControlMode()}:${totalTools}:${skillsCount}:${deviceName}`;
 
-    // Explicit unpair or revocation -> uninstall dynamic tools
-    if (supState === "unpaired" || supState === "revoked") {
+    // Explicit unpair or revocation with zero remaining devices -> uninstall dynamic tools
+    if (!hasAnyReady && (supState === "unpaired" || supState === "revoked")) {
       if (lastToolSig !== "CLEARED") {
         lastToolSig = "CLEARED";
         toolBus.clearDynamicTools();
@@ -139,8 +149,8 @@ export function mountPresetToolsForController(
       return;
     }
 
-    // Transient reconnect (`connecting`) or manual pause (`disconnected`) -> retain mounted tool handles!
-    if (supState === "connecting" || supState === "disconnected") {
+    // Transient reconnect (`connecting`) or manual pause (`disconnected`) when zero other devices -> retain mounted tool handles!
+    if (!hasAnyReady && (supState === "connecting" || supState === "disconnected")) {
       if (promptKey !== lastPromptKey) {
         lastPromptKey = promptKey;
         toolBus.refreshSystemPrompt();
@@ -148,12 +158,12 @@ export function mountPresetToolsForController(
       return;
     }
 
-    // `ready` -> sync when tool catalog changes
-    const sig = `READY:${tools.map((t) => `${t.name}:${t.description}`).join("|")}`;
+    // `ready` -> sync when per-device tool catalogs change
+    const sig = `READY:${buckets.map((b) => `${b.deviceId}[${b.deviceSlug}]:${b.tools.map((t) => `${t.name}:${t.description}`).join(",")}`).join("|")}`;
     if (sig !== lastToolSig) {
       lastToolSig = sig;
       lastPromptKey = promptKey;
-      toolBus.syncPhoneTools(tools);
+      toolBus.syncPhoneTools(buckets);
       emitToolsChange();
     } else if (promptKey !== lastPromptKey) {
       lastPromptKey = promptKey;

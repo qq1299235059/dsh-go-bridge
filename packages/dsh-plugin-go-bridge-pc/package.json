@@ -21,6 +21,7 @@
     ".": "./lib/index.js",
     "./client": "./lib/client.js",
     "./preset-tools": "./lib/preset-tools.js",
+    "./preset-mirror": "./lib/preset-mirror.js",
     "./cordis.patch.yml": "./cordis.patch.yml",
     "./package.json": "./package.json"
   },
@@ -31,7 +32,7 @@
     "README.md"
   ],
   "scripts": {
-    "build:host": "esbuild src/host/index.ts --bundle --format=esm --platform=node --target=node22 --external:@yume-chan/* --external:ws --outfile=lib/index.js && esbuild src/host/preset-tools.ts --bundle --format=esm --platform=node --target=node22 --external:@yume-chan/* --external:ws --outfile=lib/preset-tools.js",
+    "build:host": "esbuild src/host/index.ts --bundle --format=esm --platform=node --target=node22 --external:@yume-chan/* --external:ws --outfile=lib/index.js && esbuild src/host/preset-tools.ts --bundle --format=esm --platform=node --target=node22 --external:@yume-chan/* --external:ws --outfile=lib/preset-tools.js && esbuild src/host/preset-mirror.ts --bundle --format=esm --platform=node --target=node22 --external:@yume-chan/* --external:ws --outfile=lib/preset-mirror.js",
     "build:client": "esbuild src/web/client-entry.tsx --bundle --minify --format=iife --global-name=__DshGoBridgeClientBundle --platform=browser --target=es2022 --external:react --external:react/jsx-runtime --outfile=lib/client.raw.js && node scripts/wrap-dsh-client.mjs",
     "build": "pnpm run build:host && pnpm run build:client",
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.web.json --noEmit",

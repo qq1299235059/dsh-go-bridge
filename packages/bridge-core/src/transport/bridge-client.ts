@@ -6,9 +6,9 @@ import type {
   AuthorizedClientSummary,
   BridgeStructuredError,
   DshSessionGrant,
+  MirrorContentBlock,
+  MirrorStreamEvent,
   PhoneHealth,
-  PhoneLlmModelInfo,
-  PhoneLlmStreamChunk,
   PhoneSkillDocument,
   PhoneSkillResourceDoc,
   PhoneSkillSummary,
@@ -257,29 +257,32 @@ export class BridgeClient extends EventEmitter {
     });
   }
 
-  async listPhoneLlmModels(timeoutMs = 8000): Promise<PhoneLlmModelInfo[]> {
-    const res = await this.requestJson<PhoneLlmModelInfo[] | { models?: PhoneLlmModelInfo[] }>(
+  async listMirrorSessions(): Promise<Array<{ pcSessionId: string; phoneSessionId: string; updatedAt: number }>> {
+    const res = await this.requestJson<{ sessions?: Array<{ pcSessionId: string; phoneSessionId: string; updatedAt: number }> }>(
       "GET",
-      "/bridge/v1/llm/models",
-      { auth: true, timeoutMs }
+      "/bridge/v1/mirror/sessions",
+      { auth: true, timeoutMs: 8000 }
     );
-    if (Array.isArray(res)) return res;
-    if (res && Array.isArray(res.models)) return res.models;
-    return [];
+    return Array.isArray(res?.sessions) ? res.sessions : [];
   }
 
-  async *streamPhoneLlm(req: {
-    provider?: string;
-    model?: string;
-    messages: Array<Record<string, unknown>>;
-    system?: string;
-    tools?: Array<Record<string, unknown>>;
-    reasoningEffort?: string;
-    maxTokens?: number;
-    temperature?: number;
+  async abortMirrorTurn(phoneSessionId: string): Promise<{ ok: boolean; aborted?: boolean }> {
+    return this.requestJson<{ ok: boolean; aborted?: boolean }>("POST", "/bridge/v1/mirror/abort", {
+      body: { phoneSessionId },
+      auth: true,
+      timeoutMs: 5000,
+    });
+  }
+
+  async *streamMirrorTurn(req: {
+    pcSessionId: string;
+    phoneSessionId?: string;
+    content: MirrorContentBlock[];
+    source?: "mirror-preset" | "subagent";
+    title?: string;
     signal?: AbortSignal;
     timeoutMs?: number;
-  }): AsyncGenerator<PhoneLlmStreamChunk> {
+  }): AsyncGenerator<MirrorStreamEvent> {
     if (!this.clientToken) {
       throw new BridgeHttpError(401, "missing_token", "未配对：缺少持久化授权令牌", false);
     }
@@ -288,17 +291,14 @@ export class BridgeClient extends EventEmitter {
     }
 
     const bodyObj: Record<string, unknown> = {
-      messages: req.messages,
-      ...(req.provider !== undefined ? { provider: req.provider } : {}),
-      ...(req.model !== undefined ? { model: req.model } : {}),
-      ...(req.system !== undefined ? { system: req.system } : {}),
-      ...(req.tools !== undefined ? { tools: req.tools } : {}),
-      ...(req.reasoningEffort !== undefined ? { reasoningEffort: req.reasoningEffort } : {}),
-      ...(req.maxTokens !== undefined ? { maxTokens: req.maxTokens } : {}),
-      ...(req.temperature !== undefined ? { temperature: req.temperature } : {}),
+      pcSessionId: req.pcSessionId,
+      content: req.content,
+      ...(req.phoneSessionId !== undefined ? { phoneSessionId: req.phoneSessionId } : {}),
+      ...(req.source !== undefined ? { source: req.source } : {}),
+      ...(req.title !== undefined ? { title: req.title } : {}),
     };
     const payload = Buffer.from(JSON.stringify(bodyObj), "utf8");
-    const timeoutMs = req.timeoutMs ?? 120_000;
+    const timeoutMs = req.timeoutMs ?? 600_000;
 
     let httpReq: http.ClientRequest | null = null;
     const onAbort = () => {
@@ -313,7 +313,7 @@ export class BridgeClient extends EventEmitter {
             host: this.host,
             port: this._port,
             method: "POST",
-            path: "/bridge/v1/llm/stream",
+            path: "/bridge/v1/mirror/turn",
             headers: {
               Host: `${this.host}:${this._port}`,
               Accept: "application/x-ndjson, application/json",
@@ -325,7 +325,7 @@ export class BridgeClient extends EventEmitter {
           (incoming) => resolve(incoming)
         );
         httpReq.setTimeout(timeoutMs, () => {
-          httpReq?.destroy(new BridgeHttpError(0, "ETIMEDOUT", "Request POST /bridge/v1/llm/stream timed out", true));
+          httpReq?.destroy(new BridgeHttpError(0, "ETIMEDOUT", "Request POST /bridge/v1/mirror/turn timed out", true));
         });
         httpReq.on("error", (err) => {
           if (err instanceof BridgeHttpError) reject(err);
@@ -363,12 +363,12 @@ export class BridgeClient extends EventEmitter {
       const decoder = new StringDecoder("utf8");
       let lineBuf = "";
 
-      const parseLine = (rawLine: string): PhoneLlmStreamChunk | null => {
+      const parseLine = (rawLine: string): MirrorStreamEvent | null => {
         const trimmed = rawLine.trim();
         if (!trimmed) return null;
         const clean = trimmed.startsWith("data:") ? trimmed.slice(5).trim() : trimmed;
         if (!clean || clean === "[DONE]") return null;
-        return JSON.parse(clean) as PhoneLlmStreamChunk;
+        return JSON.parse(clean) as MirrorStreamEvent;
       };
 
       for await (const chunk of res) {

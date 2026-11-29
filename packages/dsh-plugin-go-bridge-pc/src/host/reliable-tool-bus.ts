@@ -80,19 +80,28 @@ export function sanitizeLosslessJson<T = unknown>(value: T): T {
   return null as T;
 }
 
+export interface DeviceToolBucketLike {
+  deviceId: string;
+  deviceName: string;
+  deviceSlug: string;
+  tools: PhoneToolDefinition[];
+}
+
 export interface BridgeToolHost {
   getStateSummary(): Record<string, unknown>;
   getSupervisorState(): SupervisorState;
   getToolScope(): ToolScopeMode;
   getControlMode(): ControlMode;
-  getPhoneTools?: () => PhoneToolDefinition[];
-  getPhoneSkills?: () => PhoneSkillSummary[];
-  readPhoneSkillResource?: (skillName: string, relPath: string) => Promise<PhoneSkillResourceDoc>;
-  waitUntilReady(timeoutMs?: number): Promise<unknown>;
+  getPhoneTools?: (deviceId?: string) => PhoneToolDefinition[];
+  getAllDeviceTools?: () => DeviceToolBucketLike[];
+  getPhoneSkills?: (deviceId?: string) => PhoneSkillSummary[];
+  getAllDeviceSkills?: () => Array<{ deviceId: string; deviceName: string; deviceSlug: string; skills: PhoneSkillSummary[] }>;
+  readPhoneSkillResource?: (skillName: string, relPath: string, deviceSelector?: string) => Promise<PhoneSkillResourceDoc>;
+  waitUntilReady(timeoutMs?: number, deviceSelector?: string): Promise<unknown>;
   executePhoneTool(
     name: string,
     args: Record<string, unknown>,
-    options?: { signal?: AbortSignal; idempotent?: boolean; sessionId?: string; runId?: string }
+    options?: { device?: string; signal?: AbortSignal; idempotent?: boolean; sessionId?: string; runId?: string }
   ): Promise<{
     ok: boolean;
     value?: unknown;
@@ -100,11 +109,12 @@ export interface BridgeToolHost {
     error?: BridgeStructuredError | { code: string; message: string };
   }>;
   endPhoneRun?: (options?: {
+    device?: string;
     sessionId?: string;
     runId?: string;
     completion?: string;
   }) => Promise<{ ok: boolean; ended?: boolean; reason?: string }>;
-  capturePhoneScreenshot(displayId?: number): Promise<{
+  capturePhoneScreenshot(displayId?: number, deviceSelector?: string): Promise<{
     base64Png: string;
     base64Data?: string;
     mimeType?: string;
@@ -114,7 +124,8 @@ export interface BridgeToolHost {
   }>;
   runAdbAction(
     action: "tap" | "swipe" | "text" | "keyevent" | "launch",
-    params: Record<string, unknown>
+    params: Record<string, unknown>,
+    deviceSelector?: string
   ): Promise<{
     ok: boolean;
     code?: string;
@@ -129,6 +140,9 @@ export interface SyncedProxyToolInfo {
   source: string;
   description: string;
   readOnly: boolean;
+  deviceId?: string;
+  deviceName?: string;
+  deviceSlug?: string;
 }
 
 const READ_ONLY_TOOL_RE = /(screen|screenshot|ui|tree|list|get|status|info|read|query|inspect)/i;
@@ -351,6 +365,7 @@ export class ReliableToolBus {
   private phoneInFlight = 0;
   private phoneControlActive = false;
   private activePhoneRun: { sessionId: string; runId: string } | null = null;
+  private readonly touchedDevices = new Set<string>();
   private phoneRunIdleTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor(
@@ -398,17 +413,34 @@ export class ReliableToolBus {
   async endActivePhoneControl(completion = "other"): Promise<{ ok: boolean; ended: boolean; reason?: string }> {
     this.clearPhoneRunIdleTimer();
     const target = this.activePhoneRun;
+    const devices = [...this.touchedDevices];
     this.phoneControlActive = false;
     this.activePhoneRun = null;
+    this.touchedDevices.clear();
     if (!this.host.endPhoneRun) {
       return { ok: true, ended: false, reason: "unsupported" };
     }
     try {
-      const res = await this.host.endPhoneRun({
-        ...(target ? { sessionId: target.sessionId, runId: target.runId } : {}),
-        completion,
-      });
-      return { ok: Boolean(res?.ok), ended: Boolean(res?.ended), ...(res?.reason ? { reason: res.reason } : {}) };
+      if (devices.length === 0) {
+        const res = await this.host.endPhoneRun({
+          ...(target ? { sessionId: target.sessionId, runId: target.runId } : {}),
+          completion,
+        });
+        return { ok: Boolean(res?.ok), ended: Boolean(res?.ended), ...(res?.reason ? { reason: res.reason } : {}) };
+      }
+      const results = await Promise.all(
+        devices.map((devId) =>
+          this.host.endPhoneRun!({
+            device: devId,
+            ...(target ? { sessionId: target.sessionId, runId: target.runId } : {}),
+            completion,
+          })
+        )
+      );
+      return {
+        ok: results.every((r) => Boolean(r?.ok)),
+        ended: results.some((r) => Boolean(r?.ended)),
+      };
     } catch (err) {
       return { ok: false, ended: false, reason: err instanceof Error ? err.message : String(err) };
     }
@@ -567,164 +599,194 @@ export class ReliableToolBus {
   }
 
   /**
-   * Sync dynamic proxy registrations for all phone dsh-Go tools.
-   * Only called on initial ready or `tools_changed` — NEVER torn down on transient disconnects!
+   * Sync dynamic proxy registrations for all connected phones.
+   * - Single connected phone: uses `<prefix><toolName>` (e.g. `dshgo__mcp__phone__tap`) bound to that deviceId.
+   * - Multi-phone: isolates each device strictly under `<prefix><deviceSlug>__<toolName>` bound to its exact deviceId.
    */
-  syncPhoneTools(tools: PhoneToolDefinition[]): SyncedProxyToolInfo[] {
+  syncPhoneTools(toolsOrBuckets: PhoneToolDefinition[] | DeviceToolBucketLike[]): SyncedProxyToolInfo[] {
     this.clearDynamicTools();
     if (!this.toolsService) {
       this.refreshSystemPrompt();
       return [];
     }
 
-    const projected = filterAndProjectPhoneTools(tools, {
-      prefix: this.prefix,
-      include: this.include ?? undefined,
-      exclude: [...this.exclude],
-    });
+    const buckets: DeviceToolBucketLike[] = Array.isArray(toolsOrBuckets) && toolsOrBuckets.length > 0 && "tools" in toolsOrBuckets[0]
+      ? (toolsOrBuckets as DeviceToolBucketLike[])
+      : [
+          {
+            deviceId: "__active__",
+            deviceName: "手机",
+            deviceSlug: "phone",
+            tools: toolsOrBuckets as PhoneToolDefinition[],
+          },
+        ];
 
+    const multiDevice = buckets.length > 1;
     const mounted: SyncedProxyToolInfo[] = [];
-    for (const { def, info } of projected) {
-      const parameters =
-        def.parameters && typeof def.parameters === "object"
-          ? def.parameters
-          : { type: "object", properties: {} };
 
-      const runInvocation = async (
-        args: Record<string, unknown>,
-        exec?: {
-          signal?: AbortSignal;
-          sessionId?: string;
-          runId?: string;
-          session?: { id?: string };
-          agent?: { session?: { id?: string }; ctx?: { on?: (event: string, listener: (...args: unknown[]) => void) => unknown } };
-        }
-      ) => {
-        if (exec?.agent?.ctx) {
-          this.attachEventTarget(exec.agent.ctx);
-        }
-        const isPhoneControl = def.name.startsWith("mcp__phone__");
-        if (isPhoneControl) {
-          this.clearPhoneRunIdleTimer();
-          this.phoneInFlight += 1;
-          this.phoneControlActive = true;
-          const sidCandidate =
-            (typeof exec?.sessionId === "string" && exec.sessionId.trim()) ||
-            (typeof exec?.session?.id === "string" && exec.session.id.trim()) ||
-            (typeof exec?.agent?.session?.id === "string" && exec.agent.session.id.trim()) ||
-            "";
-          const sid = sidCandidate || this.activePhoneRun?.sessionId || `pc_bridge_${randomUUID().slice(0, 8)}`;
-          const rid =
-            (typeof exec?.runId === "string" && exec.runId.trim()) ||
-            this.activePhoneRun?.runId ||
-            `run_${randomUUID().slice(0, 8)}`;
-          this.activePhoneRun = { sessionId: sid, runId: rid };
-        }
+    for (const bucket of buckets) {
+      const effectivePrefix = multiDevice ? `${this.prefix}${bucket.deviceSlug}__` : this.prefix;
+      const targetDevice = bucket.deviceId === "__active__" ? undefined : bucket.deviceId;
+      const projected = filterAndProjectPhoneTools(bucket.tools, {
+        prefix: effectivePrefix,
+        include: this.include ?? undefined,
+        exclude: [...this.exclude],
+      });
 
-        try {
+      for (const { def, info } of projected) {
+        const enrichedInfo: SyncedProxyToolInfo = {
+          ...info,
+          ...(targetDevice ? { deviceId: targetDevice, deviceName: bucket.deviceName, deviceSlug: bucket.deviceSlug } : {}),
+        };
+        const parameters =
+          def.parameters && typeof def.parameters === "object"
+            ? def.parameters
+            : { type: "object", properties: {} };
+
+        const runInvocation = async (
+          args: Record<string, unknown>,
+          exec?: {
+            signal?: AbortSignal;
+            sessionId?: string;
+            runId?: string;
+            session?: { id?: string };
+            agent?: { session?: { id?: string }; ctx?: { on?: (event: string, listener: (...args: unknown[]) => void) => unknown } };
+          }
+        ) => {
+          if (exec?.agent?.ctx) {
+            this.attachEventTarget(exec.agent.ctx);
+          }
+          const isPhoneControl = def.name.startsWith("mcp__phone__");
+          if (isPhoneControl) {
+            this.clearPhoneRunIdleTimer();
+            this.phoneInFlight += 1;
+            this.phoneControlActive = true;
+            if (targetDevice) this.touchedDevices.add(targetDevice);
+            const sidCandidate =
+              (typeof exec?.sessionId === "string" && exec.sessionId.trim()) ||
+              (typeof exec?.session?.id === "string" && exec.session.id.trim()) ||
+              (typeof exec?.agent?.session?.id === "string" && exec.agent.session.id.trim()) ||
+              "";
+            const sid = sidCandidate || this.activePhoneRun?.sessionId || `pc_bridge_${randomUUID().slice(0, 8)}`;
+            const rid =
+              (typeof exec?.runId === "string" && exec.runId.trim()) ||
+              this.activePhoneRun?.runId ||
+              `run_${randomUUID().slice(0, 8)}`;
+            this.activePhoneRun = { sessionId: sid, runId: rid };
+          }
+
           try {
-            await this.host.waitUntilReady(this.waitReadyTimeoutMs);
-          } catch (err) {
-            const msg = err instanceof Error ? err.message : String(err);
-            return sanitizeLosslessJson({
-              ok: false,
-              error: {
-                code: "phone_reconnecting",
-                message: msg,
-                retryable: true,
-              },
-              renderedBlocks: [{ type: "text", text: `手机工具 ${def.name} 暂不可用：${msg}` }] satisfies PersistedOutputBlock[],
-            });
-          }
-
-          const res = await this.host.executePhoneTool(def.name, args || {}, {
-            signal: exec?.signal,
-            idempotent: info.readOnly,
-            ...(this.activePhoneRun && isPhoneControl
-              ? { sessionId: this.activePhoneRun.sessionId, runId: this.activePhoneRun.runId }
-              : {}),
-          });
-
-          if (res?.ok === false) {
-            const errMsg = res.error?.message || "unknown error";
-            const hint = (res.error as BridgeStructuredError | undefined)?.hint;
-            return sanitizeLosslessJson({
-              ok: false,
-              error: res.error ?? { code: "execution_failed", message: errMsg },
-              renderedBlocks: [
-                {
-                  type: "text",
-                  text: `手机工具 ${def.name} 执行失败：${errMsg}${hint ? `（提示：${hint}）` : ""}`,
+            try {
+              await this.host.waitUntilReady(this.waitReadyTimeoutMs, targetDevice);
+            } catch (err) {
+              const msg = err instanceof Error ? err.message : String(err);
+              return sanitizeLosslessJson({
+                ok: false,
+                error: {
+                  code: "phone_reconnecting",
+                  message: msg,
+                  retryable: true,
                 },
-              ] satisfies PersistedOutputBlock[],
-            });
-          }
+                renderedBlocks: [
+                  {
+                    type: "text",
+                    text: `手机工具 ${def.name}${multiDevice ? ` (${bucket.deviceName})` : ""} 暂不可用：${msg}`,
+                  },
+                ] satisfies PersistedOutputBlock[],
+              });
+            }
 
-          const persistedBlocks: PersistedOutputBlock[] = [];
-          if (Array.isArray(res?.blocks) && res.blocks.length > 0) {
-            let imgIdx = 0;
-            for (const b of res.blocks) {
-              if (b.type === "image" && typeof b.data === "string" && b.data.length > 0) {
-                imgIdx += 1;
-                const block = await persistImageToBlock(
-                  this.resolveAttachments(),
-                  b.data,
-                  b.mimeType,
-                  `${def.name}-${imgIdx}`
-                );
-                persistedBlocks.push(block);
-              } else if (b.type === "text" && typeof b.text === "string") {
-                persistedBlocks.push({ type: "text", text: b.text });
-              } else {
-                persistedBlocks.push({ type: "text", text: JSON.stringify(b) });
+            const res = await this.host.executePhoneTool(def.name, args || {}, {
+              device: targetDevice,
+              signal: exec?.signal,
+              idempotent: info.readOnly,
+              ...(this.activePhoneRun && isPhoneControl
+                ? { sessionId: this.activePhoneRun.sessionId, runId: this.activePhoneRun.runId }
+                : {}),
+            });
+
+            if (res?.ok === false) {
+              const errMsg = res.error?.message || "unknown error";
+              const hint = (res.error as BridgeStructuredError | undefined)?.hint;
+              return sanitizeLosslessJson({
+                ok: false,
+                error: res.error ?? { code: "execution_failed", message: errMsg },
+                renderedBlocks: [
+                  {
+                    type: "text",
+                    text: `手机工具 ${def.name} 执行失败：${errMsg}${hint ? `（提示：${hint}）` : ""}`,
+                  },
+                ] satisfies PersistedOutputBlock[],
+              });
+            }
+
+            const persistedBlocks: PersistedOutputBlock[] = [];
+            if (Array.isArray(res?.blocks) && res.blocks.length > 0) {
+              let imgIdx = 0;
+              for (const b of res.blocks) {
+                if (b.type === "image" && typeof b.data === "string" && b.data.length > 0) {
+                  imgIdx += 1;
+                  const block = await persistImageToBlock(
+                    this.resolveAttachments(),
+                    b.data,
+                    b.mimeType,
+                    `${bucket.deviceSlug}-${def.name}-${imgIdx}`
+                  );
+                  persistedBlocks.push(block);
+                } else if (b.type === "text" && typeof b.text === "string") {
+                  persistedBlocks.push({ type: "text", text: b.text });
+                } else {
+                  persistedBlocks.push({ type: "text", text: JSON.stringify(b) });
+                }
+              }
+            } else {
+              persistedBlocks.push({
+                type: "text",
+                text: JSON.stringify(res?.value ?? res ?? null, null, 2),
+              });
+            }
+
+            return sanitizeLosslessJson({
+              ok: true,
+              value: res?.value ?? null,
+              renderedBlocks: persistedBlocks,
+            });
+          } finally {
+            if (isPhoneControl) {
+              this.phoneInFlight = Math.max(0, this.phoneInFlight - 1);
+              if (this.phoneInFlight === 0) {
+                this.schedulePhoneRunIdleEnd();
               }
             }
-          } else {
-            persistedBlocks.push({
-              type: "text",
-              text: JSON.stringify(res?.value ?? res ?? null, null, 2),
-            });
           }
+        };
 
-          return sanitizeLosslessJson({
-            ok: true,
-            value: res?.value ?? null,
-            renderedBlocks: persistedBlocks,
-          });
-        } finally {
-          if (isPhoneControl) {
-            this.phoneInFlight = Math.max(0, this.phoneInFlight - 1);
-            if (this.phoneInFlight === 0) {
-              this.schedulePhoneRunIdleEnd();
-            }
-          }
-        }
-      };
-
-      try {
-        const dispose = this.toolsService.register({
-          name: info.proxyName,
-          description: `[手机 dsh-Go 工具 · ${info.source}] ${def.description}`,
-          parameters,
-          output: {
-            schema: { type: "object", additionalProperties: true },
-            render: (_args: unknown, value: unknown) => {
-              const v = value as { renderedBlocks?: PersistedOutputBlock[] } | null;
-              return renderPersistedBlocks(v?.renderedBlocks, value);
+        try {
+          const deviceTag = multiDevice ? `设备: ${bucket.deviceName} (${bucket.deviceSlug}) · ` : "";
+          const dispose = this.toolsService.register({
+            name: enrichedInfo.proxyName,
+            description: `[${deviceTag}手机 dsh-Go 工具 · ${info.source}] ${def.description}`,
+            parameters,
+            output: {
+              schema: { type: "object", additionalProperties: true },
+              render: (_args: unknown, value: unknown) => {
+                const v = value as { renderedBlocks?: PersistedOutputBlock[] } | null;
+                return renderPersistedBlocks(v?.renderedBlocks, value);
+              },
             },
-          },
-          isConcurrencySafe: () => info.readOnly,
-          execute: async (args: Record<string, unknown>, exec?: { signal?: AbortSignal; sessionId?: string; runId?: string }) => {
-            if (info.readOnly) {
-              return runInvocation(args, exec);
-            }
-            return this.enqueueWrite(() => runInvocation(args, exec));
-          },
-        });
-        this.dynamicDisposers.push(dispose);
-        mounted.push(info);
-      } catch {
-        // Skip duplicate or invalid tool definition gracefully.
+            isConcurrencySafe: () => info.readOnly,
+            execute: async (args: Record<string, unknown>, exec?: { signal?: AbortSignal; sessionId?: string; runId?: string }) => {
+              if (info.readOnly) {
+                return runInvocation(args, exec);
+              }
+              return this.enqueueWrite(() => runInvocation(args, exec));
+            },
+          });
+          this.dynamicDisposers.push(dispose);
+          mounted.push(enrichedInfo);
+        } catch {
+          // Skip duplicate or invalid tool definition gracefully.
+        }
       }
     }
 
@@ -873,12 +935,13 @@ export class ReliableToolBus {
 
     reg({
       name: "dshgo_read_phone_skill_doc",
-      description: "读取手机端 dsh-Go 某个已同步 Skill 目录下的附带参考文档（如 dsh-go-guide 的 zh-04-phone-control.md）。仅在 DSH Go 模式可用。",
+      description: "读取手机端 dsh-Go 某个已同步 Skill 目录下的附带参考文档（如 dsh-go-guide 的 zh-04-phone-control.md）。支持传入 device 区分多台手机。",
       parameters: {
         type: "object",
         properties: {
           skillName: { type: "string", description: "手机端 Skill 名称，例如 dsh-go-guide" },
           path: { type: "string", description: "该 Skill 目录内的相对文件路径，例如 zh-04-phone-control.md" },
+          device: { type: "string", description: "可选：目标手机的 deviceId、deviceSlug 或设备名，默认当前活动手机" },
         },
         required: ["skillName", "path"],
       },
@@ -893,23 +956,28 @@ export class ReliableToolBus {
         },
       },
       isConcurrencySafe: () => true,
-      execute: async (args: { skillName: string; path: string }) => {
+      execute: async (args: { skillName: string; path: string; device?: string }) => {
         if (typeof this.host.readPhoneSkillResource !== "function") {
           return sanitizeLosslessJson({ ok: false, error: "当前宿主不支持读取手机端 Skill 文档" });
         }
-        await this.host.waitUntilReady(this.waitReadyTimeoutMs);
-        const doc = await this.host.readPhoneSkillResource(String(args.skillName || "").trim(), String(args.path || "").trim());
+        await this.host.waitUntilReady(this.waitReadyTimeoutMs, args?.device);
+        const doc = await this.host.readPhoneSkillResource(
+          String(args.skillName || "").trim(),
+          String(args.path || "").trim(),
+          args?.device
+        );
         return sanitizeLosslessJson(doc);
       },
     });
 
     reg({
       name: "dshgo_screenshot",
-      description: "通过 ADB 截取当前手机物理主屏 (displayId=0) 或指定屏幕画面，并持久化为标准 DSH 图片附件。",
+      description: "通过 ADB 截取指定手机（默认当前投屏手机）的物理主屏 (displayId=0) 或指定屏幕画面，并持久化为标准 DSH 图片附件。",
       parameters: {
         type: "object",
         properties: {
           displayId: { type: "integer", description: "可选：显示屏 ID，默认 0（物理主屏）" },
+          device: { type: "string", description: "可选：目标手机的 deviceId、deviceSlug 或设备名，默认当前投屏手机" },
         },
       },
       output: {
@@ -920,9 +988,9 @@ export class ReliableToolBus {
         },
       },
       isConcurrencySafe: () => true,
-      execute: async (args: { displayId?: number }) => {
-        await this.host.waitUntilReady(this.waitReadyTimeoutMs);
-        const shot = await this.host.capturePhoneScreenshot(args?.displayId);
+      execute: async (args: { displayId?: number; device?: string }) => {
+        await this.host.waitUntilReady(this.waitReadyTimeoutMs, args?.device);
+        const shot = await this.host.capturePhoneScreenshot(args?.displayId, args?.device);
         const data = shot.base64Data || shot.base64Png;
         const mimeType = shot.mimeType || "image/png";
         const imageBlock = await persistImageToBlock(
@@ -951,7 +1019,7 @@ export class ReliableToolBus {
 
     reg({
       name: "dshgo_adb_action",
-      description: "通过 ADB 向手机发送点击、滑动、输入、按键或启动应用指令（写入操作自动串行排队执行）。",
+      description: "通过 ADB 向指定手机发送点击、滑动、输入、按键或启动应用指令（写入操作自动串行排队执行）。",
       parameters: {
         type: "object",
         properties: {
@@ -960,6 +1028,7 @@ export class ReliableToolBus {
             type: "object",
             description: "动作参数，如 {x,y} / {x1,y1,x2,y2,durationMs} / {text} / {keyCode} / {packageName}",
           },
+          device: { type: "string", description: "可选：目标手机的 deviceId、deviceSlug 或设备名，默认当前投屏手机" },
         },
         required: ["action"],
       },
@@ -968,10 +1037,10 @@ export class ReliableToolBus {
         render: (_a: unknown, v: unknown) => [{ type: "text", text: JSON.stringify(v, null, 2) }],
       },
       isConcurrencySafe: () => false,
-      execute: async (args: { action: "tap" | "swipe" | "text" | "keyevent" | "launch"; params?: Record<string, unknown> }) =>
+      execute: async (args: { action: "tap" | "swipe" | "text" | "keyevent" | "launch"; params?: Record<string, unknown>; device?: string }) =>
         this.enqueueWrite(async () => {
-          await this.host.waitUntilReady(this.waitReadyTimeoutMs);
-          return sanitizeLosslessJson(await this.host.runAdbAction(args.action, args.params || {}));
+          await this.host.waitUntilReady(this.waitReadyTimeoutMs, args?.device);
+          return sanitizeLosslessJson(await this.host.runAdbAction(args.action, args.params || {}, args?.device));
         }),
     });
   }

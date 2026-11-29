@@ -209,13 +209,43 @@ export function mountPcBridgeWebRoutes(
       }
 
       if (path === `${PREFIX}/api/connect` && req.method === "POST") {
-        const state = await service.connect();
+        const body = await readJsonBody(req);
+        const deviceId = typeof body.deviceId === "string" ? body.deviceId : undefined;
+        const state = await service.connect(deviceId);
         return sendJson(res, 200, state);
       }
 
       if (path === `${PREFIX}/api/disconnect` && req.method === "POST") {
-        const state = await service.disconnect();
+        const body = await readJsonBody(req);
+        const deviceId = typeof body.deviceId === "string" ? body.deviceId : undefined;
+        const state = await service.disconnect(deviceId);
         return sendJson(res, 200, state);
+      }
+
+      if (path === `${PREFIX}/api/active-device` && req.method === "POST") {
+        const body = await readJsonBody(req);
+        const deviceId = String(body.deviceId || "").trim();
+        const state = await service.setActiveDevice(deviceId);
+        return sendJson(res, 200, state);
+      }
+
+      if (path === `${PREFIX}/api/mirror/bindings` && req.method === "GET") {
+        return sendJson(res, 200, { bindings: service.listMirrorBindings() });
+      }
+
+      if (path === `${PREFIX}/api/mirror/bind` && req.method === "POST") {
+        const body = await readJsonBody(req);
+        const pcSessionId = String(body.pcSessionId || "").trim();
+        const deviceId = String(body.deviceId || "").trim();
+        if (!pcSessionId || !deviceId) {
+          return sendJson(res, 400, { error: { code: "bad_request", message: "pcSessionId and deviceId are required" } });
+        }
+        const resolvedId = service.resolveDeviceId(deviceId) || deviceId;
+        const binding = service.setMirrorBinding(pcSessionId, {
+          deviceId: resolvedId,
+          ...(typeof body.phoneSessionId === "string" ? { phoneSessionId: body.phoneSessionId } : {}),
+        });
+        return sendJson(res, 200, { ok: true, binding });
       }
 
       if (path === `${PREFIX}/api/reconnect` && req.method === "POST") {
@@ -243,6 +273,7 @@ export function mountPcBridgeWebRoutes(
         const state = await service.unpair({
           revokeOnPhone: body.revokeOnPhone !== false,
           bridgeInstanceId: typeof body.bridgeInstanceId === "string" ? body.bridgeInstanceId : undefined,
+          deviceId: typeof body.deviceId === "string" ? body.deviceId : undefined,
         });
         return sendJson(res, 200, state);
       }
