@@ -16,6 +16,7 @@ export interface ScreenCanvasProps {
   onSoftReconnect?: () => void;
   onRetryScreen?: () => void;
   onFpsChange?: (fps: number) => void;
+  onDimensionsChange?: (dims: { width: number; height: number }) => void;
   state: SupervisorState;
   activeDisplayId: number;
   activeScreenTransport?: ScreenTransportKind | null;
@@ -64,6 +65,7 @@ export function ScreenCanvas(props: ScreenCanvasProps) {
     onSoftReconnect,
     onRetryScreen,
     onFpsChange,
+    onDimensionsChange,
     state,
     activeDisplayId,
     activeScreenTransport,
@@ -93,6 +95,10 @@ export function ScreenCanvas(props: ScreenCanvasProps) {
   const [viewOnlyHint, setViewOnlyHint] = useState<boolean>(false);
   const [showSecureHelp, setShowSecureHelp] = useState<boolean>(false);
   const [videoDims, setVideoDims] = useState<{ width: number; height: number }>({ width: 1080, height: 2400 });
+
+  useEffect(() => {
+    onDimensionsChange?.(videoDims);
+  }, [onDimensionsChange, videoDims]);
 
   const hasVisualFrame = hasVideo || snapshotUrl !== null;
 

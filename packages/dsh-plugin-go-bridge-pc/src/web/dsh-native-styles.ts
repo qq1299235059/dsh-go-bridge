@@ -496,6 +496,153 @@ export const DSH_NATIVE_STYLES = `
   background: var(--dsw-alias-bg-layer-1, #f9fafb);
   border: 1px solid var(--dsw-alias-border-l2, rgba(0, 0, 0, 0.1));
 }
+
+/* Floating in-page window (Top-Layer popover="manual" with fixed fallback) */
+.dshgb-floating-window {
+  position: fixed;
+  margin: 0;
+  padding: 0;
+  z-index: 9999;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  border-radius: 14px;
+  background: var(--dsw-alias-bg-base, #ffffff);
+  color: var(--dsw-alias-label-primary, #0f1115);
+  border: 1px solid var(--dsw-alias-border-l3, rgba(0, 0, 0, 0.16));
+  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.28), 0 2px 10px rgba(0, 0, 0, 0.14);
+  font-family: var(--dsw-font-family, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif);
+  font-size: 13px;
+  line-height: 1.45;
+  box-sizing: border-box;
+}
+.dshgb-floating-window *,
+.dshgb-floating-window *::before,
+.dshgb-floating-window *::after {
+  box-sizing: border-box;
+}
+.dshgb-floating-window::backdrop {
+  background: transparent;
+  pointer-events: none;
+}
+.dshgb-floating-header {
+  height: 38px;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 0 8px;
+  border-bottom: 1px solid var(--dsw-alias-border-l2, rgba(0, 0, 0, 0.1));
+  background: var(--dsw-alias-bg-layer-1, #f7f8fa);
+}
+.dshgb-drag-handle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  height: 26px;
+  padding: 0 6px;
+  border: none;
+  border-radius: var(--dsw-radius-sm, 8px);
+  background: transparent;
+  color: var(--dsw-alias-label-secondary, #4f5562);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: grab;
+  touch-action: none;
+  -webkit-user-select: none;
+  user-select: none;
+  flex-shrink: 0;
+}
+.dshgb-drag-handle:hover {
+  background: var(--dsw-alias-interactive-bg-hover, rgba(38, 49, 72, 0.08));
+  color: var(--dsw-alias-label-primary, #0f1115);
+}
+.dshgb-drag-handle.dragging,
+.dshgb-floating-header.dragging {
+  cursor: grabbing;
+}
+.dshgb-resize-grip {
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  width: 18px;
+  height: 18px;
+  cursor: nwse-resize;
+  touch-action: none;
+  -webkit-user-select: none;
+  user-select: none;
+  z-index: 30;
+  display: flex;
+  align-items: flex-end;
+  justify-content: flex-end;
+  padding: 3px;
+  color: var(--dsw-alias-label-caption, #81858c);
+  opacity: 0.72;
+}
+.dshgb-resize-grip:hover {
+  opacity: 1;
+}
+.dshgb-landscape-hint {
+  position: absolute;
+  top: 10px;
+  left: 10px;
+  z-index: 16;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 6px 4px 10px;
+  border-radius: 999px;
+  background: rgba(15, 17, 21, 0.78);
+  backdrop-filter: blur(8px);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  color: #f5f7fa;
+  font-size: 11.5px;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.25);
+}
+.dshgb-landscape-hint-action {
+  border: none;
+  border-radius: 999px;
+  padding: 2px 9px;
+  background: var(--dsw-alias-state-business-primary, #4176e6);
+  color: #ffffff;
+  font: inherit;
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+}
+.dshgb-landscape-hint-close {
+  border: none;
+  background: transparent;
+  color: rgba(255, 255, 255, 0.72);
+  font-size: 13px;
+  line-height: 1;
+  padding: 0 4px;
+  cursor: pointer;
+}
+.dshgb-docked-placeholder {
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  padding: 28px 20px;
+  gap: 10px;
+}
+.dshgb-sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
 `;
 
 export function injectDshNativeStyles(): void {

@@ -9,6 +9,10 @@ DeepSeek Harness (`dsh web`) 与 Android 手机端 `dsh-Go` 的统一桥接插�
 - **自动关闭手机控制悬浮条（不抢占前台）**：PC 端代理调用 `mcp__phone__*` 工具时自动注入 `phoneCaller`（解决 `diagnostics` 身份校验问题），并在整轮对话结束（`turn/end` / `agent/status: idle`）或断连时发送 `completion: "other"` 通知手机端 `dsh-Go` 主动关闭屏幕上的控制悬浮条，同时保持目标应用（如 QQ）在前台不被切走（同时提供 `dshgo_end_phone_control` 工具与面板菜单手动关闭入口）。
 - **专属手机端 Skills 与配套指南（仅在 DSH Go 模式启用）**：PC 侧 `DSH Go` 预设自动挂载 `@deepseek-ai/dsh-tool-skill`、内置 `dsh-go-phone-control-guide` 操作规范，并实时同步手机端 `dsh-Go` 自带及用户批准的所有 Skills（如 `dsh-go-guide`、`phone-*`），配套 `dshgo_read_phone_skill_doc` 工具可直接查阅手机技能目录内的参考文档（如 `zh-04-phone-control.md`），与普通标准模式完全隔离。
 - **支持手动断开连接与一键重连**：右侧手机屏幕面板菜单及插件设置页均提供「断开连接」与「连接手机」操作——主动断开会关闭手机悬浮条、停止投屏并暂停后台自动重连，同时**保留已配对授权**，随时点一下「连接手机」即可恢复，无需重新配对。
+- **侧边栏停靠 / 页内自由悬浮窗 / 桌面置顶小窗（Document PiP）**：
+  - 默认停靠右侧边栏；当检测到手机进入横屏画面（如横屏游戏、全屏视频）时，画面左上角会自动浮现「横屏画面 · 弹出悬浮窗」提示胶囊，一键切换为宽屏悬浮窗。
+  - **页内自由悬浮窗**：基于浏览器原生 Top-Layer (`popover="manual"`)，支持标题栏拖拽、方向键微调/角落停靠、右下角自由缩放、折叠为迷你胶囊，并在横竖屏切换时自动按比例调整窗口宽高。
+  - **桌面置顶小窗（Document PiP）**：基于 Document Picture-in-Picture API（不支持时自动降级为独立弹窗），可将手机屏幕拖出浏览器置顶于任意桌面应用之上，同样支持 60fps 硬件解码、完整触控/键鼠接管与底部导航栏。
 
 ## 手机端推荐设置与常见问题
 
