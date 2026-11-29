@@ -662,18 +662,39 @@ test("wrapped lib/client.js loads in window.__ModuleLoader__ and exposes isDshGo
   assert.equal(modExports.isDshGoPresetId?.("default"), false);
 
   const injectedSlots = [];
+  const registeredSlots = [];
   modExports.apply({
     sidebarRightTabs: { register: () => () => {} },
     slots: {
-      inject: (slotName) => {
+      inject: (slotName, factory) => {
         injectedSlots.push(slotName);
+        if (typeof factory === "function") {
+          return factory();
+        }
         return () => {};
       },
-      register: () => () => {},
+      register: (options, Component) => {
+        registeredSlots.push({ options, Component });
+        return () => {};
+      },
     },
   });
   assert.ok(injectedSlots.includes("sidebar.right.pane.tab"), "must register right sidebar tab");
   assert.ok(injectedSlots.includes("shell.overlay"), "must register persistent shell.overlay for floating/PiP");
+
+  const keyedSlotNames = new Set(["sidebar.right.pane.tab", "sidebar.right.pane.tab.title"]);
+  const listSlotNames = new Set(["shell.overlay", "settings.plugins.tab"]);
+  for (const { options } of registeredSlots) {
+    if (keyedSlotNames.has(options.name)) {
+      assert.ok(typeof options.key === "string" && options.key.length > 0, `keyed slot "${options.name}" requires options.key`);
+    }
+    if (listSlotNames.has(options.name)) {
+      assert.ok(typeof options.id === "string" && options.id.length > 0, `list slot "${options.name}" requires options.id`);
+    }
+  }
+  const overlayReg = registeredSlots.find((r) => r.options.name === "shell.overlay");
+  assert.equal(overlayReg?.options?.id, "dsh-go-bridge-overlay");
+  assert.equal(overlayReg?.options?.order, 50);
 });
 
 test("Regressions (P0 missing jar diagnostics, P1 lossless JSON status, P3 live system prompt & overlay auto-dismiss)", async () => {

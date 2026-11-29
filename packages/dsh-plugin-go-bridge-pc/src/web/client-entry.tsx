@@ -240,7 +240,7 @@ export function apply(ctx: DshWebClientContext) {
 
     registerSlot("sidebar.right.pane.tab", { key: TAB_ID }, BridgeSidebarTabBody);
     registerSlot("sidebar.right.pane.tab.title", { key: TAB_ID }, BridgeSidebarTabTitle);
-    registerSlot("shell.overlay", { key: `${TAB_ID}-overlay` }, BridgeOverlayHost);
+    registerSlot("shell.overlay", { id: `${TAB_ID}-overlay`, order: 50 }, BridgeOverlayHost);
     registerSlot(
       "settings.plugins.tab",
       { id: TAB_ID, order: 60, label: () => "DSH Go" },

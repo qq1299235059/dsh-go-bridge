@@ -524,6 +524,8 @@ export const DSH_NATIVE_STYLES = `
 /* Floating in-page window (Top-Layer popover="manual" with fixed fallback) */
 .dshgb-floating-window {
   position: fixed;
+  inset: auto;
+  pointer-events: auto;
   margin: 0;
   padding: 0;
   z-index: 9999;
@@ -658,6 +660,7 @@ export const DSH_NATIVE_STYLES = `
 }
 .dshgb-sr-only {
   position: absolute;
+  pointer-events: none;
   width: 1px;
   height: 1px;
   padding: 0;
