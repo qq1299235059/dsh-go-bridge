@@ -115,9 +115,56 @@ let activeWs: WebSocket | null = null;
 let reconnectTimer: number | null = null;
 let refCount = 0;
 
+// Browser-side latest video frame cache so switching docked <-> floating <-> PiP renders in 0ms
+// without black-screen flashes or unnecessary server pipeline restarts.
+let cachedConfigFrame: ArrayBuffer | null = null;
+let cachedKeyframeFrame: ArrayBuffer | null = null;
+let cachedSnapshotFrame: ArrayBuffer | null = null;
+let cachedCacheKey = "";
+
 const stateListeners = new Set<() => void>();
 const frameHandlers = new Set<(buf: ArrayBuffer) => void>();
 const rejectionListeners = new Set<(msg: string) => void>();
+
+function clearCachedFrames(): void {
+  cachedConfigFrame = null;
+  cachedKeyframeFrame = null;
+  cachedSnapshotFrame = null;
+}
+
+function syncCacheKeyForState(next: BridgeSnapshotState | null): void {
+  if (!next || next.state !== "ready") {
+    if (cachedCacheKey !== "") {
+      cachedCacheKey = "";
+      clearCachedFrames();
+    }
+    return;
+  }
+  const key = `${next.activeDeviceId ?? ""}:${next.activeDisplayId ?? 0}:${next.activeScreenTransport ?? ""}`;
+  if (key !== cachedCacheKey) {
+    cachedCacheKey = key;
+    clearCachedFrames();
+  }
+}
+
+function recordIncomingFrameForCache(buf: ArrayBuffer): void {
+  if (buf.byteLength <= 14) return;
+  const view = new DataView(buf);
+  const kind = view.getUint8(0);
+  if (kind === 1) {
+    cachedConfigFrame = buf.slice(0);
+    cachedKeyframeFrame = null;
+    cachedSnapshotFrame = null;
+  } else if (kind === 2) {
+    const flags = view.getUint8(13);
+    if ((flags & 1) !== 0) {
+      cachedKeyframeFrame = buf.slice(0);
+      cachedSnapshotFrame = null;
+    }
+  } else if (kind === 3) {
+    cachedSnapshotFrame = buf.slice(0);
+  }
+}
 
 function notifyStateListeners(): void {
   for (const listener of stateListeners) {
@@ -127,6 +174,7 @@ function notifyStateListeners(): void {
 
 export function setSharedBridgeState(next: BridgeSnapshotState): void {
   sharedState = next;
+  syncCacheKeyForState(next);
   notifyStateListeners();
 }
 
@@ -148,6 +196,7 @@ function openSharedWs(): void {
 
   ws.onmessage = (ev) => {
     if (ev.data instanceof ArrayBuffer) {
+      recordIncomingFrameForCache(ev.data);
       for (const handler of frameHandlers) {
         handler(ev.data);
       }
@@ -162,6 +211,7 @@ function openSharedWs(): void {
         };
         if (msg.type === "state" && msg.state) {
           sharedState = msg.state;
+          syncCacheKeyForState(msg.state);
           notifyStateListeners();
         } else if (msg.type === "control-rejected" && msg.message) {
           for (const listener of rejectionListeners) {
@@ -232,6 +282,28 @@ function retainSharedConnection(): () => void {
 
 export function registerBridgeFrameHandler(fn: (buf: ArrayBuffer) => void): () => void {
   frameHandlers.add(fn);
+  // Synchronously replay latest browser-cached SPS/PPS + IDR (or snapshot) so freshly mounted
+  // docked / floating / PiP canvases paint instantaneously without dropping or restarting the stream.
+  if (cachedConfigFrame) {
+    try {
+      fn(cachedConfigFrame);
+    } catch {
+      // Ignore handler error.
+    }
+    if (cachedKeyframeFrame) {
+      try {
+        fn(cachedKeyframeFrame);
+      } catch {
+        // Ignore handler error.
+      }
+    }
+  } else if (cachedSnapshotFrame) {
+    try {
+      fn(cachedSnapshotFrame);
+    } catch {
+      // Ignore handler error.
+    }
+  }
   return () => {
     frameHandlers.delete(fn);
   };

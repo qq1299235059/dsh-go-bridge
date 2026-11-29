@@ -1,4 +1,5 @@
 import React from "react";
+import { BridgeOverlayHost } from "./BridgeOverlayHost.js";
 import { BridgePanel } from "./BridgePanel.js";
 import { BridgeSettingsTab } from "./BridgeSettingsTab.js";
 import { injectDshNativeStyles } from "./dsh-native-styles.js";
@@ -239,6 +240,7 @@ export function apply(ctx: DshWebClientContext) {
 
     registerSlot("sidebar.right.pane.tab", { key: TAB_ID }, BridgeSidebarTabBody);
     registerSlot("sidebar.right.pane.tab.title", { key: TAB_ID }, BridgeSidebarTabTitle);
+    registerSlot("shell.overlay", { key: `${TAB_ID}-overlay` }, BridgeOverlayHost);
     registerSlot(
       "settings.plugins.tab",
       { id: TAB_ID, order: 60, label: () => "DSH Go" },

@@ -315,6 +315,11 @@ export class ScrcpyEngine extends EventEmitter {
     if (this.lastKeyframePacket) {
       this.emit("frame", this.lastKeyframePacket);
     }
+    // If stream is already healthy and we just replayed cached SPS/PPS + IDR, do NOT arm a
+    // destructive 2s restart timer that would kill a static phone screen during dock <-> float switches!
+    if (this.streaming && this.lastConfigPacket && this.lastKeyframePacket) {
+      return;
+    }
     const requestedAt = Date.now();
     if (this.keyframeRecoveryTimer) clearTimeout(this.keyframeRecoveryTimer);
     this.keyframeRecoveryTimer = setTimeout(() => {

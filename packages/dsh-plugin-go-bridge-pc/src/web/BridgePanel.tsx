@@ -1,9 +1,21 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import type { AudioOutputMode, ControlMode, QualityPreset, ToolScopeMode } from "@dsh-go-bridge/core";
+import {
+  computeDefaultFloatRect,
+  requestOpenPipMode,
+  requestUnlockAudio,
+  setSharedDisplayMode,
+  setSharedFloatCollapsed,
+  setSharedFloatRect,
+  setSharedLiveFps,
+  setSharedScreenAwake,
+  setSharedVideoDims,
+  showSharedNotice,
+  useSharedDisplayState,
+} from "./display-mode-store.js";
 import { injectDshNativeStyles } from "./dsh-native-styles.js";
 import { OnboardingWizard } from "./OnboardingWizard.js";
-import { PcmAudioPlayer } from "./pcm-audio-player.js";
-import { isDocumentPiPSupported, openPhonePipWindow, type PhonePipController } from "./pip-window.js";
+import { isDocumentPiPSupported } from "./pip-window.js";
 import { ScreenCanvas } from "./ScreenCanvas.js";
 import { API_BASE, useBridgeClient } from "./useBridgeClient.js";
 
@@ -24,68 +36,6 @@ const AUDIO_MODE_OPTIONS: Array<{
   { id: "both", shortLabel: "双端同时声", title: "两边同时出声", desc: "手机开 · 电脑开（需 Android 13+）" },
   { id: "mute-all", shortLabel: "两边静音", title: "两边静音", desc: "手机关 · 电脑关" },
 ];
-
-type DisplayMode = "sidebar" | "floating" | "pip";
-
-interface FloatRect {
-  left: number;
-  top: number;
-  width: number;
-  height: number;
-}
-
-const FLOAT_CHROME_HEIGHT = 76;
-const FLOAT_MIN_WIDTH = 280;
-const FLOAT_MIN_HEIGHT = 240;
-
-function computeDefaultFloatRect(dims: { width: number; height: number }): FloatRect {
-  const vw = typeof window !== "undefined" ? window.innerWidth : 1440;
-  const vh = typeof window !== "undefined" ? window.innerHeight : 900;
-  const isLandscape = dims.width > dims.height;
-  const aspect = dims.width > 0 && dims.height > 0 ? dims.width / dims.height : isLandscape ? 20 / 9 : 9 / 20;
-
-  if (isLandscape) {
-    const maxW = Math.max(420, vw - 48);
-    const maxH = Math.max(280, vh - 48);
-    let width = Math.min(800, maxW);
-    let height = Math.round((width - 20) / aspect) + FLOAT_CHROME_HEIGHT;
-    if (height > maxH) {
-      height = maxH;
-      width = Math.min(maxW, Math.round((height - FLOAT_CHROME_HEIGHT) * aspect) + 20);
-    }
-    return {
-      left: Math.max(16, Math.round((vw - width) / 2)),
-      top: Math.max(16, Math.round((vh - height) / 2)),
-      width: Math.max(420, width),
-      height: Math.max(FLOAT_MIN_HEIGHT, height),
-    };
-  }
-
-  const maxH = Math.max(360, vh - 48);
-  const height = Math.min(740, maxH);
-  const width = Math.min(vw - 32, Math.max(320, Math.round((height - FLOAT_CHROME_HEIGHT) * aspect) + 20));
-  return {
-    left: Math.max(16, vw - width - 24),
-    top: Math.max(16, Math.round((vh - height) / 2)),
-    width,
-    height,
-  };
-}
-
-function clampFloatRect(rect: FloatRect, collapsed: boolean): FloatRect {
-  const vw = typeof window !== "undefined" ? window.innerWidth : 1440;
-  const vh = typeof window !== "undefined" ? window.innerHeight : 900;
-  const effW = collapsed ? Math.min(260, vw - 16) : Math.max(FLOAT_MIN_WIDTH, Math.min(rect.width, vw - 16));
-  const effH = collapsed ? 40 : Math.max(FLOAT_MIN_HEIGHT, Math.min(rect.height, vh - 16));
-  const maxLeft = Math.max(0, vw - effW);
-  const maxTop = Math.max(0, vh - effH);
-  return {
-    left: Math.max(0, Math.min(rect.left, maxLeft)),
-    top: Math.max(0, Math.min(rect.top, maxTop)),
-    width: collapsed ? rect.width : effW,
-    height: collapsed ? rect.height : effH,
-  };
-}
 
 function PhoneIcon({ size = 14 }: { size?: number }) {
   return (
@@ -109,19 +59,6 @@ function FloatWindowIcon({ size = 13 }: { size?: number }) {
     <svg width={size} height={size} viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.35" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
       <rect x="2" y="3" width="12" height="10" rx="1.75" />
       <rect x="7.5" y="7" width="5" height="4.25" rx="0.9" fill="currentColor" fillOpacity="0.18" />
-    </svg>
-  );
-}
-
-function GripDotsIcon({ size = 13 }: { size?: number }) {
-  return (
-    <svg width={size} height={size} viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
-      <circle cx="5.5" cy="4.5" r="1.15" />
-      <circle cx="10.5" cy="4.5" r="1.15" />
-      <circle cx="5.5" cy="8" r="1.15" />
-      <circle cx="10.5" cy="8" r="1.15" />
-      <circle cx="5.5" cy="11.5" r="1.15" />
-      <circle cx="10.5" cy="11.5" r="1.15" />
     </svg>
   );
 }
@@ -158,22 +95,12 @@ export interface BridgePanelProps {
 }
 
 /**
- * Minimalist v2 phone screen panel with Option C hybrid floating window support:
- * - Default: docked cleanly in the right sidebar, with automatic landscape-detection capsule hint.
- * - Mode 2 ("floating"): in-page Top-Layer (`popover="manual"` + fixed fallback) draggable & resizable
- *   floating window that automatically adapts aspect ratio between portrait and landscape.
- * - Mode 3 ("pip"): independent OS-level always-on-top window via Document Picture-in-Picture (or popup fallback).
+ * Right-sidebar phone screen panel.
+ * Floating window, Document PiP, and persistent PCM audio live in `BridgeOverlayHost`
+ * mounted in DSH's permanent `"shell.overlay"` slot so switching tabs or closing the
+ * right sidebar never interrupts the floating window or PiP.
  */
 export function BridgePanel(_props: BridgePanelProps) {
-  const [notice, setNotice] = useState<string | null>(null);
-  const noticeTimerRef = useRef<number | null>(null);
-
-  const showNotice = useCallback((text: string) => {
-    setNotice(text);
-    if (noticeTimerRef.current !== null) window.clearTimeout(noticeTimerRef.current);
-    noticeTimerRef.current = window.setTimeout(() => setNotice(null), 3200);
-  }, []);
-
   const {
     state,
     registerFrameHandler,
@@ -182,7 +109,6 @@ export function BridgePanel(_props: BridgePanelProps) {
     switchActiveDevice,
     reconnect,
     retryScreen,
-    endPhoneRun,
     pairUsb,
     pairWireless,
     unpair,
@@ -195,80 +121,28 @@ export function BridgePanel(_props: BridgePanelProps) {
     setAudioMode,
     setActiveDisplay,
   } = useBridgeClient({
-    onControlRejected: showNotice,
+    onControlRejected: showSharedNotice,
   });
+
+  const shared = useSharedDisplayState();
+  const { displayMode, videoDims, liveFps, screenAwake, audioNeedsUnlock, notice } = shared;
 
   const [menuOpen, setMenuOpen] = useState(false);
   const [addPhoneOpen, setAddPhoneOpen] = useState(false);
   const [addPairAddr, setAddPairAddr] = useState("");
   const [addPairCode, setAddPairCode] = useState("");
   const [audioMenuOpen, setAudioMenuOpen] = useState(false);
-  const [audioNeedsUnlock, setAudioNeedsUnlock] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [liveFps, setLiveFps] = useState(0);
-  const [screenAwake, setScreenAwake] = useState(true);
-  const [displayMode, setDisplayMode] = useState<DisplayMode>("sidebar");
-  const [videoDims, setVideoDims] = useState<{ width: number; height: number }>({ width: 1080, height: 2400 });
   const [landscapeHintDismissed, setLandscapeHintDismissed] = useState(false);
-
-  // Floating window state
-  const [floatCollapsed, setFloatCollapsed] = useState(false);
-  const [floatRect, setFloatRect] = useState<FloatRect>(() => computeDefaultFloatRect({ width: 1080, height: 2400 }));
-  const [dragging, setDragging] = useState(false);
-  const [showFloatHelp, setShowFloatHelp] = useState(false);
-  const [liveAnnouncement, setLiveAnnouncement] = useState("");
 
   const popoverRef = useRef<HTMLDivElement | null>(null);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const audioPopoverRef = useRef<HTMLDivElement | null>(null);
   const audioTriggerRef = useRef<HTMLButtonElement | null>(null);
-  const audioPlayerRef = useRef<PcmAudioPlayer | null>(null);
-  const lastAudioErrRef = useRef<string | null>(null);
-  const floatWinRef = useRef<HTMLDivElement | null>(null);
-  const pipControllerRef = useRef<PhonePipController | null>(null);
-  const lastFallbackAtRef = useRef<number>(0);
-  const lastOrientationRef = useRef<boolean>(false);
-  const announceTimerRef = useRef<number | null>(null);
-  const dragSessionRef = useRef<{
-    pointerId: number;
-    startX: number;
-    startY: number;
-    offsetX: number;
-    offsetY: number;
-    moved: boolean;
-  } | null>(null);
-  const resizeSessionRef = useRef<{
-    pointerId: number;
-    startX: number;
-    startY: number;
-    startW: number;
-    startH: number;
-  } | null>(null);
-
-  const announce = useCallback((msg: string) => {
-    setLiveAnnouncement(msg);
-    if (announceTimerRef.current !== null) window.clearTimeout(announceTimerRef.current);
-    announceTimerRef.current = window.setTimeout(() => setLiveAnnouncement(""), 1100);
-  }, []);
 
   useEffect(() => {
     injectDshNativeStyles();
-    return () => {
-      if (noticeTimerRef.current !== null) window.clearTimeout(noticeTimerRef.current);
-      if (announceTimerRef.current !== null) window.clearTimeout(announceTimerRef.current);
-      pipControllerRef.current?.close();
-      pipControllerRef.current = null;
-    };
   }, []);
-
-  // Surface virtual display auto-fallback notification as toast
-  useEffect(() => {
-    const alert = state?.displayFallbackAlert;
-    if (alert && alert.at > lastFallbackAtRef.current) {
-      lastFallbackAtRef.current = alert.at;
-      showNotice(alert.reason);
-    }
-  }, [state?.displayFallbackAlert, showNotice]);
 
   const supState = state?.state ?? "unpaired";
   const controlMode: ControlMode = state?.controlMode ?? "view-only";
@@ -285,143 +159,13 @@ export function BridgePanel(_props: BridgePanelProps) {
   const readyCount = connectedDevices.filter((d) => d.state === "ready").length;
   const isLandscape = videoDims.width > videoDims.height;
 
-  // Single persistent PCM audio player shared seamlessly across sidebar / floating / PiP modes
   useEffect(() => {
-    const player = new PcmAudioPlayer({
-      onNeedsUnlockChange: setAudioNeedsUnlock,
-    });
-    audioPlayerRef.current = player;
-    const unsub = registerFrameHandler((buf) => {
-      player.feedFrame(buf);
-    });
-    return () => {
-      unsub();
-      player.dispose();
-      if (audioPlayerRef.current === player) {
-        audioPlayerRef.current = null;
-      }
-    };
-  }, [registerFrameHandler]);
-
-  useEffect(() => {
-    audioPlayerRef.current?.setEnabled(supState === "ready" && pcAudioActive);
-  }, [pcAudioActive, supState]);
-
-  useEffect(() => {
-    if (audioError && audioError !== lastAudioErrRef.current) {
-      lastAudioErrRef.current = audioError;
-      showNotice(audioError);
-    } else if (!audioError) {
-      lastAudioErrRef.current = null;
-    }
-  }, [audioError, showNotice]);
-
-  // Auto-adapt floating window aspect ratio when phone switches portrait <-> landscape
-  useEffect(() => {
-    const prevLandscape = lastOrientationRef.current;
-    if (prevLandscape === isLandscape) return;
-    lastOrientationRef.current = isLandscape;
     if (!isLandscape) {
       setLandscapeHintDismissed(false);
     }
-    if (displayMode === "floating" && !floatCollapsed) {
-      setFloatRect((prev) => {
-        const nextIdeal = computeDefaultFloatRect(videoDims);
-        const centerX = prev.left + prev.width / 2;
-        const centerY = prev.top + prev.height / 2;
-        return clampFloatRect(
-          {
-            left: Math.round(centerX - nextIdeal.width / 2),
-            top: Math.round(centerY - nextIdeal.height / 2),
-            width: nextIdeal.width,
-            height: nextIdeal.height,
-          },
-          false
-        );
-      });
-      announce(isLandscape ? "手机悬浮窗已自动适配横屏尺寸" : "手机悬浮窗已自动适配竖屏尺寸");
-    }
-  }, [announce, displayMode, floatCollapsed, isLandscape, videoDims]);
+  }, [isLandscape]);
 
-  // Promote in-page floating window into browser Top Layer via native popover="manual" when supported
-  useEffect(() => {
-    const el = floatWinRef.current as (HTMLDivElement & { showPopover?: () => void; hidePopover?: () => void }) | null;
-    if (!el) return;
-    if (displayMode === "floating") {
-      try {
-        if (typeof el.showPopover === "function" && !el.matches(":popover-open")) {
-          el.showPopover();
-        }
-      } catch {
-        // Fallback to standard fixed z-index positioning.
-      }
-      requestKeyframe();
-    } else {
-      try {
-        if (typeof el.hidePopover === "function" && el.matches(":popover-open")) {
-          el.hidePopover();
-        }
-      } catch {
-        // Ignore.
-      }
-    }
-  }, [displayMode, requestKeyframe]);
-
-  // Keep floating window clamped inside viewport when browser window resizes
-  useEffect(() => {
-    if (displayMode !== "floating") return;
-    const onWinResize = () => {
-      setFloatRect((prev) => clampFloatRect(prev, floatCollapsed));
-    };
-    window.addEventListener("resize", onWinResize);
-    return () => window.removeEventListener("resize", onWinResize);
-  }, [displayMode, floatCollapsed]);
-
-  // Sync metadata into active PiP window
-  useEffect(() => {
-    pipControllerRef.current?.updateMeta({
-      deviceTitle,
-      controlMode,
-      qualityPreset,
-      audioMode,
-      activeDisplayId,
-      rttMs: state?.rttMs ?? null,
-    });
-  }, [activeDisplayId, audioMode, controlMode, deviceTitle, qualityPreset, state?.rttMs]);
-
-  // Return to sidebar if disconnected/unpaired/revoked while floating or PiP
-  useEffect(() => {
-    if (supState === "unpaired" || supState === "revoked" || supState === "disconnected") {
-      if (pipControllerRef.current) {
-        pipControllerRef.current.close();
-        pipControllerRef.current = null;
-      }
-      if (displayMode !== "sidebar") {
-        setDisplayMode("sidebar");
-      }
-    }
-  }, [displayMode, supState]);
-
-  // Global 0ms Ctrl+Shift+T toggle
-  useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === "t") {
-        e.preventDefault();
-        const next: ControlMode = controlMode === "takeover" ? "view-only" : "takeover";
-        void switchControlMode(next).catch((err) => {
-          showNotice(err instanceof Error ? err.message : String(err));
-        });
-      } else if (e.key === "Escape") {
-        setMenuOpen(false);
-        setAudioMenuOpen(false);
-        setShowFloatHelp(false);
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [controlMode, switchControlMode, showNotice]);
-
-  // Close popovers on outside click
+  // Close menus on Escape or outside click
   useEffect(() => {
     if (!menuOpen && !audioMenuOpen) return;
     const onMouseDown = (e: MouseEvent) => {
@@ -433,240 +177,55 @@ export function BridgePanel(_props: BridgePanelProps) {
         setAudioMenuOpen(false);
       }
     };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setMenuOpen(false);
+        setAudioMenuOpen(false);
+      }
+    };
     document.addEventListener("mousedown", onMouseDown);
-    return () => document.removeEventListener("mousedown", onMouseDown);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", onMouseDown);
+      window.removeEventListener("keydown", onKeyDown);
+    };
   }, [audioMenuOpen, menuOpen]);
 
-  const runAction = useCallback(
-    async (fn: () => Promise<void>) => {
-      setBusy(true);
-      try {
-        await fn();
-      } catch (err) {
-        showNotice(err instanceof Error ? err.message : String(err));
-      } finally {
-        setBusy(false);
-      }
-    },
-    [showNotice]
-  );
+  const runAction = useCallback(async (fn: () => Promise<void>) => {
+    setBusy(true);
+    try {
+      await fn();
+    } catch (err) {
+      showSharedNotice(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  }, []);
 
   const openInPageFloat = useCallback(() => {
-    if (pipControllerRef.current) {
-      pipControllerRef.current.close();
-      pipControllerRef.current = null;
-    }
-    setFloatCollapsed(false);
-    setFloatRect(computeDefaultFloatRect(videoDims));
-    setDisplayMode("floating");
-    announce("已弹出页内手机悬浮窗");
-  }, [announce, videoDims]);
+    setSharedFloatCollapsed(false);
+    setSharedFloatRect(computeDefaultFloatRect(videoDims));
+    setSharedDisplayMode("floating");
+  }, [videoDims]);
 
   const dockToSidebar = useCallback(() => {
-    if (pipControllerRef.current) {
-      pipControllerRef.current.close();
-      pipControllerRef.current = null;
-    }
-    setFloatCollapsed(false);
-    setDisplayMode("sidebar");
-    window.setTimeout(() => requestKeyframe(), 40);
-    announce("手机屏幕已收回侧边栏");
-  }, [announce, requestKeyframe]);
+    setSharedFloatCollapsed(false);
+    setSharedDisplayMode("sidebar");
+  }, []);
 
   const handleSelectAudioMode = useCallback(
     async (nextMode: AudioOutputMode) => {
       if (nextMode === "pc-only" || nextMode === "both") {
-        void audioPlayerRef.current?.unlock();
+        void requestUnlockAudio();
       }
       await runAction(async () => {
         await setAudioMode(nextMode);
         const opt = AUDIO_MODE_OPTIONS.find((o) => o.id === nextMode);
-        if (opt) showNotice(`声音输出已切换：${opt.title}（${opt.desc}）`);
+        if (opt) showSharedNotice(`声音输出已切换：${opt.title}（${opt.desc}）`);
       });
     },
-    [runAction, setAudioMode, showNotice]
+    [runAction, setAudioMode]
   );
-
-  const openPipMode = useCallback(async () => {
-    if (pcAudioActive) {
-      void audioPlayerRef.current?.unlock();
-    }
-    if (pipControllerRef.current) {
-      try {
-        pipControllerRef.current.window.focus();
-      } catch {}
-      return;
-    }
-    try {
-      const ctrl = await openPhonePipWindow({
-        deviceTitle,
-        controlMode,
-        qualityPreset,
-        audioMode,
-        activeDisplayId,
-        initialDims: videoDims,
-        registerFrameHandler,
-        onSendControl: sendControl,
-        onSwitchControlMode: switchControlMode,
-        onChangeQuality: setQualityPreset,
-        onChangeAudioMode: handleSelectAudioMode,
-        onRequestKeyframe: requestKeyframe,
-        onClose: () => {
-          pipControllerRef.current = null;
-          setDisplayMode((cur) => (cur === "pip" ? "sidebar" : cur));
-          window.setTimeout(() => requestKeyframe(), 50);
-        },
-      });
-      pipControllerRef.current = ctrl;
-      setDisplayMode("pip");
-      announce("已打开独立置顶小窗");
-    } catch (err) {
-      showNotice(err instanceof Error ? err.message : String(err));
-    }
-  }, [
-    activeDisplayId,
-    announce,
-    audioMode,
-    controlMode,
-    deviceTitle,
-    handleSelectAudioMode,
-    pcAudioActive,
-    qualityPreset,
-    registerFrameHandler,
-    requestKeyframe,
-    sendControl,
-    setQualityPreset,
-    showNotice,
-    switchControlMode,
-    videoDims,
-  ]);
-
-  // Drag handlers (pointer capture + 4px threshold + clamped coordinates)
-  const handleDragPointerDown = (e: React.PointerEvent<HTMLElement>) => {
-    const target = e.target as HTMLElement | null;
-    const interactive = target?.closest("button, input, select, textarea, a");
-    const isHandle = Boolean(target?.closest(".dshgb-drag-handle"));
-    if (e.button !== 0 || (interactive && !isHandle)) return;
-
-    const winEl = floatWinRef.current;
-    if (!winEl) return;
-    const rect = winEl.getBoundingClientRect();
-    dragSessionRef.current = {
-      pointerId: e.pointerId,
-      startX: e.clientX,
-      startY: e.clientY,
-      offsetX: e.clientX - rect.left,
-      offsetY: e.clientY - rect.top,
-      moved: false,
-    };
-    try {
-      e.currentTarget.setPointerCapture(e.pointerId);
-    } catch {}
-  };
-
-  const handleDragPointerMove = (e: React.PointerEvent<HTMLElement>) => {
-    const sess = dragSessionRef.current;
-    if (!sess || sess.pointerId !== e.pointerId) return;
-    if (!sess.moved && Math.hypot(e.clientX - sess.startX, e.clientY - sess.startY) < 4) return;
-    if (!sess.moved) {
-      sess.moved = true;
-      setDragging(true);
-    }
-    setFloatRect((prev) =>
-      clampFloatRect(
-        {
-          ...prev,
-          left: Math.round(e.clientX - sess.offsetX),
-          top: Math.round(e.clientY - sess.offsetY),
-        },
-        floatCollapsed
-      )
-    );
-  };
-
-  const handleDragPointerEnd = (e: React.PointerEvent<HTMLElement>) => {
-    if (dragSessionRef.current?.pointerId === e.pointerId) {
-      dragSessionRef.current = null;
-      setDragging(false);
-    }
-  };
-
-  const handleHandleKeyDown = (e: React.KeyboardEvent<HTMLButtonElement>) => {
-    const step = e.shiftKey ? 48 : 16;
-    if (e.key === "ArrowLeft") {
-      e.preventDefault();
-      setFloatRect((prev) => clampFloatRect({ ...prev, left: prev.left - step }, floatCollapsed));
-      announce("悬浮窗已向左移动");
-    } else if (e.key === "ArrowRight") {
-      e.preventDefault();
-      setFloatRect((prev) => clampFloatRect({ ...prev, left: prev.left + step }, floatCollapsed));
-      announce("悬浮窗已向右移动");
-    } else if (e.key === "ArrowUp") {
-      e.preventDefault();
-      setFloatRect((prev) => clampFloatRect({ ...prev, top: prev.top - step }, floatCollapsed));
-      announce("悬浮窗已向上移动");
-    } else if (e.key === "ArrowDown") {
-      e.preventDefault();
-      setFloatRect((prev) => clampFloatRect({ ...prev, top: prev.top + step }, floatCollapsed));
-      announce("悬浮窗已向下移动");
-    }
-  };
-
-  // Bottom-right resize grip handlers
-  const handleResizePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (e.button !== 0 || floatCollapsed) return;
-    e.stopPropagation();
-    resizeSessionRef.current = {
-      pointerId: e.pointerId,
-      startX: e.clientX,
-      startY: e.clientY,
-      startW: floatRect.width,
-      startH: floatRect.height,
-    };
-    try {
-      e.currentTarget.setPointerCapture(e.pointerId);
-    } catch {}
-  };
-
-  const handleResizePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
-    const sess = resizeSessionRef.current;
-    if (!sess || sess.pointerId !== e.pointerId) return;
-    const nextW = sess.startW + (e.clientX - sess.startX);
-    const nextH = sess.startH + (e.clientY - sess.startY);
-    setFloatRect((prev) =>
-      clampFloatRect(
-        {
-          ...prev,
-          width: Math.round(nextW),
-          height: Math.round(nextH),
-        },
-        false
-      )
-    );
-  };
-
-  const handleResizePointerEnd = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (resizeSessionRef.current?.pointerId === e.pointerId) {
-      resizeSessionRef.current = null;
-    }
-  };
-
-  const snapFloatCorner = (corner: "center" | "top-right" | "bottom-right") => {
-    const vw = typeof window !== "undefined" ? window.innerWidth : 1440;
-    const vh = typeof window !== "undefined" ? window.innerHeight : 900;
-    setFloatRect((prev) => {
-      const effW = floatCollapsed ? 240 : prev.width;
-      const effH = floatCollapsed ? 40 : prev.height;
-      const nextPos =
-        corner === "center"
-          ? { left: Math.round((vw - effW) / 2), top: Math.round((vh - effH) / 2) }
-          : corner === "top-right"
-            ? { left: vw - effW - 20, top: 20 }
-            : { left: vw - effW - 20, top: vh - effH - 20 };
-      return clampFloatRect({ ...prev, ...nextPos }, floatCollapsed);
-    });
-    announce(corner === "center" ? "悬浮窗已居中" : corner === "top-right" ? "悬浮窗已停靠右上角" : "悬浮窗已停靠右下角");
-  };
 
   const displays = state?.displays ?? [];
   const bgDisplay = displays.find((d) => d.id !== 0 && d.isDshBackground);
@@ -691,8 +250,8 @@ export function BridgePanel(_props: BridgePanelProps) {
     link.download = `phone-screen-${Date.now()}.png`;
     link.target = "_blank";
     link.click();
-    showNotice("已触发手机截屏下载");
-  }, [activeDisplayId, showNotice]);
+    showSharedNotice("已触发手机截屏下载");
+  }, [activeDisplayId]);
 
   const renderBottomNavBar = () => (
     <div className="dshgb-bottombar">
@@ -701,7 +260,7 @@ export function BridgePanel(_props: BridgePanelProps) {
         className="dshgb-bottom-btn"
         onClick={() => {
           if (controlMode !== "takeover") {
-            showNotice("请先开启「接管」(Ctrl+Shift+T)");
+            showSharedNotice("请先开启「接管」(Ctrl+Shift+T)");
             return;
           }
           sendControl({ type: "key", keyCode: 4 });
@@ -714,7 +273,7 @@ export function BridgePanel(_props: BridgePanelProps) {
         className="dshgb-bottom-btn"
         onClick={() => {
           if (controlMode !== "takeover") {
-            showNotice("请先开启「接管」(Ctrl+Shift+T)");
+            showSharedNotice("请先开启「接管」(Ctrl+Shift+T)");
             return;
           }
           sendControl({ type: "key", keyCode: 3 });
@@ -727,7 +286,7 @@ export function BridgePanel(_props: BridgePanelProps) {
         className="dshgb-bottom-btn"
         onClick={() => {
           if (controlMode !== "takeover") {
-            showNotice("请先开启「接管」(Ctrl+Shift+T)");
+            showSharedNotice("请先开启「接管」(Ctrl+Shift+T)");
             return;
           }
           sendControl({ type: "key", keyCode: 187 });
@@ -740,11 +299,11 @@ export function BridgePanel(_props: BridgePanelProps) {
         className="dshgb-bottom-btn"
         onClick={() => {
           if (controlMode !== "takeover") {
-            showNotice("请先开启「接管」(Ctrl+Shift+T)");
+            showSharedNotice("请先开启「接管」(Ctrl+Shift+T)");
             return;
           }
           const next = !screenAwake;
-          setScreenAwake(next);
+          setSharedScreenAwake(next);
           sendControl({ type: "screen-power", on: next });
         }}
       >
@@ -756,83 +315,8 @@ export function BridgePanel(_props: BridgePanelProps) {
     </div>
   );
 
-  const renderActiveCanvasStage = (inFloating: boolean) => (
-    <div style={{ position: "relative", flex: 1, minHeight: 0, display: "flex" }}>
-      <ScreenCanvas
-        registerFrameHandler={registerFrameHandler}
-        controlMode={controlMode}
-        onSendControl={sendControl}
-        onRequestTakeover={() => void switchControlMode("takeover")}
-        onRequestKeyframe={requestKeyframe}
-        onSoftReconnect={softReconnectWs}
-        onRetryScreen={() => {
-          void runAction(async () => {
-            await retryScreen();
-          });
-        }}
-        onFpsChange={setLiveFps}
-        onDimensionsChange={setVideoDims}
-        state={supState}
-        activeDisplayId={activeDisplayId}
-        activeScreenTransport={state?.activeScreenTransport ?? null}
-        scrcpyAvailable={state?.scrcpyAvailable ?? true}
-        scrcpyServerPath={state?.scrcpyServerPath}
-        scrcpyAvailableReason={state?.scrcpyAvailableReason ?? null}
-        screenError={state?.screenError ?? null}
-        statusDetail={state?.statusDetail ?? null}
-      />
-
-      {/* Smart landscape hint capsule ONLY in narrow sidebar mode */}
-      {!inFloating && supState === "ready" && isLandscape && !landscapeHintDismissed && (
-        <div className="dshgb-landscape-hint" onClick={(e) => e.stopPropagation()}>
-          <span>横屏画面</span>
-          <button
-            type="button"
-            className="dshgb-landscape-hint-action"
-            onClick={() => openInPageFloat()}
-          >
-            弹出悬浮窗
-          </button>
-          <button
-            type="button"
-            className="dshgb-landscape-hint-close"
-            aria-label="关闭横屏提示"
-            onClick={() => setLandscapeHintDismissed(true)}
-          >
-            ×
-          </button>
-        </div>
-      )}
-
-      {/* Optional manual display switch capsule (ONLY shown when dsh-Go virtual background display exists) */}
-      {bgDisplay && (
-        <div className="dshgb-display-capsule">
-          <button
-            type="button"
-            className={`dshgb-capsule-btn ${activeDisplayId === 0 ? "active" : ""}`}
-            onClick={() => void runAction(() => setActiveDisplay(0))}
-          >
-            主屏
-          </button>
-          <button
-            type="button"
-            className={`dshgb-capsule-btn ${activeDisplayId === bgDisplay.id ? "active" : ""}`}
-            onClick={() => void runAction(() => setActiveDisplay(bgDisplay.id))}
-          >
-            AI 后台屏
-          </button>
-        </div>
-      )}
-    </div>
-  );
-
   return (
     <div className="dshgb-panel">
-      {/* Screen-reader live region for draggable floating window announcements */}
-      <div className="dshgb-sr-only" aria-live="polite">
-        {liveAnnouncement}
-      </div>
-
       {/* 1. Single-row Minimalist Top Bar */}
       <div className="dshgb-topbar">
         <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0, flex: 1 }}>
@@ -842,7 +326,10 @@ export function BridgePanel(_props: BridgePanelProps) {
             className="dshgb-ghost-btn"
             aria-haspopup="menu"
             aria-expanded={menuOpen}
-            onClick={() => setMenuOpen((v) => !v)}
+            onClick={() => {
+              setAudioMenuOpen(false);
+              setMenuOpen((v) => !v);
+            }}
             style={{ minWidth: 0, maxWidth: "56%" }}
           >
             <PhoneIcon size={14} />
@@ -928,7 +415,7 @@ export function BridgePanel(_props: BridgePanelProps) {
             onClick={() => {
               const next: ControlMode = controlMode === "takeover" ? "view-only" : "takeover";
               void switchControlMode(next).catch((err) => {
-                showNotice(err instanceof Error ? err.message : String(err));
+                showSharedNotice(err instanceof Error ? err.message : String(err));
               });
             }}
           >
@@ -964,13 +451,13 @@ export function BridgePanel(_props: BridgePanelProps) {
         </div>
       )}
 
-      {/* Compact Popover Menu */}
+      {/* Simplified Device & Connection Popover Menu (no duplicate audio/window controls) */}
       {menuOpen && (
         <div ref={popoverRef} className="dshgb-popover" role="menu">
           {connectedDevices.length > 0 && (
             <>
               <div className="dshgb-menu-section">
-                已配对手机{connectedDevices.length > 1 ? "（点击切换投屏）" : ""}
+                已配对手机{connectedDevices.length > 1 ? "（点击切换）" : ""}
               </div>
               {connectedDevices.map((dev) => {
                 const toneColor =
@@ -982,38 +469,33 @@ export function BridgePanel(_props: BridgePanelProps) {
                       ? "连接中…"
                       : "已断开";
                 return (
-                  <div
+                  <button
                     key={dev.deviceId}
-                    style={{ display: "flex", alignItems: "center", gap: 4 }}
+                    type="button"
+                    className="dshgb-menu-item"
+                    onClick={() => {
+                      if (dev.deviceId !== activeDeviceId) {
+                        void runAction(async () => {
+                          await switchActiveDevice(dev.deviceId);
+                          showSharedNotice(`已切换投屏至「${dev.deviceName}」`);
+                        });
+                      }
+                      setMenuOpen(false);
+                    }}
                   >
-                    <button
-                      type="button"
-                      className="dshgb-menu-item"
-                      style={{ flex: 1, minWidth: 0 }}
-                      onClick={() => {
-                        if (dev.deviceId !== activeDeviceId) {
-                          void runAction(async () => {
-                            await switchActiveDevice(dev.deviceId);
-                            showNotice(`已切换投屏至「${dev.deviceName}」`);
-                          });
-                        }
-                        setMenuOpen(false);
-                      }}
-                    >
-                      <span className="dshgb-menu-item-col" style={{ flex: 1 }}>
-                        <span style={{ display: "flex", alignItems: "center", gap: 5 }}>
-                          <span style={{ width: 6, height: 6, borderRadius: 999, background: toneColor, flexShrink: 0 }} />
-                          <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                            {dev.deviceName}
-                          </span>
-                        </span>
-                        <span className="dshgb-menu-item-sub">
-                          {transportText} · Subagent: phone_agent_{dev.deviceSlug}
+                    <span className="dshgb-menu-item-col" style={{ flex: 1 }}>
+                      <span style={{ display: "flex", alignItems: "center", gap: 5 }}>
+                        <span style={{ width: 6, height: 6, borderRadius: 999, background: toneColor, flexShrink: 0 }} />
+                        <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                          {dev.deviceName}
                         </span>
                       </span>
-                      {dev.deviceId === activeDeviceId && <CheckIcon />}
-                    </button>
-                  </div>
+                      <span className="dshgb-menu-item-sub">
+                        {transportText} · phone_agent_{dev.deviceSlug}
+                      </span>
+                    </span>
+                    {dev.deviceId === activeDeviceId && <CheckIcon />}
+                  </button>
                 );
               })}
               <button
@@ -1031,93 +513,50 @@ export function BridgePanel(_props: BridgePanelProps) {
             </>
           )}
 
+          {/* Compact 1-row Segmented Control for Tool Scope */}
           <div className="dshgb-menu-section">协作范围</div>
-          <button
-            type="button"
-            className="dshgb-menu-item"
-            onClick={() => {
-              void runAction(() => setToolScope("phone-only"));
-              setMenuOpen(false);
-            }}
-          >
-            <span>仅控制手机</span>
-            {toolScope === "phone-only" && <CheckIcon />}
-          </button>
-          <button
-            type="button"
-            className="dshgb-menu-item"
-            onClick={() => {
-              void runAction(() => setToolScope("collaborate"));
-              setMenuOpen(false);
-            }}
-          >
-            <span>跨端协作（含 PC 工具）</span>
-            {toolScope === "collaborate" && <CheckIcon />}
-          </button>
-
-          {supState === "ready" && (
-            <>
-              <div className="dshgb-menu-divider" />
-              <div className="dshgb-menu-section">窗口模式</div>
-              <button
-                type="button"
-                className="dshgb-menu-item"
-                onClick={() => {
-                  dockToSidebar();
-                  setMenuOpen(false);
-                }}
-              >
-                <span>右侧边栏停靠</span>
-                {displayMode === "sidebar" && <CheckIcon />}
-              </button>
-              <button
-                type="button"
-                className="dshgb-menu-item"
-                onClick={() => {
-                  openInPageFloat();
-                  setMenuOpen(false);
-                }}
-              >
-                <span>页内自由悬浮窗</span>
-                {displayMode === "floating" && <CheckIcon />}
-              </button>
-              <button
-                type="button"
-                className="dshgb-menu-item"
-                onClick={() => {
-                  void openPipMode();
-                  setMenuOpen(false);
-                }}
-              >
-                <span>{isDocumentPiPSupported() ? "桌面置顶小窗 (PiP)" : "独立弹出小窗"}</span>
-                {displayMode === "pip" && <CheckIcon />}
-              </button>
-
-              <div className="dshgb-menu-divider" />
-              <div className="dshgb-menu-section">声音输出</div>
-              {AUDIO_MODE_OPTIONS.map((opt) => (
-                <button
-                  key={opt.id}
-                  type="button"
-                  className="dshgb-menu-item"
-                  disabled={busy}
-                  onClick={() => {
-                    setMenuOpen(false);
-                    void handleSelectAudioMode(opt.id);
-                  }}
-                >
-                  <span className="dshgb-menu-item-col">
-                    <span>{opt.title}</span>
-                    <span className="dshgb-menu-item-sub">{opt.desc}</span>
-                  </span>
-                  {audioMode === opt.id && <CheckIcon />}
-                </button>
-              ))}
-              {audioError && <div className="dshgb-audio-error">{audioError}</div>}
-            </>
-          )}
+          <div style={{ display: "flex", gap: 4, padding: "2px 6px 4px" }}>
+            <button
+              type="button"
+              className={`dshgb-ghost-btn ${toolScope === "phone-only" ? "active" : ""}`}
+              style={{ flex: 1, justifyContent: "center", height: 28, fontSize: 12 }}
+              disabled={busy}
+              onClick={() => {
+                void runAction(() => setToolScope("phone-only"));
+                setMenuOpen(false);
+              }}
+            >
+              仅控手机
+            </button>
+            <button
+              type="button"
+              className={`dshgb-ghost-btn ${toolScope === "collaborate" ? "active" : ""}`}
+              style={{ flex: 1, justifyContent: "center", height: 28, fontSize: 12 }}
+              disabled={busy}
+              onClick={() => {
+                void runAction(() => setToolScope("collaborate"));
+                setMenuOpen(false);
+              }}
+            >
+              跨端协作
+            </button>
+          </div>
 
           <div className="dshgb-menu-divider" />
+
+          {supState === "ready" && displayMode !== "pip" && (
+            <button
+              type="button"
+              className="dshgb-menu-item"
+              onClick={() => {
+                setMenuOpen(false);
+                void requestOpenPipMode();
+              }}
+            >
+              <span>{isDocumentPiPSupported() ? "桌面置顶小窗 (PiP)" : "独立弹出小窗"}</span>
+            </button>
+          )}
+
           {supState === "disconnected" && (
             <button
               type="button"
@@ -1126,7 +565,7 @@ export function BridgePanel(_props: BridgePanelProps) {
               onClick={() => {
                 void runAction(async () => {
                   await connect();
-                  showNotice("正在连接已配对手机…");
+                  showSharedNotice("正在连接已配对手机…");
                 });
                 setMenuOpen(false);
               }}
@@ -1134,6 +573,7 @@ export function BridgePanel(_props: BridgePanelProps) {
               <span>连接手机</span>
             </button>
           )}
+
           {(supState === "ready" || supState === "connecting") && (
             <>
               <button
@@ -1142,38 +582,8 @@ export function BridgePanel(_props: BridgePanelProps) {
                 disabled={busy}
                 onClick={() => {
                   void runAction(async () => {
-                    await retryScreen();
-                    showNotice("已触发重新拉起投屏");
-                  });
-                  setMenuOpen(false);
-                }}
-              >
-                <span>重试投屏流</span>
-              </button>
-              {supState === "ready" && (
-                <button
-                  type="button"
-                  className="dshgb-menu-item"
-                  disabled={busy}
-                  onClick={() => {
-                    void runAction(async () => {
-                      await endPhoneRun("other");
-                      showNotice("已通知手机端关闭控制悬浮条");
-                    });
-                    setMenuOpen(false);
-                  }}
-                >
-                  <span>关闭手机控制悬浮条</span>
-                </button>
-              )}
-              <button
-                type="button"
-                className="dshgb-menu-item"
-                disabled={busy}
-                onClick={() => {
-                  void runAction(async () => {
                     await reconnect();
-                    showNotice("已触发重新连接");
+                    showSharedNotice("已重新连接并刷新投屏流");
                   });
                   setMenuOpen(false);
                 }}
@@ -1187,7 +597,7 @@ export function BridgePanel(_props: BridgePanelProps) {
                 onClick={() => {
                   void runAction(async () => {
                     await disconnect();
-                    showNotice("已断开手机连接（配对授权已保留）");
+                    showSharedNotice("已断开手机连接（配对授权已保留）");
                   });
                   setMenuOpen(false);
                 }}
@@ -1206,7 +616,7 @@ export function BridgePanel(_props: BridgePanelProps) {
               onClick={() => {
                 void runAction(async () => {
                   await unpair({ revokeOnPhone: true });
-                  showNotice("已解除配对");
+                  showSharedNotice("已解除配对");
                 });
                 setMenuOpen(false);
               }}
@@ -1243,7 +653,7 @@ export function BridgePanel(_props: BridgePanelProps) {
               void runAction(async () => {
                 await pairUsb(undefined, true);
                 setAddPhoneOpen(false);
-                showNotice("新 USB 手机已配对并设为当前投屏");
+                showSharedNotice("新 USB 手机已配对并设为当前投屏");
               });
             }}
           >
@@ -1259,7 +669,7 @@ export function BridgePanel(_props: BridgePanelProps) {
                 setAddPairAddr("");
                 setAddPairCode("");
                 setAddPhoneOpen(false);
-                showNotice("新无线手机已配对并设为当前投屏");
+                showSharedNotice("新无线手机已配对并设为当前投屏");
               });
             }}
           >
@@ -1331,7 +741,7 @@ export function BridgePanel(_props: BridgePanelProps) {
                 onClick={() =>
                   void runAction(async () => {
                     await connect();
-                    showNotice("正在连接手机…");
+                    showSharedNotice("正在连接手机…");
                   })
                 }
               >
@@ -1344,7 +754,7 @@ export function BridgePanel(_props: BridgePanelProps) {
                 onClick={() =>
                   void runAction(async () => {
                     await unpair({ revokeOnPhone: true });
-                    showNotice("已解除配对");
+                    showSharedNotice("已解除配对");
                   })
                 }
               >
@@ -1358,14 +768,14 @@ export function BridgePanel(_props: BridgePanelProps) {
               {displayMode === "pip" ? "手机屏幕正在桌面置顶小窗中显示" : "手机屏幕正在页内悬浮窗中显示"}
             </div>
             <div style={{ fontSize: 12, color: "var(--dsw-alias-label-tertiary, #61666b)", maxWidth: 260 }}>
-              悬浮窗支持自由拖拽、缩放并自动适配横竖屏比例，点击下方按钮可随时切换或收回侧边栏。
+              切换标签页或关闭右侧边栏时悬浮窗与小窗仍会保持显示，点击下方按钮可随时切换或收回。
             </div>
             <div style={{ display: "flex", gap: 8, marginTop: 6, flexWrap: "wrap", justifyContent: "center" }}>
               <button type="button" className="dshgb-btn-primary" onClick={dockToSidebar}>
                 收回侧边栏
               </button>
               {displayMode === "floating" ? (
-                <button type="button" className="dshgb-btn-outline" onClick={() => void openPipMode()}>
+                <button type="button" className="dshgb-btn-outline" onClick={() => void requestOpenPipMode()}>
                   {isDocumentPiPSupported() ? "切到置顶小窗 (PiP)" : "独立弹出小窗"}
                 </button>
               ) : (
@@ -1376,7 +786,71 @@ export function BridgePanel(_props: BridgePanelProps) {
             </div>
           </div>
         ) : (
-          renderActiveCanvasStage(false)
+          <div style={{ position: "relative", flex: 1, minHeight: 0, display: "flex" }}>
+            <ScreenCanvas
+              registerFrameHandler={registerFrameHandler}
+              controlMode={controlMode}
+              onSendControl={sendControl}
+              onRequestTakeover={() => void switchControlMode("takeover")}
+              onRequestKeyframe={requestKeyframe}
+              onSoftReconnect={softReconnectWs}
+              onRetryScreen={() => {
+                void runAction(async () => {
+                  await retryScreen();
+                });
+              }}
+              onFpsChange={setSharedLiveFps}
+              onDimensionsChange={setSharedVideoDims}
+              state={supState}
+              activeDisplayId={activeDisplayId}
+              activeScreenTransport={state?.activeScreenTransport ?? null}
+              scrcpyAvailable={state?.scrcpyAvailable ?? true}
+              scrcpyServerPath={state?.scrcpyServerPath}
+              scrcpyAvailableReason={state?.scrcpyAvailableReason ?? null}
+              screenError={state?.screenError ?? null}
+              statusDetail={state?.statusDetail ?? null}
+            />
+
+            {supState === "ready" && isLandscape && !landscapeHintDismissed && (
+              <div className="dshgb-landscape-hint" onClick={(e) => e.stopPropagation()}>
+                <span>横屏画面</span>
+                <button
+                  type="button"
+                  className="dshgb-landscape-hint-action"
+                  onClick={() => openInPageFloat()}
+                >
+                  弹出悬浮窗
+                </button>
+                <button
+                  type="button"
+                  className="dshgb-landscape-hint-close"
+                  aria-label="关闭横屏提示"
+                  onClick={() => setLandscapeHintDismissed(true)}
+                >
+                  ×
+                </button>
+              </div>
+            )}
+
+            {bgDisplay && (
+              <div className="dshgb-display-capsule">
+                <button
+                  type="button"
+                  className={`dshgb-capsule-btn ${activeDisplayId === 0 ? "active" : ""}`}
+                  onClick={() => void runAction(() => setActiveDisplay(0))}
+                >
+                  主屏
+                </button>
+                <button
+                  type="button"
+                  className={`dshgb-capsule-btn ${activeDisplayId === bgDisplay.id ? "active" : ""}`}
+                  onClick={() => void runAction(() => setActiveDisplay(bgDisplay.id))}
+                >
+                  AI 后台屏
+                </button>
+              </div>
+            )}
+          </div>
         )}
 
         {state?.handoffAlert && (
@@ -1404,7 +878,7 @@ export function BridgePanel(_props: BridgePanelProps) {
               type="button"
               className="dshgb-btn-primary"
               style={{ height: 26, padding: "0 10px", fontSize: 12 }}
-              onClick={() => void audioPlayerRef.current?.unlock()}
+              onClick={() => void requestUnlockAudio()}
             >
               开启声音
             </button>
@@ -1423,195 +897,6 @@ export function BridgePanel(_props: BridgePanelProps) {
 
       {/* 3. Native Bottom Navigation Bar (only when docked in sidebar) */}
       {supState === "ready" && displayMode === "sidebar" && renderBottomNavBar()}
-
-      {/* 4. In-Page Top-Layer Floating Window (popover="manual" + fixed fallback) */}
-      {displayMode === "floating" && supState !== "unpaired" && supState !== "revoked" && supState !== "disconnected" && (
-        <div
-          ref={floatWinRef}
-          {...({ popover: "manual" } as Record<string, unknown>)}
-          className="dshgb-floating-window"
-          data-testid="dshgb-floating-window"
-          style={{
-            left: `${floatRect.left}px`,
-            top: `${floatRect.top}px`,
-            width: floatCollapsed ? "260px" : `${floatRect.width}px`,
-            height: floatCollapsed ? "40px" : `${floatRect.height}px`,
-          }}
-        >
-          <div
-            className={`dshgb-floating-header ${dragging ? "dragging" : ""}`}
-            onPointerDown={handleDragPointerDown}
-            onPointerMove={handleDragPointerMove}
-            onPointerUp={handleDragPointerEnd}
-            onPointerCancel={handleDragPointerEnd}
-            onLostPointerCapture={handleDragPointerEnd}
-          >
-            <div style={{ display: "flex", alignItems: "center", gap: 4, minWidth: 0, flex: 1 }}>
-              <button
-                type="button"
-                className={`dshgb-drag-handle ${dragging ? "dragging" : ""}`}
-                aria-label="拖动手机悬浮窗，可使用方向键移动，Shift 加方向键大步移动"
-                title="拖动移动窗口（聚焦后可用方向键微调）"
-                onKeyDown={handleHandleKeyDown}
-              >
-                <GripDotsIcon size={13} />
-                <span style={{ overflow: "hidden", textOverflow: "ellipsis", maxWidth: 110 }}>{deviceTitle}</span>
-              </button>
-              <span className={`dshgb-status-pill ${statusTone}`}>{statusCapsuleText}</span>
-            </div>
-
-            <div style={{ display: "flex", alignItems: "center", gap: 2, flexShrink: 0 }}>
-              {!floatCollapsed && (
-                <>
-                  {connectedDevices.length > 1 && (
-                    <select
-                      aria-label="切换悬浮窗手机"
-                      className="dshgb-quality-select"
-                      style={{ height: 24, fontSize: 11, maxWidth: 96 }}
-                      value={activeDeviceId || ""}
-                      disabled={busy}
-                      onChange={(e) => {
-                        const id = e.target.value;
-                        if (id) void runAction(() => switchActiveDevice(id).then(() => {}));
-                      }}
-                    >
-                      {connectedDevices.map((d) => (
-                        <option key={d.deviceId} value={d.deviceId}>
-                          {d.deviceName}
-                        </option>
-                      ))}
-                    </select>
-                  )}
-                  <select
-                    aria-label="声音输出模式"
-                    className="dshgb-quality-select"
-                    style={{ height: 24, fontSize: 11 }}
-                    value={audioMode}
-                    disabled={busy}
-                    onChange={(e) => {
-                      const next = e.target.value as AudioOutputMode;
-                      void handleSelectAudioMode(next);
-                    }}
-                  >
-                    {AUDIO_MODE_OPTIONS.map((opt) => (
-                      <option key={opt.id} value={opt.id}>
-                        {opt.shortLabel}
-                      </option>
-                    ))}
-                  </select>
-                  <button
-                    type="button"
-                    className={`dshgb-ghost-btn ${controlMode === "takeover" ? "active" : ""}`}
-                    style={{ height: 24, padding: "0 6px", fontSize: 11.5 }}
-                    title="接管操作 (Ctrl+Shift+T)"
-                    onClick={() => {
-                      const next: ControlMode = controlMode === "takeover" ? "view-only" : "takeover";
-                      void switchControlMode(next).catch((err) => {
-                        showNotice(err instanceof Error ? err.message : String(err));
-                      });
-                    }}
-                  >
-                    {controlMode === "takeover" ? "接管中" : "接管"}
-                  </button>
-                  <button
-                    type="button"
-                    className="dshgb-ghost-btn"
-                    style={{ height: 24, padding: "0 6px", fontSize: 11.5 }}
-                    title="弹出系统级桌面置顶小窗 (Document Picture-in-Picture)"
-                    onClick={() => void openPipMode()}
-                  >
-                    置顶小窗
-                  </button>
-                  <button
-                    type="button"
-                    className="dshgb-ghost-btn"
-                    style={{ height: 24, padding: "0 5px", fontSize: 11.5 }}
-                    title="悬浮窗位置与快捷键帮助"
-                    onClick={() => setShowFloatHelp((v) => !v)}
-                  >
-                    ?
-                  </button>
-                </>
-              )}
-              <button
-                type="button"
-                className="dshgb-ghost-btn"
-                style={{ height: 24, padding: "0 6px", fontSize: 11.5 }}
-                title={floatCollapsed ? "展开悬浮窗" : "折叠成迷你条"}
-                onClick={() => {
-                  const nextCollapsed = !floatCollapsed;
-                  setFloatCollapsed(nextCollapsed);
-                  setFloatRect((prev) => clampFloatRect(prev, nextCollapsed));
-                }}
-              >
-                {floatCollapsed ? "展开" : "折叠"}
-              </button>
-              <button
-                type="button"
-                className="dshgb-ghost-btn"
-                style={{ height: 24, padding: "0 6px", fontSize: 11.5 }}
-                title="收回右侧边栏"
-                onClick={dockToSidebar}
-              >
-                收回
-              </button>
-            </div>
-          </div>
-
-          {!floatCollapsed && showFloatHelp && (
-            <div
-              style={{
-                padding: "6px 10px",
-                fontSize: 11.5,
-                display: "flex",
-                alignItems: "center",
-                justifyContent: "space-between",
-                gap: 8,
-                flexWrap: "wrap",
-                borderBottom: "1px solid var(--dsw-alias-border-l2, rgba(0, 0, 0, 0.08))",
-                background: "var(--dsw-alias-bg-layer-2, #ffffff)",
-              }}
-            >
-              <span style={{ color: "var(--dsw-alias-label-secondary, #4f5562)" }}>
-                聚焦拖动手柄后可用方向键微调（Shift+方向键大步移动），右下角可拉伸缩放。
-              </span>
-              <div style={{ display: "flex", gap: 4 }}>
-                <button type="button" className="dshgb-ghost-btn" style={{ height: 22, fontSize: 11 }} onClick={() => snapFloatCorner("center")}>
-                  居中
-                </button>
-                <button type="button" className="dshgb-ghost-btn" style={{ height: 22, fontSize: 11 }} onClick={() => snapFloatCorner("top-right")}>
-                  右上
-                </button>
-                <button type="button" className="dshgb-ghost-btn" style={{ height: 22, fontSize: 11 }} onClick={() => snapFloatCorner("bottom-right")}>
-                  右下
-                </button>
-              </div>
-            </div>
-          )}
-
-          {!floatCollapsed && (
-            <>
-              <div className="dshgb-stage-wrap" style={{ padding: "6px 8px 4px" }}>
-                {renderActiveCanvasStage(true)}
-              </div>
-              {renderBottomNavBar()}
-              <div
-                className="dshgb-resize-grip"
-                title="拖拽调整悬浮窗大小"
-                onPointerDown={handleResizePointerDown}
-                onPointerMove={handleResizePointerMove}
-                onPointerUp={handleResizePointerEnd}
-                onPointerCancel={handleResizePointerEnd}
-              >
-                <svg width="10" height="10" viewBox="0 0 10 10" stroke="currentColor" strokeWidth="1.2" aria-hidden="true">
-                  <line x1="9" y1="3" x2="3" y2="9" />
-                  <line x1="9" y1="6.5" x2="6.5" y2="9" />
-                </svg>
-              </div>
-            </>
-          )}
-        </div>
-      )}
     </div>
   );
 }

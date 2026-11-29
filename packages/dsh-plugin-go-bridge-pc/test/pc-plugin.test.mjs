@@ -330,10 +330,9 @@ test("mountMirrorPresetForController: intercepts agent/pre-step, forwards image,
     },
   };
 
-  let createdCb = null;
   const ctx = {
     on(ev, cb) {
-      if (ev === "agent/created") createdCb = cb;
+      if (ev === "agent/pre-step") preStepHooks.push(cb);
       return () => {};
     },
     get(k) {
@@ -360,8 +359,6 @@ test("mountMirrorPresetForController: intercepts agent/pre-step, forwards image,
 
   const handle = mountMirrorPresetForController(ctx, mockController);
   try {
-    assert.ok(typeof createdCb === "function");
-    createdCb({ agent: fakeAgent });
     assert.equal(preStepHooks.length, 1);
 
     let nextCalled = false;
@@ -663,6 +660,20 @@ test("wrapped lib/client.js loads in window.__ModuleLoader__ and exposes isDshGo
   assert.equal(modExports.isDshGoPresetId?.("dsh-go"), true);
   assert.equal(modExports.isDshGoPresetId?.("dsh-go-mirror"), true);
   assert.equal(modExports.isDshGoPresetId?.("default"), false);
+
+  const injectedSlots = [];
+  modExports.apply({
+    sidebarRightTabs: { register: () => () => {} },
+    slots: {
+      inject: (slotName) => {
+        injectedSlots.push(slotName);
+        return () => {};
+      },
+      register: () => () => {},
+    },
+  });
+  assert.ok(injectedSlots.includes("sidebar.right.pane.tab"), "must register right sidebar tab");
+  assert.ok(injectedSlots.includes("shell.overlay"), "must register persistent shell.overlay for floating/PiP");
 });
 
 test("Regressions (P0 missing jar diagnostics, P1 lossless JSON status, P3 live system prompt & overlay auto-dismiss)", async () => {

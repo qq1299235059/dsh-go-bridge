@@ -148,24 +148,26 @@ export function mountMirrorPresetForController(
   controller: MirrorControllerLike
 ): { dispose: () => void } {
   const disposers: Array<() => void> = [];
-  const hookedAgents = new WeakSet<object>();
   let attemptCounter = 0;
 
   const getAttachments = (): MirrorAttachmentsLike | undefined =>
     ctx.get?.("attachments") as MirrorAttachmentsLike | undefined;
 
-  const attachAgent = (agent: AgentLike) => {
-    if (!agent || typeof agent !== "object" || hookedAgents.has(agent)) return;
-    if (typeof agent.ctx?.on !== "function") return;
-    hookedAgents.add(agent);
-
-    const disposePreStep = agent.ctx.on(
+  if (typeof ctx.on === "function") {
+    const disposePreStep = ctx.on(
       "agent/pre-step",
-      async (payload, next) => {
+      async (rawPayload: unknown, rawNext: unknown) => {
+        const payload = (rawPayload && typeof rawPayload === "object" ? rawPayload : {}) as Record<string, unknown>;
+        const next = typeof rawNext === "function" ? (rawNext as () => Promise<Record<string, unknown>>) : undefined;
+        const agent = payload.agent as AgentLike | undefined;
+        if (!agent?.session || typeof agent.session.append !== "function") {
+          return next ? next() : { kind: "enter", messages: [] };
+        }
+
         const rawMessages = Array.isArray(payload.messages) ? (payload.messages as Array<Record<string, unknown>>) : [];
         const userMessages = rawMessages.filter(isRealUserMessage);
         if (userMessages.length === 0) {
-          return next();
+          return next ? next() : { kind: "enter", messages: [] };
         }
 
         const signal = payload.signal as AbortSignal | undefined;
@@ -403,22 +405,8 @@ export function mountMirrorPresetForController(
       { prepend: true }
     );
 
-    disposers.push(disposePreStep);
-  };
-
-  if (typeof ctx.on === "function") {
-    disposers.push(
-      ctx.on("agent/created", (...args: unknown[]) => {
-        const payload = args[0] as { agent?: AgentLike } | undefined;
-        if (payload?.agent) attachAgent(payload.agent);
-      })
-    );
-  }
-
-  const existingAgents = ctx.get?.("agents") as { list?: () => AgentLike[] } | undefined;
-  if (existingAgents && typeof existingAgents.list === "function") {
-    for (const ag of existingAgents.list()) {
-      attachAgent(ag);
+    if (typeof disposePreStep === "function") {
+      disposers.push(disposePreStep);
     }
   }
 

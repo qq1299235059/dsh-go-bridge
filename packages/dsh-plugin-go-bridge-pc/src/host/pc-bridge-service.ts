@@ -793,6 +793,11 @@ export class PcBridgeService extends EventEmitter implements BridgeToolHost {
 
   async triggerReconnect(): Promise<BridgeSnapshotState> {
     await this.manager.triggerReconnect();
+    const activeId = this.manager.getActiveDeviceId();
+    const slot = activeId ? this.manager.getSlot(activeId) : null;
+    if (activeId && slot?.state === "ready" && slot.serial) {
+      await this.startScrcpy(activeId, slot.serial);
+    }
     return this.getState();
   }
 
