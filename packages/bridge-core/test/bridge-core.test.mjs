@@ -1132,3 +1132,166 @@ test("MultiDeviceManager dual-channel decoupling: pure LAN pair (zero ADB) -> on
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("AdbManager.connectEndpoint fails fast on unreachable TCP port without invoking adb; MultiDeviceManager prefers reachable LAN bridgeHost over cellular 10.x endpoint", async () => {
+  // 1. AdbManager TCP pre-check rejects closed/unreachable endpoint immediately without invoking adb.exe
+  const closedSrv = net.createServer();
+  await new Promise((r) => closedSrv.listen(0, "127.0.0.1", r));
+  const unusedPort = closedSrv.address().port;
+  await new Promise((r) => closedSrv.close(r));
+
+  const adb = new AdbManager({ adbPath: "mock-adb" });
+  let execCalled = false;
+  adb.ensureServer = async () => {
+    execCalled = true;
+  };
+  adb.execAdb = async () => {
+    execCalled = true;
+    return "connected";
+  };
+
+  const t0 = Date.now();
+  await assert.rejects(
+    () => adb.connectEndpoint(`127.0.0.1:${unusedPort}`, { precheckTimeoutMs: 400 }),
+    /端口不可达/
+  );
+  assert.equal(execCalled, false, "Must never invoke adb connect when TCP pre-check fails");
+  assert.ok(Date.now() - t0 < 1500, "Pre-check rejection must be fast");
+
+  // 2. MultiDeviceManager prefers slot.bridgeHost (192.168.0.103) over cellular 10.162.26.182 and deduplicates concurrent calls
+  const dir = mkdtempSync(join(tmpdir(), "dsh-cellular-guard-"));
+  const vault = new AuthVault({ filePath: join(dir, "vault.json"), cipher: new PlainFileCipher() });
+  const connectAttempts = [];
+  const onlineDevices = [];
+  let ensureCalls = 0;
+
+  const mockAdb = {
+    async listDevices() {
+      return [...onlineDevices];
+    },
+    async listMdnsServices() {
+      return [];
+    },
+    async connectEndpoint(ep) {
+      connectAttempts.push(ep);
+      if (ep === "192.168.0.103:41127") {
+        onlineDevices.push({
+          serial: ep,
+          state: "device",
+          transport: "wireless",
+          wlanIp: "192.168.0.103",
+          model: "V2338A",
+        });
+        return `connected to ${ep}`;
+      }
+      throw new Error(`unreachable ${ep}`);
+    },
+    async pinWirelessTcpipPort(serial, wlanIp, port = 5555) {
+      return { wlanIp, endpoint: `${wlanIp}:${port}`, pinned: true };
+    },
+    async removeForward() {},
+    async cleanupAllTunnels() {},
+  };
+
+  const mgr = new MultiDeviceManager({
+    adb: mockAdb,
+    vault,
+    autoPinTcpipPort: 5555,
+    enableDynamicPortScan: false,
+    createClient(port, token, _onErr, host = "127.0.0.1") {
+      const c = new EventEmitter();
+      c.host = host;
+      c.port = port;
+      c.setToken = () => {};
+      c.pingWithHealth = async () => ({
+        rttMs: 5,
+        health: {
+          v: 2,
+          ok: true,
+          bridgeInstanceId: "cell-phone-1",
+          deviceName: "V2338A",
+          pluginVersion: "0.2.0",
+          dshOrigin: null,
+          dshPort: 3080,
+          bridgePort: port,
+          lanDirectEnabled: true,
+          authModes: ["proxy"],
+          pairingActive: true,
+          pairedClientsCount: 1,
+          exposedToolsCount: 1,
+          selfCheck: {
+            checkedAt: Date.now(),
+            // Simulate an older phone plugin reporting cellular IP first!
+            lanIps: ["10.162.26.182", "192.168.0.103"],
+            vpnIps: [],
+            dshPort: 3080,
+            bridgePort: port,
+            adbStatus: {
+              enabled: true,
+              wirelessEnabled: true,
+              usbEnabled: false,
+              port: 41127,
+              kind: "tls",
+              endpoint: "10.162.26.182:41127",
+              checkedAt: Date.now(),
+            },
+          },
+        },
+      });
+      c.getHealth = async () => (await c.pingWithHealth()).health;
+      c.pair = async () => ({
+        bridgeInstanceId: "cell-phone-1",
+        deviceName: "V2338A",
+        clientId: "pc_c1",
+        clientToken: "dshgb_v1_cell_tok",
+        createdAt: Date.now(),
+        expiresAt: null,
+      });
+      c.listTools = async () => ({ rev: "1", tools: [] });
+      c.ensureWirelessAdb = async () => {
+        ensureCalls += 1;
+        return {
+          ok: true,
+          alreadyEnabled: true,
+          needsUserAction: false,
+          method: "already-enabled",
+          message: "ok",
+          adbStatus: {
+            enabled: true,
+            wirelessEnabled: true,
+            usbEnabled: false,
+            port: 41127,
+            kind: "tls",
+            endpoint: "10.162.26.182:41127",
+            checkedAt: Date.now(),
+          },
+        };
+      };
+      c.registerPcBeaconTarget = async () => ({ ok: true });
+      c.connectEvents = () => {};
+      c.close = () => {};
+      return c;
+    },
+  });
+
+  try {
+    await mgr.pairLanDirect("192.168.0.103:3089", "WXYZ-5678");
+    const [r1, r2] = await Promise.all([
+      mgr.ensureAdbReadyForDevice("cell-phone-1"),
+      mgr.ensureAdbReadyForDevice("cell-phone-1"),
+    ]);
+    assert.equal(r1.ok, true);
+    assert.equal(r2.ok, true);
+    assert.equal(r1.serial, "192.168.0.103:5555");
+    assert.ok(connectAttempts.includes("192.168.0.103:41127"), "Must connect via reachable bridgeHost 192.168.0.103:41127");
+    assert.equal(
+      connectAttempts.includes("10.162.26.182:41127"),
+      false,
+      "Must NEVER attempt unreachable cellular 10.162.26.182:41127 when bridgeHost is 192.168.0.103"
+    );
+    assert.equal(ensureCalls, 0, "Should already connect via normalized slot.phoneAdbStatus on bridgeHost");
+  } finally {
+    await mgr.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

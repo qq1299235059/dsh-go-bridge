@@ -1012,3 +1012,19 @@ test("LAN direct security boundary (RFC1918 whitelist, loopback-locked local-pai
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("filterAndSortLanAddresses excludes Android cellular rmnet/ccmni/clat interfaces and prioritizes wlan0", async () => {
+  const { filterAndSortLanAddresses } = await import("../lib/adb-shizuku-check.js");
+  const { lanIps, vpnIps } = filterAndSortLanAddresses({
+    lo: [{ address: "127.0.0.1", family: "IPv4", internal: true }],
+    rmnet_data0: [{ address: "10.162.26.182", family: "IPv4", internal: false }],
+    "v4-rmnet_data1": [{ address: "10.99.1.5", family: "IPv4", internal: false }],
+    ccmni0: [{ address: "10.12.34.56", family: "IPv4", internal: false }],
+    clat4: [{ address: "192.0.0.4", family: "IPv4", internal: false }],
+    dummy0: [{ address: "10.0.0.1", family: "IPv4", internal: false }],
+    tun0: [{ address: "100.64.0.9", family: "IPv4", internal: false }],
+    wlan0: [{ address: "192.168.0.103", family: "IPv4", internal: false }],
+  });
+  assert.deepEqual(lanIps, ["192.168.0.103"]);
+  assert.deepEqual(vpnIps, ["100.64.0.9"]);
+});

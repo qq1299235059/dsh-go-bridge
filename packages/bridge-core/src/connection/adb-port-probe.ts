@@ -243,10 +243,17 @@ export function verifyPhoneBeacon(
 
 export function getLocalLanIpv4Addresses(): string[] {
   const ifaces = networkInterfaces();
-  const ips: string[] = [];
+  const candidates: Array<{ address: string; priority: number }> = [];
   for (const [name, addrs] of Object.entries(ifaces)) {
     if (!Array.isArray(addrs)) continue;
-    if (/^(tun|tap|wg|tailscale|zt|utun|veth|docker|br-|virbr)/i.test(name)) continue;
+    if (
+      /^(tun|tap|wg|tailscale|zt|utun|veth|docker|br-|virbr|vethernet|vmware|virtualbox|vboxnet|clash|mihomo|meta|sing-box|loopback)/i.test(
+        name
+      ) ||
+      /(hyper-v|wsl|virtual|loopback|clash|mihomo|tailscale|wireguard)/i.test(name)
+    ) {
+      continue;
+    }
     for (const addr of addrs) {
       if (addr.internal || addr.family !== "IPv4") continue;
       if (
@@ -254,9 +261,19 @@ export function getLocalLanIpv4Addresses(): string[] {
         addr.address.startsWith("10.") ||
         /^172\.(1[6-9]|2\d|3[01])\./.test(addr.address)
       ) {
-        if (!ips.includes(addr.address)) ips.push(addr.address);
+        const tier = addr.address.startsWith("192.168.")
+          ? 0
+          : /^172\.(1[6-9]|2\d|3[01])\./.test(addr.address)
+            ? 1
+            : 2;
+        candidates.push({ address: addr.address, priority: tier });
       }
     }
+  }
+  candidates.sort((a, b) => a.priority - b.priority);
+  const ips: string[] = [];
+  for (const c of candidates) {
+    if (!ips.includes(c.address)) ips.push(c.address);
   }
   return ips;
 }

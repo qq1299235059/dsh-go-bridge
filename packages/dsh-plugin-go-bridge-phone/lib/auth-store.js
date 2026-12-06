@@ -33,6 +33,13 @@ export function defaultAuthStorePath() {
   return join(home, "dsh-go-pc-bridge", "auth.json");
 }
 
+function sanitizeDeviceName(raw) {
+  const s = typeof raw === "string" ? raw.trim() : "";
+  if (!s) return "";
+  if (/^(localhost|android|unknown|127\.0\.0\.1)$/i.test(s)) return "";
+  return s.slice(0, 64);
+}
+
 /**
  * Manages the phone's stable `bridgeInstanceId`, trusted loopback ADB pairing,
  * optional one-time pairing codes, and revocable persistent client tokens (SHA-256 hashed, mode 0600).
@@ -41,7 +48,11 @@ export class PhoneAuthStore {
   constructor(options = {}) {
     this.filePath = options.filePath ?? defaultAuthStorePath();
     this.tokenTtlDays = Number.isFinite(options.tokenTtlDays) ? Math.max(0, options.tokenTtlDays) : 0;
-    this.deviceName = options.deviceName || process.env.DSH_GO_DEVICE_NAME || hostname() || "Android dsh-Go";
+    this.deviceName =
+      sanitizeDeviceName(options.deviceName) ||
+      sanitizeDeviceName(process.env.DSH_GO_DEVICE_NAME) ||
+      sanitizeDeviceName(hostname()) ||
+      "Android dsh-Go";
     this.onChange = typeof options.onChange === "function" ? options.onChange : null;
     this.onRevoke = typeof options.onRevoke === "function" ? options.onRevoke : null;
 
@@ -95,8 +106,9 @@ export class PhoneAuthStore {
   }
 
   setDeviceName(name) {
-    if (typeof name === "string" && name.trim()) {
-      this.state.deviceName = name.trim().slice(0, 64);
+    const clean = sanitizeDeviceName(name);
+    if (clean && clean !== this.state.deviceName) {
+      this.state.deviceName = clean;
       this.persist();
     }
   }

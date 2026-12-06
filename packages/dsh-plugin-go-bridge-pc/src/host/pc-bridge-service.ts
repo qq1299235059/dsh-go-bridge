@@ -283,6 +283,10 @@ export class PcBridgeService extends EventEmitter implements BridgeToolHost {
   private readonly deviceHandoffAlerts = new Map<string, { reason: string; at: number }>();
   private readonly mirrorBindings = new Map<string, MirrorSessionBinding>();
   private readonly screenWantedDevices = new Set<string>();
+  private readonly startScreenInFlight = new Map<
+    string,
+    Promise<{ state: BridgeSnapshotState; adbResult: EnsureAdbReadyResult }>
+  >();
 
   private toolScope: ToolScopeMode;
   private controlMode: ControlMode;
@@ -824,24 +828,46 @@ export class PcBridgeService extends EventEmitter implements BridgeToolHost {
       };
     }
 
-    this.screenWantedDevices.add(targetId);
-    this.screenError = null;
-    this.manager.setSlotScreenState(targetId, "connecting", "正在拉起无线调试并准备投屏…");
-    const adbResult = await this.manager.ensureAdbReadyForDevice(targetId, options);
-    if (!adbResult.ok || !adbResult.serial) {
-      this.screenError = adbResult.message ?? "未能建立 ADB 投屏通道";
-      this.emitState();
-      return { state: this.getState(), adbResult };
-    }
+    const existingFlight = this.startScreenInFlight.get(targetId);
+    if (existingFlight) return existingFlight;
 
-    await this.refreshDisplays(targetId);
-    await this.startScrcpy(targetId, adbResult.serial);
-    this.manager.setSlotScreenState(
-      targetId,
-      this.screenStarted ? "ready" : "error",
-      adbResult.pinnedEndpoint ? `投屏已就绪（已固化至 ${adbResult.pinnedEndpoint}）` : null
-    );
-    return { state: this.getState(), adbResult };
+    const run = (async (): Promise<{ state: BridgeSnapshotState; adbResult: EnsureAdbReadyResult }> => {
+      this.screenWantedDevices.add(targetId);
+      this.screenError = null;
+      this.manager.setSlotScreenState(targetId, "connecting", "正在拉起无线调试并准备投屏…");
+      try {
+        const adbResult = await this.manager.ensureAdbReadyForDevice(targetId, options);
+        if (!adbResult.ok || !adbResult.serial) {
+          this.screenError = adbResult.message ?? "未能建立 ADB 投屏通道";
+          this.emitState();
+          return { state: this.getState(), adbResult };
+        }
+
+        await this.refreshDisplays(targetId).catch(() => []);
+        await this.startScrcpy(targetId, adbResult.serial);
+        const screenHealthy = this.screenStarted || Boolean(this.scrcpyEngine) || this.snapshotFallbackActive;
+        this.manager.setSlotScreenState(
+          targetId,
+          screenHealthy ? "ready" : "error",
+          adbResult.pinnedEndpoint ? `投屏已就绪（已固化至 ${adbResult.pinnedEndpoint}）` : null
+        );
+        return { state: this.getState(), adbResult };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        this.screenError = `启动投屏失败：${msg}`;
+        this.manager.setSlotScreenState(targetId, "error", this.screenError);
+        this.emitState();
+        return {
+          state: this.getState(),
+          adbResult: { ok: false, serial: null, message: this.screenError },
+        };
+      }
+    })().finally(() => {
+      this.startScreenInFlight.delete(targetId);
+    });
+
+    this.startScreenInFlight.set(targetId, run);
+    return run;
   }
 
   /** Stop only the scrcpy media plane while keeping the LAN/ADB AI control plane alive. */

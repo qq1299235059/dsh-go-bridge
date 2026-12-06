@@ -410,7 +410,11 @@ export class PhoneBridgeServer {
       this.adbMonitorTimer = null;
       if (!this.server) return;
       try {
-        await this.refreshSelfCheck({ allowLoopbackScan: true });
+        // Avoid sweeping 20,000 loopback sockets while a PC is already connected via LAN;
+        // fast priority-port & /proc checks still run in <50ms, and full scan runs when
+        // PC is offline or when /bridge/v1/adb/ensure / ?refresh=1 is explicitly requested.
+        const allowScan = !this.getOnlineClientIds().size && (this.authStore.listBeaconTargets?.().length ?? 0) > 0;
+        await this.refreshSelfCheck({ allowLoopbackScan: allowScan });
         if (!this.getOnlineClientIds().size && (this.authStore.listBeaconTargets?.().length ?? 0) > 0) {
           this.sendBeaconToRegisteredPcs({ force: true });
         }

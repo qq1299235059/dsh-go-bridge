@@ -85,12 +85,26 @@ export function mountPcBridgeWebRoutes(
   service: PcBridgeService
 ): { handleHttp: (req: http.IncomingMessage, res: http.ServerResponse) => Promise<void>; dispose: () => void } {
   const wss = new WebSocketServer({ noServer: true });
+  wss.on("error", () => {
+    // Prevent unhandled WebSocketServer errors from killing host `dsh web`.
+  });
   const clients = new Set<WebSocket>();
   let lastConfigFrame: Buffer | null = null;
   let lastKeyframeFrame: Buffer | null = null;
   let lastSnapshotFrame: Buffer | null = null;
   let injectedConnection: ConnectionLike | undefined;
   const disposers: Array<() => void> = [];
+
+  const safeWsSend = (ws: WebSocket, payload: string | Buffer) => {
+    if (ws.readyState !== WebSocket.OPEN) return;
+    try {
+      ws.send(payload, () => {
+        // Swallow async write errors on closing sockets so they never crash `dsh web`.
+      });
+    } catch {
+      clients.delete(ws);
+    }
+  };
 
   const checkGuard = (req: http.IncomingMessage): number | undefined => {
     const conn = injectedConnection ?? (ctx.get?.("connection") as ConnectionLike | undefined);
@@ -99,9 +113,10 @@ export function mountPcBridgeWebRoutes(
   };
 
   const broadcastState = () => {
+    if (clients.size === 0) return;
     const msg = JSON.stringify({ type: "state", state: service.getState() });
     for (const ws of clients) {
-      if (ws.readyState === WebSocket.OPEN) ws.send(msg);
+      safeWsSend(ws, msg);
     }
   };
 
@@ -117,11 +132,12 @@ export function mountPcBridgeWebRoutes(
     } else if (pkt.kind === "snapshot") {
       lastSnapshotFrame = bin;
     }
+    if (clients.size === 0) return;
     for (const ws of clients) {
       if (ws.readyState === WebSocket.OPEN) {
         if (pkt.kind === "scrcpy-frame" && !pkt.keyframe && ws.bufferedAmount > 512 * 1024) continue;
         if (pkt.kind === "scrcpy-audio" && ws.bufferedAmount > 128 * 1024) continue;
-        ws.send(bin);
+        safeWsSend(ws, bin);
       }
     }
   };
@@ -131,20 +147,20 @@ export function mountPcBridgeWebRoutes(
 
   wss.on("connection", (ws) => {
     clients.add(ws);
-    ws.send(JSON.stringify({ type: "state", state: service.getState() }));
+    safeWsSend(ws, JSON.stringify({ type: "state", state: service.getState() }));
 
     // Replay cached SPS/PPS config + latest keyframe (or fallback snapshot) immediately
     const cached = service.getCachedScrcpyFrames?.();
     if (cached?.config) {
-      ws.send(encodeBinaryVideoFrame(cached.config));
-      if (cached.keyframe) ws.send(encodeBinaryVideoFrame(cached.keyframe));
+      safeWsSend(ws, encodeBinaryVideoFrame(cached.config));
+      if (cached.keyframe) safeWsSend(ws, encodeBinaryVideoFrame(cached.keyframe));
     } else if (cached?.snapshot) {
-      ws.send(encodeBinaryVideoFrame(cached.snapshot));
+      safeWsSend(ws, encodeBinaryVideoFrame(cached.snapshot));
     } else if (lastConfigFrame) {
-      ws.send(lastConfigFrame);
-      if (lastKeyframeFrame) ws.send(lastKeyframeFrame);
+      safeWsSend(ws, lastConfigFrame);
+      if (lastKeyframeFrame) safeWsSend(ws, lastKeyframeFrame);
     } else if (lastSnapshotFrame) {
-      ws.send(lastSnapshotFrame);
+      safeWsSend(ws, lastSnapshotFrame);
     }
 
     ws.on("message", async (raw, isBinary) => {
@@ -158,7 +174,7 @@ export function mountPcBridgeWebRoutes(
         if (msg.type === "control" && msg.command) {
           const result = await service.sendScreenControl(msg.command);
           if (!result.ok) {
-            ws.send(JSON.stringify({ type: "control-rejected", ...result }));
+            safeWsSend(ws, JSON.stringify({ type: "control-rejected", ...result }));
           }
         } else if (msg.type === "set-control-mode" && (msg.mode === "view-only" || msg.mode === "takeover")) {
           service.setControlMode(msg.mode);

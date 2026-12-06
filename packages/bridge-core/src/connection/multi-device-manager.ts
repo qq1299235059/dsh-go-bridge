@@ -16,11 +16,73 @@ import { BridgeClient, BridgeHttpError } from "../transport/bridge-client.js";
 import { AdbManager, type ForwardMapping } from "./adb-manager.js";
 import { discoverMdnsConnectEndpoints, parseEndpointHostPort } from "./adb-mdns.js";
 import {
+  getLocalLanIpv4Addresses,
   scanHostForAdbPorts,
   verifyPhoneBeacon,
   type ProbedAdbEndpoint,
   type ScanHostAdbOptions,
 } from "./adb-port-probe.js";
+
+function isPrivateLanHost(host?: string | null): host is string {
+  const s = typeof host === "string" ? host.trim() : "";
+  if (!s || s === "127.0.0.1" || s === "::1" || s === "localhost") return false;
+  return s.startsWith("192.168.") || s.startsWith("10.") || /^172\.(1[6-9]|2\d|3[01])\./.test(s);
+}
+
+function sameSubnet24(a: string, b: string): boolean {
+  const pa = a.split(".");
+  const pb = b.split(".");
+  return pa.length === 4 && pb.length === 4 && pa[0] === pb[0] && pa[1] === pb[1] && pa[2] === pb[2];
+}
+
+function pickBestLanHost(candidates: Array<string | null | undefined>, localLanIps: string[]): string | undefined {
+  const scored: Array<{ host: string; score: number; index: number }> = [];
+  const seen = new Set<string>();
+  candidates.forEach((raw, index) => {
+    if (!isPrivateLanHost(raw)) return;
+    const host = raw.trim();
+    if (seen.has(host)) return;
+    seen.add(host);
+    const sameNet = localLanIps.some((localIp) => sameSubnet24(localIp, host));
+    const tier = host.startsWith("192.168.") ? 0 : /^172\.(1[6-9]|2\d|3[01])\./.test(host) ? 10 : 20;
+    scored.push({ host, score: (sameNet ? -100 : 0) + tier, index });
+  });
+  scored.sort((a, b) => a.score - b.score || a.index - b.index);
+  return scored[0]?.host;
+}
+
+function buildOrderedAdbEndpoints(
+  preferredHost: string | undefined,
+  rawEndpoint: string | null | undefined,
+  port: number | null | undefined,
+  localLanIps: string[]
+): string[] {
+  const out: string[] = [];
+  const add = (ep?: string | null) => {
+    const clean = typeof ep === "string" ? ep.trim() : "";
+    if (clean && !out.includes(clean)) out.push(clean);
+  };
+
+  const parsedRaw = rawEndpoint ? parseEndpointHostPort(rawEndpoint) : null;
+  const effectivePort =
+    typeof port === "number" && Number.isInteger(port) && port > 0 && port <= 65535
+      ? port
+      : parsedRaw?.port ?? null;
+
+  // Always try the PC-verified reachable LAN host FIRST (e.g. 192.168.0.103:41127),
+  // never a phone cellular carrier-NAT 10.x IP reported as lanIps[0].
+  if (preferredHost && effectivePort) {
+    add(`${preferredHost}:${effectivePort}`);
+  }
+  if (parsedRaw) {
+    const rawHostMatchesPcSubnet =
+      localLanIps.length === 0 || localLanIps.some((localIp) => sameSubnet24(localIp, parsedRaw.host));
+    if (!preferredHost || parsedRaw.host === preferredHost || rawHostMatchesPcSubnet) {
+      add(parsedRaw.endpoint);
+    }
+  }
+  return out;
+}
 
 export interface DeviceSlotSnapshot {
   deviceId: string;
@@ -147,6 +209,7 @@ export class MultiDeviceManager extends EventEmitter {
   private readonly slots = new Map<string, DeviceConnectionSlot>();
   private readonly explicitResumeIds = new Set<string>();
   private readonly lastHostScanAt = new Map<string, number>();
+  private readonly ensureAdbInFlight = new Map<string, Promise<EnsureAdbReadyResult>>();
   private activeDeviceId: string | null = null;
   private devices: AdbDeviceInfo[] = [];
   private mdnsServices: AdbMdnsService[] = [];
@@ -538,10 +601,32 @@ export class MultiDeviceManager extends EventEmitter {
     if (changed) this.emitState();
   }
 
+  private resolvePreferredAdbHost(
+    slot: DeviceConnectionSlot,
+    entry?: StoredVaultEntry,
+    extraLanIps?: string[]
+  ): string | undefined {
+    // If PC is actively talking to this phone over a direct LAN IP (e.g. 192.168.0.103),
+    // that IP is guaranteed reachable from PC and ALWAYS beats phone-reported cellular 10.x IPs.
+    if (isPrivateLanHost(slot.bridgeHost)) {
+      return slot.bridgeHost;
+    }
+    const localLanIps = getLocalLanIpv4Addresses();
+    return pickBestLanHost(
+      [
+        entry?.lastBridgeHost,
+        entry?.lastWlanIp,
+        ...(extraLanIps ?? []),
+        ...(slot.health?.selfCheck?.lanIps ?? []),
+      ],
+      localLanIps
+    );
+  }
+
   /**
    * On-demand media/ADB link orchestration for an already-paired (or LAN-connected) device:
    * 1. Reuse existing live ADB serial if already online.
-   * 2. Try pinned `:5555`, saved endpoint, and mDNS.
+   * 2. Try pinned `:5555`, reachable LAN endpoint, and mDNS.
    * 3. If control plane (`slot.client`) is online, ask phone `POST /bridge/v1/adb/ensure` to enable/report wireless ADB.
    * 4. Fall back to PC-side dynamic port sweep (`30000-49999`) if needed.
    * 5. Once connected over a random wireless port, automatically execute `adb tcpip 5555` to pin the port until reboot!
@@ -555,6 +640,20 @@ export class MultiDeviceManager extends EventEmitter {
     if (!targetId) {
       return { ok: false, serial: null, message: "当前没有已配对设备" };
     }
+    const existingFlight = this.ensureAdbInFlight.get(targetId);
+    if (existingFlight) return existingFlight;
+
+    const run = this.runEnsureAdbReadyForDevice(targetId, options).finally(() => {
+      this.ensureAdbInFlight.delete(targetId);
+    });
+    this.ensureAdbInFlight.set(targetId, run);
+    return run;
+  }
+
+  private async runEnsureAdbReadyForDevice(
+    targetId: string,
+    options: { allowUiFallback?: boolean; pinPort?: number | false } = {}
+  ): Promise<EnsureAdbReadyResult> {
     const slot = this.slots.get(targetId);
     const entry = this.vault.get(targetId);
     if (!slot || !entry) {
@@ -562,31 +661,47 @@ export class MultiDeviceManager extends EventEmitter {
     }
 
     const pinPort = options.pinPort !== undefined ? options.pinPort : this.autoPinTcpipPort;
+    const localLanIps = getLocalLanIpv4Addresses();
+    const preferredHost = this.resolvePreferredAdbHost(slot, entry);
+
     slot.screenState = "connecting";
     slot.statusDetail = "正在按需建立 ADB 投屏通道…";
     this.emitState();
 
-    const findMatchingOnlineAdb = async (): Promise<AdbDeviceInfo | null> => {
+    const findMatchingOnlineAdb = async (enrich = false): Promise<AdbDeviceInfo | null> => {
       try {
-        this.devices = await this.adb.listDevices(true);
+        this.devices = await this.adb.listDevices(enrich);
       } catch {
         // Keep current list.
       }
       const online = this.devices.filter((d) => d.state === "device");
+      if (online.length === 0) return null;
       if (slot.serial) {
         const cur = online.find((d) => d.serial === slot.serial);
         if (cur) return cur;
       }
       const latestEntry = this.vault.get(targetId) ?? entry;
-      const byFingerprint = online.find(
-        (d) =>
-          (latestEntry.androidId && d.androidId === latestEntry.androidId) ||
-          (latestEntry.roSerial && d.roSerial === latestEntry.roSerial) ||
-          (latestEntry.lastWirelessEndpoint && d.serial === latestEntry.lastWirelessEndpoint) ||
-          (latestEntry.lastWlanIp && (d.wlanIp === latestEntry.lastWlanIp || d.serial.startsWith(`${latestEntry.lastWlanIp}:`)))
-      );
-      if (byFingerprint) return byFingerprint;
+      const matchCandidate = (list: AdbDeviceInfo[]) =>
+        list.find(
+          (d) =>
+            (preferredHost && (d.wlanIp === preferredHost || d.serial.startsWith(`${preferredHost}:`))) ||
+            (latestEntry.androidId && d.androidId === latestEntry.androidId) ||
+            (latestEntry.roSerial && d.roSerial === latestEntry.roSerial) ||
+            (latestEntry.lastWirelessEndpoint && d.serial === latestEntry.lastWirelessEndpoint) ||
+            (latestEntry.lastWlanIp && (d.wlanIp === latestEntry.lastWlanIp || d.serial.startsWith(`${latestEntry.lastWlanIp}:`)))
+        );
+
+      const quick = matchCandidate(online);
+      if (quick) return quick;
       if (this.slots.size === 1 && online.length === 1) return online[0];
+      if (!enrich && online.length > 1) {
+        try {
+          this.devices = await this.adb.listDevices(true);
+          return matchCandidate(this.devices.filter((d) => d.state === "device")) ?? null;
+        } catch {
+          return null;
+        }
+      }
       return null;
     };
 
@@ -594,9 +709,14 @@ export class MultiDeviceManager extends EventEmitter {
       let finalSerial = dev.serial;
       let pinnedEndpoint: string | null = null;
       const latestEntry = this.vault.get(targetId) ?? entry;
-      const wlanIp = dev.wlanIp || latestEntry.lastWlanIp || slot.bridgeHost || undefined;
+      const serialHost = parseEndpointHostPort(dev.serial)?.host;
+      const wlanIp =
+        (isPrivateLanHost(preferredHost) ? preferredHost : undefined) ||
+        (isPrivateLanHost(serialHost) ? serialHost : undefined) ||
+        (isPrivateLanHost(dev.wlanIp) ? dev.wlanIp : undefined) ||
+        (isPrivateLanHost(latestEntry.lastWlanIp) ? latestEntry.lastWlanIp : undefined);
 
-      // Auto-pin random wireless port (or USB when desired? only pin wireless random port here to avoid disrupting USB)
+      // Auto-pin random wireless port to :5555 so scrcpy survives Android Wireless Debugging timeout until reboot
       if (
         pinPort !== false &&
         Number.isInteger(pinPort) &&
@@ -641,110 +761,154 @@ export class MultiDeviceManager extends EventEmitter {
       return { ok: true, serial: finalSerial, pinnedEndpoint };
     };
 
-    // 1. Check already-online ADB devices first
-    let matched = await findMatchingOnlineAdb();
-    if (matched) return finalizeAndMaybePin(matched);
+    try {
+      // 1. Check already-online ADB devices first
+      let matched = await findMatchingOnlineAdb(false);
+      if (matched) return await finalizeAndMaybePin(matched);
 
-    // 2. Try saved pinned :5555, saved endpoint, and mDNS
-    const wlanIp = entry.lastWlanIp || slot.bridgeHost || undefined;
-    const quickEndpoints = new Set<string>();
-    if (wlanIp && pinPort !== false) quickEndpoints.add(`${wlanIp}:${pinPort}`);
-    if (entry.lastWirelessEndpoint) quickEndpoints.add(entry.lastWirelessEndpoint);
-    if (slot.phoneAdbStatus?.endpoint) quickEndpoints.add(slot.phoneAdbStatus.endpoint);
-
-    const mdns = await discoverMdnsConnectEndpoints(this.adb, {
-      preferredHost: wlanIp,
-      waitMs: 0,
-    });
-    for (const svc of mdns) quickEndpoints.add(svc.endpoint);
-
-    for (const ep of quickEndpoints) {
-      try {
-        await this.adb.connectEndpoint(ep);
-      } catch {
-        // Best effort.
+      // 2. Try saved pinned :5555, phone-reported port on PC-reachable host, saved endpoint, and mDNS
+      const quickEndpoints = new Set<string>();
+      if (preferredHost && pinPort !== false) quickEndpoints.add(`${preferredHost}:${pinPort}`);
+      for (const ep of buildOrderedAdbEndpoints(
+        preferredHost,
+        slot.phoneAdbStatus?.endpoint,
+        slot.phoneAdbStatus?.port,
+        localLanIps
+      )) {
+        quickEndpoints.add(ep);
       }
-    }
-    matched = await findMatchingOnlineAdb();
-    if (matched) return finalizeAndMaybePin(matched);
-
-    // 3. Control-plane orchestrated ADB activation: ask the phone directly over LAN/WS!
-    if (slot.client && slot.state === "ready") {
-      slot.statusDetail = "正在通过控制通道通知手机开启/获取无线调试端口…";
-      this.emitState();
-      try {
-        const ensured = await slot.client.ensureWirelessAdb({
-          allowUiFallback: options.allowUiFallback !== false,
-        });
-        if (ensured.adbStatus) {
-          slot.phoneAdbStatus = ensured.adbStatus;
+      if (entry.lastWirelessEndpoint) {
+        const parsedSaved = parseEndpointHostPort(entry.lastWirelessEndpoint);
+        if (
+          parsedSaved &&
+          (!preferredHost ||
+            parsedSaved.host === preferredHost ||
+            localLanIps.length === 0 ||
+            localLanIps.some((ip) => sameSubnet24(ip, parsedSaved.host)))
+        ) {
+          quickEndpoints.add(parsedSaved.endpoint);
         }
-        const reportedEp =
-          ensured.adbStatus?.endpoint ||
-          (ensured.adbStatus?.port && wlanIp ? `${wlanIp}:${ensured.adbStatus.port}` : null);
-        if (reportedEp) {
-          try {
-            await this.adb.connectEndpoint(reportedEp);
-          } catch (connectErr) {
-            const msg = connectErr instanceof Error ? connectErr.message : String(connectErr);
+      }
+
+      const mdns = await discoverMdnsConnectEndpoints(this.adb, {
+        preferredHost,
+        waitMs: 0,
+      });
+      for (const svc of mdns) quickEndpoints.add(svc.endpoint);
+
+      for (const ep of quickEndpoints) {
+        try {
+          await this.adb.connectEndpoint(ep);
+          matched = await findMatchingOnlineAdb(false);
+          if (matched) return await finalizeAndMaybePin(matched);
+        } catch {
+          // Best effort; TCP pre-check makes unreachable endpoints fail in <1s.
+        }
+      }
+
+      // 3. Control-plane orchestrated ADB activation: ask the phone directly over LAN/WS!
+      if (slot.client && slot.state === "ready") {
+        slot.statusDetail = "正在通过控制通道通知手机开启/获取无线调试端口…";
+        this.emitState();
+        try {
+          const ensured = await slot.client.ensureWirelessAdb({
+            allowUiFallback: options.allowUiFallback !== false,
+          });
+          if (ensured.adbStatus) {
+            const normalizedEp =
+              preferredHost && ensured.adbStatus.port
+                ? `${preferredHost}:${ensured.adbStatus.port}`
+                : ensured.adbStatus.endpoint;
+            slot.phoneAdbStatus = {
+              ...ensured.adbStatus,
+              endpoint: normalizedEp,
+            };
+          }
+          const candidateEndpoints = buildOrderedAdbEndpoints(
+            preferredHost,
+            ensured.adbStatus?.endpoint,
+            ensured.adbStatus?.port,
+            localLanIps
+          );
+          if (candidateEndpoints.length > 0) {
+            let lastConnectErr: string | null = null;
+            for (const reportedEp of candidateEndpoints) {
+              try {
+                await this.adb.connectEndpoint(reportedEp);
+                matched = await findMatchingOnlineAdb(false);
+                if (matched) return await finalizeAndMaybePin(matched);
+              } catch (connectErr) {
+                lastConnectErr = connectErr instanceof Error ? connectErr.message : String(connectErr);
+              }
+            }
+            if (lastConnectErr) {
+              slot.screenState = "adb-required";
+              slot.statusDetail = `手机已开放 ${candidateEndpoints[0]}，但 ADB 连接失败（可能尚未配对无线调试密钥）：${lastConnectErr}`;
+              this.emitState();
+              return {
+                ok: false,
+                serial: null,
+                needsUserAction: true,
+                message: slot.statusDetail,
+              };
+            }
+          }
+          if (ensured.needsUserAction) {
             slot.screenState = "adb-required";
-            slot.statusDetail = `手机已开放 ${reportedEp}，但 ADB 连接失败（可能尚未配对无线调试密钥）：${msg}`;
+            slot.statusDetail = ensured.message;
             this.emitState();
             return {
               ok: false,
               serial: null,
               needsUserAction: true,
-              message: slot.statusDetail,
+              message: ensured.message,
             };
           }
-          matched = await findMatchingOnlineAdb();
-          if (matched) return finalizeAndMaybePin(matched);
+        } catch {
+          // Older phone plugins without /bridge/v1/adb/ensure fall through to dynamic scan below.
         }
-        if (ensured.needsUserAction) {
-          slot.screenState = "adb-required";
-          slot.statusDetail = ensured.message;
-          this.emitState();
-          return {
-            ok: false,
-            serial: null,
-            needsUserAction: true,
-            message: ensured.message,
-          };
-        }
-      } catch {
-        // Older phone plugins without /bridge/v1/adb/ensure fall through to dynamic scan below.
       }
-    }
 
-    // 4. PC-side dynamic wireless port scan fallback
-    if (wlanIp && this.enableDynamicPortScan) {
-      slot.statusDetail = `正在动态扫描 ${wlanIp} 的无线调试端口…`;
-      this.emitState();
-      try {
-        const hits = await this.scanHostAdbFn(wlanIp, { minPort: 30000, maxPort: 49999 });
-        for (const hit of hits) {
-          try {
-            await this.adb.connectEndpoint(hit.endpoint);
-          } catch {
-            // Ignore.
+      // 4. PC-side dynamic wireless port scan fallback (strictly on reachable LAN host)
+      if (preferredHost && this.enableDynamicPortScan) {
+        slot.statusDetail = `正在动态扫描 ${preferredHost} 的无线调试端口…`;
+        this.emitState();
+        try {
+          const hits = await this.scanHostAdbFn(preferredHost, { minPort: 30000, maxPort: 49999 });
+          for (const hit of hits) {
+            try {
+              await this.adb.connectEndpoint(hit.endpoint);
+              matched = await findMatchingOnlineAdb(false);
+              if (matched) return await finalizeAndMaybePin(matched);
+            } catch {
+              // Ignore.
+            }
           }
+        } catch {
+          // Ignore.
         }
-        matched = await findMatchingOnlineAdb();
-        if (matched) return finalizeAndMaybePin(matched);
-      } catch {
-        // Ignore.
       }
-    }
 
-    slot.screenState = "adb-required";
-    slot.statusDetail = "未检测到已开启的无线调试端口，请在手机开启「无线调试」后重试（AI 控制面不受影响）";
-    this.emitState();
-    return {
-      ok: false,
-      serial: null,
-      needsUserAction: true,
-      message: slot.statusDetail,
-    };
+      slot.screenState = "adb-required";
+      slot.statusDetail = "未检测到已开启的无线调试端口，请在手机开启「无线调试」后重试（AI 控制面不受影响）";
+      this.emitState();
+      return {
+        ok: false,
+        serial: null,
+        needsUserAction: true,
+        message: slot.statusDetail,
+      };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      slot.screenState = "error";
+      slot.statusDetail = `建立 ADB 投屏通道失败：${msg}`;
+      this.emitState();
+      return {
+        ok: false,
+        serial: null,
+        message: slot.statusDetail,
+      };
+    }
   }
 
   /** Explicitly connect a specific device (or active/all devices). */
@@ -858,20 +1022,16 @@ export class MultiDeviceManager extends EventEmitter {
     const slot = this.slots.get(beacon.bridgeInstanceId);
     if (!slot) return false;
 
-    const isLanAddr = (ip?: string): ip is string =>
-      Boolean(
-        ip &&
-          (ip.startsWith("192.168.") || ip.startsWith("10.") || /^172\.(1[6-9]|2\d|3[01])\./.test(ip))
-      );
-
-    const bestIp = isLanAddr(remoteAddress)
-      ? remoteAddress
-      : beacon.lanIps.find((ip) => isLanAddr(ip)) ?? stored.lastWlanIp;
+    const localLanIps = getLocalLanIpv4Addresses();
+    const bestIp =
+      (isPrivateLanHost(remoteAddress) ? remoteAddress.trim() : undefined) ||
+      (isPrivateLanHost(slot.bridgeHost) ? slot.bridgeHost : undefined) ||
+      pickBestLanHost([...beacon.lanIps, stored.lastBridgeHost, stored.lastWlanIp], localLanIps);
     const reportedPort = beacon.adbStatus.port;
     const reportedEndpoint =
       beacon.adbStatus.wirelessEnabled && bestIp && reportedPort
         ? `${bestIp}:${reportedPort}`
-        : beacon.adbStatus.endpoint || null;
+        : buildOrderedAdbEndpoints(bestIp, beacon.adbStatus.endpoint, reportedPort, localLanIps)[0] ?? null;
 
     const normalizedAdbStatus: PhoneAdbStatus = {
       ...beacon.adbStatus,
@@ -1019,7 +1179,14 @@ export class MultiDeviceManager extends EventEmitter {
           slot.rttMs = rttMs;
           slot.health = health;
           if (health.selfCheck?.adbStatus) {
-            slot.phoneAdbStatus = health.selfCheck.adbStatus;
+            const prefHost = this.resolvePreferredAdbHost(slot, this.vault.get(slot.deviceId), health.selfCheck.lanIps);
+            slot.phoneAdbStatus = {
+              ...health.selfCheck.adbStatus,
+              endpoint:
+                prefHost && health.selfCheck.adbStatus.port
+                  ? `${prefHost}:${health.selfCheck.adbStatus.port}`
+                  : health.selfCheck.adbStatus.endpoint,
+            };
           }
           if (health.deviceName && !/^(localhost|android|unknown|127\.0\.0\.1)$/i.test(health.deviceName.trim())) {
             slot.deviceName = health.deviceName.trim();
@@ -1320,7 +1487,9 @@ export class MultiDeviceManager extends EventEmitter {
         lastWlanIp: host,
         lastBridgeHost: host,
         lastBridgePort: port,
-        ...(health.selfCheck?.adbStatus?.endpoint ? { lastWirelessEndpoint: health.selfCheck.adbStatus.endpoint } : {}),
+        ...(health.selfCheck?.adbStatus?.port
+          ? { lastWirelessEndpoint: `${host}:${health.selfCheck.adbStatus.port}` }
+          : {}),
         pinTcpipPort: this.autoPinTcpipPort === false ? undefined : this.autoPinTcpipPort,
       };
       this.vault.set(entry);
@@ -1367,7 +1536,9 @@ export class MultiDeviceManager extends EventEmitter {
       lastWlanIp: host,
       lastBridgeHost: host,
       lastBridgePort: port,
-      ...(health.selfCheck?.adbStatus?.endpoint ? { lastWirelessEndpoint: health.selfCheck.adbStatus.endpoint } : {}),
+      ...(health.selfCheck?.adbStatus?.port
+        ? { lastWirelessEndpoint: `${host}:${health.selfCheck.adbStatus.port}` }
+        : {}),
     });
 
     this.syncSlotsFromVault();
@@ -1384,7 +1555,12 @@ export class MultiDeviceManager extends EventEmitter {
     slot.client = client;
     slot.health = health;
     if (health.selfCheck?.adbStatus) {
-      slot.phoneAdbStatus = health.selfCheck.adbStatus;
+      slot.phoneAdbStatus = {
+        ...health.selfCheck.adbStatus,
+        endpoint: health.selfCheck.adbStatus.port
+          ? `${host}:${health.selfCheck.adbStatus.port}`
+          : health.selfCheck.adbStatus.endpoint,
+      };
     }
     slot.rttMs = rttMs;
     slot.errorMessage = null;
@@ -1430,16 +1606,22 @@ export class MultiDeviceManager extends EventEmitter {
     client.on("adb-status-changed", (msg: { adbStatus?: PhoneAdbStatus; lanIps?: string[] }) => {
       const cur = this.slots.get(deviceId);
       if (!cur || !msg?.adbStatus) return;
-      cur.phoneAdbStatus = msg.adbStatus;
-      const bestIp = msg.lanIps?.[0] || cur.bridgeHost || this.vault.get(deviceId)?.lastWlanIp;
-      const ep = msg.adbStatus.endpoint || (bestIp && msg.adbStatus.port ? `${bestIp}:${msg.adbStatus.port}` : null);
+      const localLanIps = getLocalLanIpv4Addresses();
+      const bestIp = this.resolvePreferredAdbHost(cur, this.vault.get(deviceId), msg.lanIps);
+      const ep =
+        buildOrderedAdbEndpoints(bestIp, msg.adbStatus.endpoint, msg.adbStatus.port, localLanIps)[0] ?? null;
+      const normalizedStatus: PhoneAdbStatus = {
+        ...msg.adbStatus,
+        endpoint: ep ?? msg.adbStatus.endpoint,
+      };
+      cur.phoneAdbStatus = normalizedStatus;
       if (bestIp || ep) {
         this.vault.updateMetadata(deviceId, {
           ...(bestIp ? { lastWlanIp: bestIp } : {}),
           ...(ep ? { lastWirelessEndpoint: ep } : {}),
         });
       }
-      this.emit("adb-status-changed", { deviceId, adbStatus: msg.adbStatus, endpoint: ep });
+      this.emit("adb-status-changed", { deviceId, adbStatus: normalizedStatus, endpoint: ep });
       this.emitState();
     });
     client.on("events-close", () => {
@@ -1548,7 +1730,8 @@ export class MultiDeviceManager extends EventEmitter {
         androidId: dev.androidId ?? health.selfCheck?.androidId,
         roSerial: dev.roSerial ?? health.selfCheck?.roSerial,
         lastSerial: dev.serial,
-        lastWlanIp: dev.wlanIp ?? health.selfCheck?.lanIps?.[0],
+        lastWlanIp:
+          dev.wlanIp ?? pickBestLanHost(health.selfCheck?.lanIps ?? [], getLocalLanIpv4Addresses()),
         lastWirelessEndpoint: dev.transport === "wireless" ? dev.serial : undefined,
         lastBridgePort: health.bridgePort ?? this.remoteBridgePort,
       };
@@ -1569,13 +1752,14 @@ export class MultiDeviceManager extends EventEmitter {
     const resolvedDeviceName =
       cleanName(health.deviceName) || cleanName(dev.model) || cleanName(stored.deviceName) || "Android Phone";
 
+    const bestAttachedLanIp =
+      dev.wlanIp ?? pickBestLanHost(health.selfCheck?.lanIps ?? [], getLocalLanIpv4Addresses());
     this.vault.updateMetadata(health.bridgeInstanceId, {
       deviceName: resolvedDeviceName,
       androidId: dev.androidId ?? health.selfCheck?.androidId,
       roSerial: dev.roSerial ?? health.selfCheck?.roSerial,
       lastSerial: dev.serial,
-      lastWlanIp: dev.wlanIp ?? health.selfCheck?.lanIps?.[0],
-      lastBridgeHost: dev.wlanIp ?? health.selfCheck?.lanIps?.[0],
+      ...(bestAttachedLanIp ? { lastWlanIp: bestAttachedLanIp, lastBridgeHost: bestAttachedLanIp } : {}),
       ...(dev.transport === "wireless" ? { lastWirelessEndpoint: dev.serial } : {}),
       lastBridgePort: health.bridgePort ?? this.remoteBridgePort,
     });
@@ -1596,7 +1780,13 @@ export class MultiDeviceManager extends EventEmitter {
     slot.client = client;
     slot.health = health;
     if (health.selfCheck?.adbStatus) {
-      slot.phoneAdbStatus = health.selfCheck.adbStatus;
+      slot.phoneAdbStatus = {
+        ...health.selfCheck.adbStatus,
+        endpoint:
+          bestAttachedLanIp && health.selfCheck.adbStatus.port
+            ? `${bestAttachedLanIp}:${health.selfCheck.adbStatus.port}`
+            : health.selfCheck.adbStatus.endpoint,
+      };
     }
     slot.rttMs = rttMs;
     slot.errorMessage = null;

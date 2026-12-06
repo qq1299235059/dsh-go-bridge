@@ -53,22 +53,49 @@ function isVpnInterface(ifaceName, ip) {
   );
 }
 
-export function collectNetworkAddresses() {
-  const ifaces = networkInterfaces();
-  const lanIps = [];
+/**
+ * Exclude Android cellular carrier-NAT interfaces (`rmnet_data*`, `ccmni*`, `wwan*`, `clat*`, etc.)
+ * and virtual/internal interfaces whose RFC1918 `10.x` addresses are unreachable from the PC LAN.
+ */
+function isCellularOrVirtualInterface(ifaceName) {
+  return /^(rmnet|r_rmnet|rev_rmnet|v4-rmnet|ccmni|wwan|pdp|qmi|seth_lte|clat|ims|epdg|dummy|lo|rndis|p2p|docker|veth|br-|virbr)/i.test(
+    String(ifaceName || "")
+  );
+}
+
+function lanInterfacePriority(ifaceName, ip) {
+  const isWifiOrEth = /^(wlan|wifi|swlan|ap|eth|en)/i.test(String(ifaceName || ""));
+  const ipTier = ip.startsWith("192.168.") ? 0 : /^172\.(1[6-9]|2\d|3[01])\./.test(ip) ? 1 : 2;
+  return (isWifiOrEth ? 0 : 10) + ipTier;
+}
+
+export function filterAndSortLanAddresses(ifaces) {
+  const lanCandidates = [];
   const vpnIps = [];
-  for (const [name, addrs] of Object.entries(ifaces)) {
+  for (const [name, addrs] of Object.entries(ifaces || {})) {
     if (!Array.isArray(addrs)) continue;
     for (const addr of addrs) {
-      if (addr.internal || addr.family !== "IPv4") continue;
+      if (!addr || addr.internal || addr.family !== "IPv4" || !addr.address) continue;
       if (isVpnInterface(name, addr.address)) {
         if (!vpnIps.includes(addr.address)) vpnIps.push(addr.address);
-      } else if (isPrivateLanIp(addr.address)) {
-        if (!lanIps.includes(addr.address)) lanIps.push(addr.address);
+      } else if (isPrivateLanIp(addr.address) && !isCellularOrVirtualInterface(name)) {
+        lanCandidates.push({
+          address: addr.address,
+          priority: lanInterfacePriority(name, addr.address),
+        });
       }
     }
   }
+  lanCandidates.sort((a, b) => a.priority - b.priority);
+  const lanIps = [];
+  for (const c of lanCandidates) {
+    if (!lanIps.includes(c.address)) lanIps.push(c.address);
+  }
   return { lanIps, vpnIps };
+}
+
+export function collectNetworkAddresses() {
+  return filterAndSortLanAddresses(networkInterfaces());
 }
 
 async function readAndroidProp(key) {

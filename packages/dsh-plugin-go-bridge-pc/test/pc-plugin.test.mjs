@@ -970,3 +970,105 @@ test("Scoped phone skills & companion docs: mounted strictly inside preset-dsh-g
   }
   assert.equal(registeredProviders.length, 0, "Provider must unregister cleanly on preset dispose");
 });
+
+test("preset-mirror.apply & preset-tools.apply mount ONLY ONCE when Cordis ctx.inject fires asynchronously and ctx.get already has dshGoBridge", async () => {
+  const { apply: applyMirror } = await import("../lib/preset-mirror.js");
+  const { apply: applyTools } = await import("../lib/preset-tools.js");
+
+  const registeredSections = new Set();
+  let mirrorSectionCalls = 0;
+  let toolsSkillProviderCalls = 0;
+
+  const mockController = Object.assign(new EventEmitter(), {
+    getConnectedDevices: () => [],
+    getActiveDeviceId: () => null,
+    getMirrorBinding: () => null,
+    setMirrorBinding: () => ({ pcSessionId: "s", deviceId: "d", updatedAt: Date.now() }),
+    streamPhoneMirrorTurn: async function* () {},
+    abortPhoneMirrorTurn: async () => {},
+    isAuthorized: () => false,
+    getSupervisorState: () => "unpaired",
+    getPhoneTools: () => [],
+    getAllDeviceTools: () => [],
+    getPhoneSkills: () => [],
+    getAllDeviceSkills: () => [],
+    getPhoneSkillDocument: async () => null,
+    readPhoneSkillResource: async () => ({ ok: false, skillName: "", path: "", content: "", truncated: false }),
+    getToolOptions: () => ({ prefix: "dshgo__" }),
+    getStateSummary: () => ({ state: "unpaired" }),
+    getToolScope: () => "phone-only",
+    getControlMode: () => "view-only",
+    waitUntilReady: async () => ({}),
+    executePhoneTool: async () => ({ ok: true }),
+    capturePhoneScreenshot: async () => ({ base64Png: "", width: 1, height: 1, displayId: 0 }),
+    runAdbAction: async () => ({ ok: true }),
+  });
+
+  const mockSystemPrompt = {
+    section(spec) {
+      if (spec.name === "plugin:dsh-go-mirror") {
+        mirrorSectionCalls += 1;
+      }
+      if (registeredSections.has(spec.name)) {
+        throw new Error(`prompt section "${spec.name}" is already registered in this scope`);
+      }
+      registeredSections.add(spec.name);
+      return () => registeredSections.delete(spec.name);
+    },
+  };
+
+  const mockSkills = {
+    registerProvider() {
+      toolsSkillProviderCalls += 1;
+      return () => {};
+    },
+  };
+
+  const makeAsyncCordisCtx = () => {
+    const rootDisposers = [];
+    const ctx = {
+      get(k) {
+        if (k === "dshGoBridge") return mockController;
+        if (k === "systemPrompt") return mockSystemPrompt;
+        if (k === "skills") return mockSkills;
+        if (k === "tools") return { register: () => () => {} };
+        return undefined;
+      },
+      inject(deps, cb) {
+        queueMicrotask(() => {
+          const scoped = {
+            ...ctx,
+            dshGoBridge: deps.includes("dshGoBridge") ? mockController : undefined,
+            systemPrompt: deps.includes("systemPrompt") ? mockSystemPrompt : undefined,
+            skills: deps.includes("skills") ? mockSkills : undefined,
+            tools: deps.includes("tools") ? { register: () => () => {} } : undefined,
+          };
+          cb(scoped);
+        });
+      },
+      effect(fn) {
+        const d = fn();
+        if (typeof d === "function") rootDisposers.push(d);
+      },
+      on() {
+        return () => {};
+      },
+    };
+    return { ctx, dispose: () => rootDisposers.forEach((d) => d()) };
+  };
+
+  const mirrorCtx = makeAsyncCordisCtx();
+  const toolsCtx = makeAsyncCordisCtx();
+  applyMirror(mirrorCtx.ctx);
+  applyTools(toolsCtx.ctx);
+  await new Promise((r) => setTimeout(r, 30));
+
+  try {
+    assert.equal(mirrorSectionCalls, 1, "preset-mirror must register plugin:dsh-go-mirror exactly once");
+    assert.equal(registeredSections.has("plugin:dsh-go-mirror"), true);
+    assert.equal(toolsSkillProviderCalls, 1, "preset-tools must mount skill provider exactly once");
+  } finally {
+    mirrorCtx.dispose();
+    toolsCtx.dispose();
+  }
+});

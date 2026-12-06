@@ -282,8 +282,7 @@ export function apply(ctx: PresetPluginContext) {
         | undefined;
       if (ctrl) mountWith(scoped as PresetPluginContext, ctrl);
     });
-  }
-  if (!mounted && existing) {
+  } else if (!mounted && existing) {
     mountWith(ctx, existing);
   }
 

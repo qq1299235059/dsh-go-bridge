@@ -232,6 +232,32 @@ export function classifyTransport(serial: string): "usb" | "wireless" | "remote"
   return "usb";
 }
 
+/**
+ * Fast non-blocking TCP reachability pre-check used BEFORE `adb connect` so a blackholed
+ * or closed IP:port (such as a phone cellular `10.x` NAT IP) fails in <1s instead of
+ * freezing the Windows `adb.exe` server daemon for 20-60 seconds.
+ */
+export function canTcpReach(host: string, port: number, timeoutMs = 900): Promise<boolean> {
+  if (!host || !Number.isInteger(port) || port <= 0 || port > 65535) {
+    return Promise.resolve(false);
+  }
+  return new Promise<boolean>((resolve) => {
+    const sock = new net.Socket();
+    let settled = false;
+    const finish = (ok: boolean) => {
+      if (settled) return;
+      settled = true;
+      sock.destroy();
+      resolve(ok);
+    };
+    sock.setTimeout(timeoutMs);
+    sock.once("connect", () => finish(true));
+    sock.once("error", () => finish(false));
+    sock.once("timeout", () => finish(false));
+    sock.connect(port, host);
+  });
+}
+
 export async function allocateLocalPort(): Promise<number> {
   return new Promise((resolve, reject) => {
     const server = net.createServer();
@@ -294,6 +320,7 @@ export class AdbManager extends EventEmitter {
       encoding: "utf8",
       windowsHide: true,
       timeout: timeoutMs,
+      killSignal: "SIGKILL",
       maxBuffer: 16 * 1024 * 1024,
     });
     return stdout;
@@ -304,6 +331,7 @@ export class AdbManager extends EventEmitter {
       encoding: "buffer",
       windowsHide: true,
       timeout: timeoutMs,
+      killSignal: "SIGKILL",
       maxBuffer: 24 * 1024 * 1024,
     });
     return stdout;
@@ -425,11 +453,25 @@ export class AdbManager extends EventEmitter {
     return out.trim();
   }
 
-  /** Connect to wireless ADB endpoint (`ip:port`). */
-  async connectEndpoint(hostPort: string): Promise<string> {
-    await this.ensureServer();
+  /** Connect to wireless ADB endpoint (`ip:port`). Pre-checks TCP reachability so unreachable IPs never freeze `adb.exe`. */
+  async connectEndpoint(
+    hostPort: string,
+    options: { skipPrecheck?: boolean; precheckTimeoutMs?: number } = {}
+  ): Promise<string> {
     const target = hostPort.includes(":") ? hostPort.trim() : `${hostPort.trim()}:5555`;
-    const out = await this.execAdb(["connect", target], 10_000);
+    if (!options.skipPrecheck) {
+      const m = /^(\d+\.\d+\.\d+\.\d+):(\d+)$/.exec(target);
+      if (m) {
+        const host = m[1];
+        const port = Number(m[2]);
+        const reachable = await canTcpReach(host, port, options.precheckTimeoutMs ?? 900);
+        if (!reachable) {
+          throw new Error(`无法连接 ADB 端点 ${target}（端口不可达或无线调试未开启）`);
+        }
+      }
+    }
+    await this.ensureServer();
+    const out = await this.execAdb(["connect", target], 6000);
     if (/cannot connect|unable to connect|failed/i.test(out) && !/connected to/i.test(out)) {
       throw new Error(out.trim() || `无法连接 ADB 端点 ${target}`);
     }
@@ -485,8 +527,13 @@ export class AdbManager extends EventEmitter {
       return { wlanIp, endpoint: targetEndpoint, pinned: true };
     }
     await this.execAdb(["-s", serial, "tcpip", String(port)], 10_000);
-    await new Promise((r) => setTimeout(r, 1200));
-    await this.connectEndpoint(targetEndpoint);
+    // Poll TCP reachability briefly while adbd restarts on :5555 so we never block adb.exe prematurely.
+    const deadline = Date.now() + 3500;
+    while (Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 350));
+      if (await canTcpReach(wlanIp, port, 600)) break;
+    }
+    await this.connectEndpoint(targetEndpoint, { precheckTimeoutMs: 1200 });
     return { wlanIp, endpoint: targetEndpoint, pinned: true };
   }
 

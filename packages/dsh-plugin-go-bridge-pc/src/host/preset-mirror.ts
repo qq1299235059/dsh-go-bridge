@@ -410,22 +410,30 @@ export function mountMirrorPresetForController(
     }
   }
 
+  let disposePromptSection: (() => void) | null = null;
   const registerPromptSection = (sp: MirrorPresetContext["systemPrompt"] | undefined) => {
     if (!sp || typeof sp.section !== "function") return;
-    disposers.push(
-      sp.section({
-        name: "plugin:dsh-go-mirror",
-        order: 10150,
-        text: () => {
-          const devs = controller.getConnectedDevices().filter((d) => d.state === "ready");
-          const active = devs.find((d) => d.deviceId === controller.getActiveDeviceId()) ?? devs[0];
-          return active
-            ? `[DSH Go · 手机直连模式] 当前会话已直接镜像至手机「${active.deviceName}」(${active.deviceSlug}) 的原生 dsh-Go 会话执行。`
-            : "[DSH Go · 手机直连模式] 当前尚未连接就绪的手机，发送消息前请先在右侧面板连接手机。";
-        },
-        interpolate: false,
-      })
-    );
+    if (disposePromptSection) {
+      try {
+        disposePromptSection();
+      } catch {
+        // Ignore.
+      }
+      disposePromptSection = null;
+    }
+    const disposeSec = sp.section({
+      name: "plugin:dsh-go-mirror",
+      order: 10150,
+      text: () => {
+        const devs = controller.getConnectedDevices().filter((d) => d.state === "ready");
+        const active = devs.find((d) => d.deviceId === controller.getActiveDeviceId()) ?? devs[0];
+        return active
+          ? `[DSH Go · 手机直连模式] 当前会话已直接镜像至手机「${active.deviceName}」(${active.deviceSlug}) 的原生 dsh-Go 会话执行。`
+          : "[DSH Go · 手机直连模式] 当前尚未连接就绪的手机，发送消息前请先在右侧面板连接手机。";
+      },
+      interpolate: false,
+    });
+    disposePromptSection = disposeSec;
   };
 
   if (typeof ctx.inject === "function") {
@@ -437,6 +445,14 @@ export function mountMirrorPresetForController(
   }
 
   const dispose = () => {
+    if (disposePromptSection) {
+      try {
+        disposePromptSection();
+      } catch {
+        // Ignore.
+      }
+      disposePromptSection = null;
+    }
     for (const d of disposers) {
       try {
         d();
@@ -474,8 +490,7 @@ export function apply(ctx: MirrorPresetContext) {
         | undefined;
       if (ctrl) mountWith(scoped as MirrorPresetContext, ctrl);
     });
-  }
-  if (!mounted && existing) {
+  } else if (!mounted && existing) {
     mountWith(ctx, existing);
   }
 
