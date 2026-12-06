@@ -22,6 +22,37 @@
       "platform": "web"
     }
   },
+  "dshGo": {
+    "v": 1,
+    "title": {
+      "zh": "PC 桥接",
+      "en": "PC Bridge"
+    },
+    "icon": "link",
+    "contributes": {
+      "composer.strip": [
+        {
+          "id": "bridge-status",
+          "icon": "link",
+          "panel": "pc-bridge"
+        }
+      ],
+      "panels": [
+        {
+          "id": "pc-bridge",
+          "title": {
+            "zh": "PC 桥接",
+            "en": "PC Bridge"
+          },
+          "icon": "link",
+          "placement": [
+            "session.tab",
+            "features"
+          ]
+        }
+      ]
+    }
+  },
   "exports": {
     ".": "./lib/index.js",
     "./client": "./lib/client.js",

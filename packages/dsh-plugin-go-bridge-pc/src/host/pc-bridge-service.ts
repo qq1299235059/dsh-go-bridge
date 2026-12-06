@@ -870,11 +870,15 @@ export class PcBridgeService extends EventEmitter implements BridgeToolHost {
               adbResult: { ok: true, serial: null, message: detail },
             };
           }
-          // Fall through seamlessly to on-demand ADB scrcpy if phone local shell is unavailable.
+          // Surface concise fallback reason before falling through to ADB scrcpy
+          const fallbackHint =
+            lanRes.code === "shell_unavailable"
+              ? "手机未开启 Android Shell（Shizuku/自连 ADB），回退至 ADB 投屏…"
+              : `手机直推暂不可用（${lanRes.message || lanRes.code}），回退至 ADB 投屏…`;
+          this.manager.setSlotScreenState(targetId, "connecting", fallbackHint);
         }
 
         // 2. Fallback: on-demand ADB wireless activation + auto :5555 port pinning + scrcpy
-        this.manager.setSlotScreenState(targetId, "connecting", "正在拉起无线调试并准备 ADB 投屏…");
         const adbResult = await this.manager.ensureAdbReadyForDevice(targetId, options);
         if (!adbResult.ok || !adbResult.serial) {
           this.screenError = adbResult.message ?? "未能建立 ADB 投屏通道";

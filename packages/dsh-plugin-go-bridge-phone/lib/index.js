@@ -104,20 +104,24 @@ export function apply(ctx, config = {}) {
     : opts.port === 0
       ? 0
       : 3092;
-  const screenStreamer =
-    opts.enableLocalScreenStream === false
-      ? null
-      : new PhoneLocalScrcpyStreamer({
-          authStore,
-          toolProxy,
-          bindHost,
-          preferredPort: preferredScreenPort,
-          getAdbStatus: () => bridgeServer?.lastSelfCheck?.adbStatus ?? null,
-          scrcpyJarPath: opts.scrcpyJarPath,
-          bridgeJarPath: opts.bridgeJarPath,
-          shellRunner: opts.screenShellRunner,
-          launchBridgeOverride: opts.screenLaunchBridgeOverride,
-        });
+  let screenStreamer = null;
+  if (opts.enableLocalScreenStream !== false) {
+    try {
+      screenStreamer = new PhoneLocalScrcpyStreamer({
+        authStore,
+        toolProxy,
+        bindHost,
+        preferredPort: preferredScreenPort,
+        getAdbStatus: () => bridgeServer?.lastSelfCheck?.adbStatus ?? null,
+        scrcpyJarPath: opts.scrcpyJarPath,
+        bridgeJarPath: opts.bridgeJarPath,
+        shellRunner: opts.screenShellRunner,
+        launchBridgeOverride: opts.screenLaunchBridgeOverride,
+      });
+    } catch (err) {
+      ctx.logger?.warn?.(`[dsh-plugin-go-bridge-phone] screen streamer init skipped: ${err?.message || err}`);
+    }
+  }
   bridgeServer.screenStreamer = screenStreamer;
 
   uiNotifier = registerDshGoNativeUi(ctx, { authStore, bridgeServer, toolProxy });

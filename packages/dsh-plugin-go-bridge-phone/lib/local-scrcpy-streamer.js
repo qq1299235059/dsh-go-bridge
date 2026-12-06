@@ -5,7 +5,10 @@ import http from "node:http";
 import net from "node:net";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+
+const MODULE_DIR = dirname(fileURLToPath(import.meta.url));
 import { isAllowedLanOrLoopbackAddress, isLoopbackAddress } from "./adb-shizuku-check.js";
 import {
   QUALITY_PROFILES,
@@ -273,9 +276,9 @@ export class PhoneLocalScrcpyStreamer {
   resolveBundledFile(filename) {
     const candidates = [
       join(this.cacheDir, filename),
-      resolve(import.meta.dirname, "..", "resources", "scrcpy", filename),
-      resolve(import.meta.dirname, "..", "..", "resources", "scrcpy", filename),
-      resolve(import.meta.dirname, "..", "..", "..", "resources", "scrcpy", filename),
+      resolve(MODULE_DIR, "..", "resources", "scrcpy", filename),
+      resolve(MODULE_DIR, "..", "..", "resources", "scrcpy", filename),
+      resolve(MODULE_DIR, "..", "..", "..", "resources", "scrcpy", filename),
     ];
     return candidates.find((p) => existsSync(p)) || null;
   }
@@ -616,12 +619,14 @@ export class PhoneLocalScrcpyStreamer {
 
     // 1. dsh-Go native `mcp__phone__android_shell`
     if (this.toolProxy && typeof this.toolProxy.executeTool === "function") {
-      const hasAndroidShell = this.toolProxy
+      const androidShellDef = this.toolProxy
         .listDefinitions?.()
-        ?.some((d) => d.name === "mcp__phone__android_shell");
-      if (hasAndroidShell) {
+        ?.find((d) => d.name === "mcp__phone__android_shell");
+      if (androidShellDef) {
         try {
-          const out = await this.toolProxy.executeTool("mcp__phone__android_shell", { command });
+          const props = androidShellDef?.parameters?.properties || {};
+          const argKey = "command" in props ? "command" : "cmd" in props ? "cmd" : "command";
+          const out = await this.toolProxy.executeTool("mcp__phone__android_shell", { [argKey]: command });
           const text = extractShellText(out);
           if (!out?.isError && !isAndroidShellDisabledOutput(text, out)) {
             this.activeRunnerName = "dsh-android-shell";
@@ -710,7 +715,7 @@ export class PhoneLocalScrcpyStreamer {
 
     const tmpB64 = `${remotePath}.b64`;
     const b64 = buf.toString("base64");
-    const chunkSize = 24_000;
+    const chunkSize = 12_000;
     await this.runLocalShell(`rm -f ${shellQuote(tmpB64)} ${shellQuote(remotePath)}`, 4000);
     for (let i = 0; i < b64.length; i += chunkSize) {
       const slice = b64.slice(i, i + chunkSize);
