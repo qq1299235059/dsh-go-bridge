@@ -639,9 +639,11 @@ export function ScreenCanvas(props: ScreenCanvasProps) {
                 {statusDetail ||
                   (activeScreenTransport === "adb-snapshot"
                     ? "正在获取 ADB 降级静帧"
-                    : activeDisplayId === 0
-                      ? "连接主屏硬件编码器"
-                      : `连接虚拟屏 #${activeDisplayId}`)}
+                    : activeScreenTransport === "phone-lan-scrcpy"
+                      ? "连接手机独立端口 60fps 局域网直推"
+                      : activeDisplayId === 0
+                        ? "连接主屏硬件编码器"
+                        : `连接虚拟屏 #${activeDisplayId}`)}
               </div>
             </>
           )}

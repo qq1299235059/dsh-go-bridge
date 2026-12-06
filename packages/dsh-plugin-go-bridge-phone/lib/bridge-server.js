@@ -216,6 +216,7 @@ export class PhoneBridgeServer {
     this.toolProxy = toolProxy;
     this.skillProxy = skillProxy || null;
     this.mirrorManager = null;
+    this.screenStreamer = null;
     this.proxyHook = proxyHook;
     this.bindHost = typeof bindHost === "string" && bindHost.trim() ? bindHost.trim() : "127.0.0.1";
     this.pluginVersion = pluginVersion;
@@ -458,6 +459,7 @@ export class PhoneBridgeServer {
       }
       this.clientSockets.delete(cid);
     }
+    this.screenStreamer?.kickClientIds?.(clientIds);
     if (this.clientSockets.size === 0) {
       void this.toolProxy.endPhoneRun?.({ completion: "revoked" });
     }
@@ -491,6 +493,7 @@ export class PhoneBridgeServer {
       }
       this.clientSockets.delete(cid);
     }
+    this.screenStreamer?.kickClientIds?.(targetIds);
 
     if (pause) {
       this.pausedByPhone = true;
@@ -547,6 +550,13 @@ export class PhoneBridgeServer {
         const addr = srv.address();
         this.server = srv;
         this.port = typeof addr === "object" && addr ? addr.port : candidate;
+        if (this.screenStreamer) {
+          try {
+            await this.screenStreamer.startServer();
+          } catch {
+            // Non-fatal: /bridge/v1/screen/ws on bridgePort remains available.
+          }
+        }
         await this.refreshSelfCheck();
         this.scheduleAdbMonitor();
         return this.port;
@@ -569,6 +579,9 @@ export class PhoneBridgeServer {
     }
     this.clientSockets.clear();
     this.proxyTokens.clear();
+    if (this.screenStreamer) {
+      await this.screenStreamer.stop().catch(() => {});
+    }
     if (!this.server) return;
     const srv = this.server;
     this.server = null;
@@ -643,6 +656,8 @@ export class PhoneBridgeServer {
           bridgePort: this.port,
           bindHost: this.bindHost,
           lanDirectEnabled: !isLoopbackAddr(this.bindHost),
+          screenStreamPort: this.screenStreamer?.port ?? null,
+          screenStreamSupported: Boolean(this.screenStreamer),
           authModes,
           pairingActive: Boolean(this.authStore.getActivePairing()),
           pairedClientsCount: this.authStore.state.clients.length,
@@ -901,6 +916,30 @@ export class PhoneBridgeServer {
         return;
       }
 
+      if (path === "/bridge/v1/screen/status" && req.method === "GET") {
+        if (!this.screenStreamer) {
+          return sendError(res, 404, "screen_stream_unavailable", "手机端未启用本地直推视频服务", { retryable: false });
+        }
+        return sendJson(res, 200, { ok: true, status: this.screenStreamer.getStatus() });
+      }
+
+      if (path === "/bridge/v1/screen/displays" && req.method === "GET") {
+        const displays = this.screenStreamer ? await this.screenStreamer.listDisplays() : [];
+        return sendJson(res, 200, { ok: true, displays });
+      }
+
+      if (path === "/bridge/v1/screen/stage-binaries" && req.method === "POST") {
+        if (!this.screenStreamer) {
+          return sendError(res, 404, "screen_stream_unavailable", "手机端未启用本地直推视频服务", { retryable: false });
+        }
+        const body = await readJsonBody(req);
+        const saved = this.screenStreamer.stageUploadedBinaries({
+          scrcpyJarBase64: body.scrcpyJarBase64,
+          bridgeJarBase64: body.bridgeJarBase64,
+        });
+        return sendJson(res, 200, { ok: true, saved, status: this.screenStreamer.getStatus() });
+      }
+
       if (path === "/bridge/v1/mirror/abort" && req.method === "POST") {
         const body = await readJsonBody(req);
         const out = this.mirrorManager
@@ -992,6 +1031,11 @@ export class PhoneBridgeServer {
         },
         cleanup
       );
+      return;
+    }
+
+    if ((url.pathname === "/bridge/v1/screen/ws" || url.pathname === "/screen/ws") && this.screenStreamer) {
+      this.screenStreamer.handleUpgrade(req, socket, head);
       return;
     }
 

@@ -30,11 +30,21 @@ copyFileSync(join(pcPkgDir, "lib", "index.js"), join(rootLibDir, "pc-host.js"));
 copyFileSync(join(pcPkgDir, "lib", "preset-tools.js"), join(rootLibDir, "preset-tools.js"));
 copyFileSync(join(pcPkgDir, "lib", "preset-mirror.js"), join(rootLibDir, "preset-mirror.js"));
 
-const pcScrcpyJar = join(pcPkgDir, "resources", "scrcpy", "scrcpy-server.jar");
+const pcScrcpyDir = join(pcPkgDir, "resources", "scrcpy");
+const phoneScrcpyDir = join(phonePkgDir, "resources", "scrcpy");
 const rootScrcpyDir = join(root, "resources", "scrcpy");
-if (existsSync(pcScrcpyJar)) {
-  mkdirSync(rootScrcpyDir, { recursive: true });
-  copyFileSync(pcScrcpyJar, join(rootScrcpyDir, "scrcpy-server.jar"));
+for (const filename of ["scrcpy-server.jar", "dsh-scrcpy-tcp-bridge.jar"]) {
+  const src = [join(rootScrcpyDir, filename), join(pcScrcpyDir, filename), join(phoneScrcpyDir, filename)].find((p) =>
+    existsSync(p)
+  );
+  if (!src) continue;
+  for (const dstDir of [rootScrcpyDir, pcScrcpyDir, phoneScrcpyDir]) {
+    const dst = join(dstDir, filename);
+    if (dst !== src) {
+      mkdirSync(dstDir, { recursive: true });
+      copyFileSync(src, dst);
+    }
+  }
 }
 
 // 2. Bundle phone host (zero external deps) into root lib/phone-host.js

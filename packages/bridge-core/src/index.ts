@@ -11,3 +11,4 @@ export * from "./transport/bridge-client.js";
 export * from "./screen/input-gate.js";
 export * from "./screen/video-frame.js";
 export * from "./screen/scrcpy-engine.js";
+export * from "./screen/lan-screen-engine.js";

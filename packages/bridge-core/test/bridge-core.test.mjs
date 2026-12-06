@@ -16,6 +16,8 @@ import {
   ConnectionSupervisor,
   HEARTBEAT_BYTE,
   InputGate,
+  LanScreenEngine,
+  LanScreenStartError,
   MultiDeviceManager,
   PhoneBeaconReceiver,
   PlainFileCipher,
@@ -1293,5 +1295,92 @@ test("AdbManager.connectEndpoint fails fast on unreachable TCP port without invo
   } finally {
     await mgr.stop();
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("LanScreenEngine: streams binary H.264/audio frames over authenticated LAN WS, enforces InputGate, and surfaces shell_unavailable", async () => {
+  const { WebSocketServer } = await import("ws");
+  const wss = new WebSocketServer({ host: "127.0.0.1", port: 0 });
+  await new Promise((r) => wss.once("listening", r));
+  const port = wss.address().port;
+
+  const receivedMsgs = [];
+  let failWithShellUnavailable = false;
+
+  wss.on("connection", (ws, req) => {
+    assert.equal(req.headers.authorization, "Bearer tok-lan-stream");
+    ws.on("message", (raw) => {
+      const msg = JSON.parse(raw.toString("utf8"));
+      receivedMsgs.push(msg);
+      if (msg.type === "start") {
+        if (failWithShellUnavailable) {
+          ws.send(JSON.stringify({ type: "screen-error", code: "shell_unavailable", message: "no shell" }));
+          return;
+        }
+        ws.send(JSON.stringify({ type: "screen-status", running: true, streaming: true, width: 1080, height: 2400, audioState: "streaming" }));
+        ws.send(
+          encodeBinaryVideoFrame({
+            kind: "scrcpy-config",
+            codec: "h264",
+            width: 1080,
+            height: 2400,
+            displayId: 0,
+            data: new Uint8Array([0, 0, 0, 1, 0x67, 0x42]),
+          })
+        );
+        ws.send(
+          encodeBinaryVideoFrame({
+            kind: "scrcpy-frame",
+            codec: "h264",
+            keyframe: true,
+            pts: 0n,
+            displayId: 0,
+            data: new Uint8Array([0, 0, 0, 1, 0x65, 0x88]),
+          })
+        );
+      }
+    });
+  });
+
+  try {
+    const engine = new LanScreenEngine({
+      host: "127.0.0.1",
+      port,
+      token: "tok-lan-stream",
+      initialControlMode: "view-only",
+      initialQuality: "high",
+      initialAudioMode: "pc-only",
+    });
+    const frames = [];
+    engine.on("frame", (f) => frames.push(f));
+    await engine.start();
+    await new Promise((r) => setTimeout(r, 40));
+
+    assert.ok(engine.getCachedConfig());
+    assert.ok(engine.getCachedKeyframe());
+    assert.ok(frames.some((f) => f.kind === "scrcpy-config"));
+    assert.ok(frames.some((f) => f.kind === "scrcpy-frame" && f.keyframe));
+
+    // InputGate blocks in view-only and sends over WS in takeover
+    const blocked = await engine.sendHumanControl({ type: "touch-down", pointerId: 1, x: 10, y: 20, width: 1080, height: 2400 });
+    assert.equal(blocked.ok, false);
+    assert.equal(blocked.code, "CONTROL_MODE_VIEW_ONLY");
+
+    engine.setControlMode("takeover");
+    const allowed = await engine.sendHumanControl({ type: "touch-down", pointerId: 1, x: 10, y: 20, width: 1080, height: 2400 });
+    assert.equal(allowed.ok, true);
+    await new Promise((r) => setTimeout(r, 30));
+    assert.ok(receivedMsgs.some((m) => m.type === "control" && m.command?.type === "touch-down"));
+    await engine.stop();
+
+    // Verify shell_unavailable surfaces structured LanScreenStartError immediately for fallback
+    failWithShellUnavailable = true;
+    const engine2 = new LanScreenEngine({ host: "127.0.0.1", port, token: "tok-lan-stream" });
+    await assert.rejects(
+      () => engine2.start(),
+      (err) => err instanceof LanScreenStartError && err.code === "shell_unavailable"
+    );
+  } finally {
+    await new Promise((r) => wss.close(r));
   }
 });

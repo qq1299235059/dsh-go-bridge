@@ -11,6 +11,7 @@ import {
   AdbManager,
   AuthVault,
   BridgeClient,
+  LanScreenEngine,
   MultiDeviceManager,
   PhoneBeaconReceiver,
   SCRCPY_QUALITY_PROFILES,
@@ -258,11 +259,13 @@ export class PcBridgeService extends EventEmitter implements BridgeToolHost {
 
   private readonly config: PcBridgeConfig;
   private scrcpyServerPath: string;
+  private bridgeDexJarPath: string;
   private readonly prefsPath: string;
   private readonly mirrorBindingsPath: string;
   private readonly beaconReceiver: PhoneBeaconReceiver;
 
-  private scrcpyEngine: ScrcpyEngine | null = null;
+  private scrcpyEngine: ScrcpyEngine | LanScreenEngine | null = null;
+  private activeScreenKind: "phone-lan-scrcpy" | "adb-scrcpy" | null = null;
   private scrcpyDeviceId: string | null = null;
   private scrcpySerial: string | null = null;
   private scrcpyAvailableReason: string | null = null;
@@ -316,6 +319,12 @@ export class PcBridgeService extends EventEmitter implements BridgeToolHost {
           userCacheJar,
         ];
     this.scrcpyServerPath = candidates.find((p) => existsSync(p)) ?? candidates[0];
+    const bridgeDexCandidates = [
+      join(pkgRoot, "resources", "scrcpy", "dsh-scrcpy-tcp-bridge.jar"),
+      resolve(import.meta.dirname, "..", "resources", "scrcpy", "dsh-scrcpy-tcp-bridge.jar"),
+      resolve(import.meta.dirname, "..", "..", "resources", "scrcpy", "dsh-scrcpy-tcp-bridge.jar"),
+    ];
+    this.bridgeDexJarPath = bridgeDexCandidates.find((p) => existsSync(p)) ?? bridgeDexCandidates[0];
     if (!existsSync(this.scrcpyServerPath)) {
       this.scrcpyAvailableReason = `缺少 scrcpy-server.jar（预期路径：${this.scrcpyServerPath}）`;
     }
@@ -793,7 +802,7 @@ export class PcBridgeService extends EventEmitter implements BridgeToolHost {
     if (!activeId) {
       return this.triggerReconnect();
     }
-    if (!slot?.serial) {
+    if (!slot?.serial || this.activeScreenKind === "phone-lan-scrcpy") {
       const out = await this.startScreen(activeId);
       return out.state;
     }
@@ -834,8 +843,38 @@ export class PcBridgeService extends EventEmitter implements BridgeToolHost {
     const run = (async (): Promise<{ state: BridgeSnapshotState; adbResult: EnsureAdbReadyResult }> => {
       this.screenWantedDevices.add(targetId);
       this.screenError = null;
-      this.manager.setSlotScreenState(targetId, "connecting", "正在拉起无线调试并准备投屏…");
+      this.manager.setSlotScreenState(targetId, "connecting", "正在启动实时投屏通道…");
       try {
+        const slot = this.manager.getSlot(targetId);
+        const client = this.manager.getClient(targetId);
+
+        // 1. Prefer phone-hosted direct LAN video stream (dedicated phone port :3092, ZERO PC ADB!)
+        if (
+          slot?.state === "ready" &&
+          client &&
+          slot.health &&
+          (slot.health.screenStreamSupported || slot.health.screenStreamPort) &&
+          slot.transport !== "usb"
+        ) {
+          this.manager.setSlotScreenState(
+            targetId,
+            "connecting",
+            `正在连接手机独立视频端口 (:${slot.health.screenStreamPort || client.port}) 局域网直推…`
+          );
+          const lanRes = await this.tryStartPhoneLanStream(targetId, client, slot.health);
+          if (lanRes.ok) {
+            const detail = `投屏已就绪（手机独立端口 :${lanRes.port} 局域网直推，零 PC ADB）`;
+            this.manager.setSlotScreenState(targetId, "ready", detail);
+            return {
+              state: this.getState(),
+              adbResult: { ok: true, serial: null, message: detail },
+            };
+          }
+          // Fall through seamlessly to on-demand ADB scrcpy if phone local shell is unavailable.
+        }
+
+        // 2. Fallback: on-demand ADB wireless activation + auto :5555 port pinning + scrcpy
+        this.manager.setSlotScreenState(targetId, "connecting", "正在拉起无线调试并准备 ADB 投屏…");
         const adbResult = await this.manager.ensureAdbReadyForDevice(targetId, options);
         if (!adbResult.ok || !adbResult.serial) {
           this.screenError = adbResult.message ?? "未能建立 ADB 投屏通道";
@@ -1156,11 +1195,14 @@ export class PcBridgeService extends EventEmitter implements BridgeToolHost {
     }));
 
     const scrcpyAvailable = existsSync(this.scrcpyServerPath);
-    const activeScreenTransport: ScreenTransportKind | null = this.scrcpyEngine
-      ? "adb-scrcpy"
-      : this.snapshotFallbackActive
-        ? "adb-snapshot"
-        : null;
+    const activeScreenTransport: ScreenTransportKind | null =
+      this.activeScreenKind === "phone-lan-scrcpy" && this.scrcpyEngine
+        ? "phone-lan-scrcpy"
+        : this.scrcpyEngine
+          ? "adb-scrcpy"
+          : this.snapshotFallbackActive
+            ? "adb-snapshot"
+            : null;
 
     const activeScreenState: ScreenLinkState =
       snap.state !== "ready"
@@ -1442,12 +1484,137 @@ export class PcBridgeService extends EventEmitter implements BridgeToolHost {
     void tick();
   }
 
+  /**
+   * Attempt zero-PC-ADB 60fps H.264 direct LAN streaming from the phone plugin's dedicated
+   * video port (`screenStreamPort`, default `:3092`). Automatically stages binaries to phone
+   * if missing, and returns `{ ok: false }` cleanly so caller can fall back to PC ADB scrcpy.
+   */
+  private async tryStartPhoneLanStream(
+    deviceId: string,
+    client: BridgeClient,
+    health: PhoneHealth
+  ): Promise<{ ok: boolean; code?: string; message?: string; port?: number }> {
+    const token = client.getToken();
+    if (!token) {
+      return { ok: false, code: "missing_token", message: "缺少设备鉴权令牌" };
+    }
+
+    try {
+      const statusRes = await client.getScreenStreamStatus().catch(() => null);
+      if (statusRes?.status && !statusRes.status.binariesReady) {
+        const jarReady = await this.ensureScrcpyServerJar();
+        const payload: { scrcpyJarBase64?: string; bridgeJarBase64?: string } = {};
+        if (jarReady && existsSync(this.scrcpyServerPath)) {
+          payload.scrcpyJarBase64 = readFileSync(this.scrcpyServerPath).toString("base64");
+        }
+        if (existsSync(this.bridgeDexJarPath)) {
+          payload.bridgeJarBase64 = readFileSync(this.bridgeDexJarPath).toString("base64");
+        }
+        if (payload.scrcpyJarBase64 || payload.bridgeJarBase64) {
+          await client.stageScreenBinaries(payload).catch(() => {});
+        }
+      }
+    } catch {
+      // Best-effort status/binary check.
+    }
+
+    const targetHost = client.host;
+    const targetPort =
+      targetHost !== "127.0.0.1" && typeof health.screenStreamPort === "number" && health.screenStreamPort > 0
+        ? health.screenStreamPort
+        : client.port;
+
+    await this.stopScrcpy();
+    this.screenStarted = false;
+    this.screenError = null;
+    this.scrcpyDeviceId = deviceId;
+    this.scrcpySerial = null;
+    this.activeScreenKind = "phone-lan-scrcpy";
+
+    const activeDisplay = this.deviceActiveDisplayId.get(deviceId) ?? 0;
+    const engine = new LanScreenEngine({
+      host: targetHost,
+      port: targetPort,
+      token,
+      displayId: activeDisplay,
+      initialControlMode: this.controlMode,
+      initialQuality: this.qualityPreset,
+      initialAudioMode: this.audioMode,
+    });
+    this.scrcpyEngine = engine;
+
+    engine.on("frame", (pkt: VideoFramePacket) => {
+      if (this.scrcpyEngine !== engine) return;
+      if (pkt.kind === "scrcpy-config" || pkt.kind === "scrcpy-frame") {
+        this.clearFirstFrameTimer();
+        if (this.snapshotFallbackActive) {
+          this.stopSnapshotFallback();
+        }
+        if (!this.screenStarted || this.screenError !== null) {
+          this.screenStarted = true;
+          this.screenError = null;
+          this.emitState();
+        }
+      }
+      this.emit("frame", pkt);
+    });
+    engine.on("display-change", (id: number) => {
+      this.deviceActiveDisplayId.set(deviceId, id);
+      this.emitState();
+    });
+    engine.on("control-mode-change", (mode: ControlMode) => {
+      this.controlMode = mode;
+      this.emitState();
+    });
+    engine.on("audio-change", (evt: { mode: AudioOutputMode; state: AudioStreamState; error: string | null }) => {
+      this.audioMode = evt.mode;
+      this.audioState = evt.state;
+      this.audioError = evt.error;
+      this.emitState();
+    });
+    engine.on("error", (err: unknown) => {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.screenError = `局域网直推投屏异常：${msg}`;
+      this.emitState();
+    });
+
+    try {
+      await engine.start();
+      this.screenStarted = true;
+      this.screenError = null;
+      // Refresh display list asynchronously via phone local shell (zero PC ADB!)
+      void client
+        .getScreenDisplays()
+        .then((res) => {
+          if (Array.isArray(res?.displays) && res.displays.length > 0) {
+            this.deviceDisplays.set(deviceId, res.displays);
+            this.emitState();
+          }
+        })
+        .catch(() => {});
+      this.emitState();
+      return { ok: true, port: targetPort };
+    } catch (err) {
+      const code = (err as { code?: string })?.code || "lan_stream_failed";
+      const message = err instanceof Error ? err.message : String(err);
+      if (this.scrcpyEngine === engine) {
+        this.scrcpyEngine = null;
+        this.activeScreenKind = null;
+        this.scrcpyDeviceId = null;
+      }
+      engine.removeAllListeners();
+      await engine.stop().catch(() => {});
+      return { ok: false, code, message };
+    }
+  }
+
   private async startScrcpy(deviceId: string, serial: string): Promise<void> {
     await this.stopScrcpy();
     this.screenStarted = false;
     this.screenError = null;
     this.scrcpyDeviceId = deviceId;
     this.scrcpySerial = serial;
+    this.activeScreenKind = "adb-scrcpy";
 
     const jarReady = await this.ensureScrcpyServerJar();
     if (!jarReady) {
@@ -1544,6 +1711,7 @@ export class PcBridgeService extends EventEmitter implements BridgeToolHost {
     this.screenStarted = false;
     this.scrcpyDeviceId = null;
     this.scrcpySerial = null;
+    this.activeScreenKind = null;
     this.audioState = "off";
     this.audioError = null;
     const cur = this.scrcpyEngine;

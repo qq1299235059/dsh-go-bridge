@@ -381,7 +381,15 @@ export function BridgeSettingsTab() {
             <div>活动设备序列号：{state?.activeSerial || "无"}</div>
             <div>本地转发端口：{state?.localBridgePort ?? "未建立"}</div>
             <div>
-              投屏引擎：{state?.activeScreenTransport || "未启动"}（scrcpy 组件：{state?.scrcpyAvailable ? "已就绪" : "缺失"}）
+              投屏引擎：
+              {state?.activeScreenTransport === "phone-lan-scrcpy"
+                ? "手机独立端口直推（零 PC ADB）"
+                : state?.activeScreenTransport === "adb-scrcpy"
+                  ? "ADB Scrcpy 硬件投屏"
+                  : state?.activeScreenTransport === "adb-snapshot"
+                    ? "ADB 静帧降级"
+                    : "未启动"}
+              （scrcpy 组件：{state?.scrcpyAvailable ? "已就绪" : "缺失"}）
             </div>
             {state?.scrcpyServerPath && <div>scrcpy 路径：{state.scrcpyServerPath}</div>}
             {state?.screenError && <div style={{ color: "var(--dsw-alias-state-error-primary, #ec1313)" }}>投屏状态：{state.screenError}</div>}

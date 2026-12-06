@@ -5,6 +5,7 @@ import WebSocket from "ws";
 import type {
   AuthorizedClientSummary,
   BridgeStructuredError,
+  DisplayInfo,
   DshSessionGrant,
   EnsureWirelessAdbResult,
   MirrorContentBlock,
@@ -306,6 +307,35 @@ export class BridgeClient extends EventEmitter {
       `/bridge/v1/adb/status${refresh ? "?refresh=1" : ""}`,
       { auth: true, timeoutMs: 8000 }
     );
+  }
+
+  /** Query phone-hosted direct LAN video stream server status (zero PC ADB). */
+  async getScreenStreamStatus(): Promise<{
+    ok: boolean;
+    status: {
+      port: number | null;
+      running: boolean;
+      streaming: boolean;
+      binariesReady: boolean;
+      runner: string | null;
+      lastError: string | null;
+    };
+  }> {
+    return this.requestJson("GET", "/bridge/v1/screen/status", { auth: true, timeoutMs: 5000 });
+  }
+
+  /** Query Android displays via phone's local shell without touching PC ADB. */
+  async getScreenDisplays(): Promise<{ ok: boolean; displays: DisplayInfo[] }> {
+    return this.requestJson("GET", "/bridge/v1/screen/displays", { auth: true, timeoutMs: 6000 });
+  }
+
+  /** Upload scrcpy-server.jar / dsh-scrcpy-tcp-bridge.jar to phone cache over LAN if missing on phone. */
+  async stageScreenBinaries(payload: { scrcpyJarBase64?: string; bridgeJarBase64?: string }): Promise<{ ok: boolean }> {
+    return this.requestJson("POST", "/bridge/v1/screen/stage-binaries", {
+      body: payload,
+      auth: true,
+      timeoutMs: 15_000,
+    });
   }
 
   /** Ask the phone control plane to enable/verify wireless ADB on demand and return the active port. */

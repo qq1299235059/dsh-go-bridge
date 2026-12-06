@@ -26,8 +26,8 @@ export type QualityPreset = "high" | "balanced" | "low";
 
 export type ToolScopeMode = "phone-only" | "collaborate";
 
-/** Unified v2 screen transport: scrcpy-server over ADB, or explicit visible ADB snapshot fallback when scrcpy is unavailable. */
-export type ScreenTransportKind = "adb-scrcpy" | "adb-snapshot";
+/** Unified v2 screen transport: phone-hosted direct LAN scrcpy stream, scrcpy-server over ADB, or explicit ADB snapshot fallback. */
+export type ScreenTransportKind = "phone-lan-scrcpy" | "adb-scrcpy" | "adb-snapshot";
 
 /** Exactly 4 user-visible connection states (control plane). */
 export type SupervisorState = "unpaired" | "disconnected" | "connecting" | "ready" | "revoked";
@@ -265,6 +265,8 @@ export interface PhoneHealth {
   bridgePort: number;
   bindHost?: string;
   lanDirectEnabled?: boolean;
+  screenStreamPort?: number | null;
+  screenStreamSupported?: boolean;
   authModes: string[];
   pairingActive: boolean;
   pairedClientsCount: number;

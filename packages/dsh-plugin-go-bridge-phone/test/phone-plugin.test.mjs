@@ -1028,3 +1028,166 @@ test("filterAndSortLanAddresses excludes Android cellular rmnet/ccmni/clat inter
   assert.deepEqual(lanIps, ["192.168.1.100"]);
   assert.deepEqual(vpnIps, ["100.64.0.9"]);
 });
+
+test("PhoneLocalScrcpyStreamer & scrcpy-protocol: zero-PC-ADB dedicated port video/audio WS stream, control forwarding, and auth", async () => {
+  const {
+    ScrcpyVideoStreamParser,
+    ScrcpyAudioStreamParser,
+    encodeScrcpyControlCommand,
+  } = await import("../lib/scrcpy-protocol.js");
+  const { PhoneLocalScrcpyStreamer } = await import("../lib/local-scrcpy-streamer.js");
+  const { PhoneAuthStore } = await import("../lib/auth-store.js");
+  const { default: net } = await import("node:net");
+
+  // 1. Verify exact scrcpy v3.3.3 binary control packet serialization
+  const touchPkts = encodeScrcpyControlCommand({
+    type: "touch-down",
+    pointerId: 1,
+    x: 100,
+    y: 200,
+    width: 1080,
+    height: 2400,
+  });
+  assert.equal(touchPkts.length, 1);
+  assert.equal(
+    touchPkts[0].toString("hex"),
+    "0200000000000000000100000064000000c804380960ffff0000000100000001"
+  );
+  const keyPkts = encodeScrcpyControlCommand({ type: "key", keyCode: "BACK", action: "down" });
+  assert.equal(keyPkts[0].toString("hex"), "0000000000040000000000000000");
+
+  // 2. End-to-end loopback DshScrcpyTcpBridge -> PhoneLocalScrcpyStreamer -> authenticated WS client
+  const dir = mkdtempSync(join(tmpdir(), "dsh-phone-lan-stream-"));
+  const authStore = new PhoneAuthStore({ filePath: join(dir, "auth.json"), deviceName: "DemoPhone" });
+  const issued = authStore.issueClientToken({ clientName: "TestPC", platform: "win32", transport: "lan" });
+
+  const receivedControlChunks = [];
+  const openBridgeSockets = [];
+
+  const streamer = new PhoneLocalScrcpyStreamer({
+    authStore,
+    bindHost: "127.0.0.1",
+    preferredPort: 0,
+    heartbeatIntervalMs: 120,
+    idleStopDelayMs: 5000,
+    async launchBridgeOverride({ tcpPort, token, hasAudio, hasControl }) {
+      const connectRole = (role) =>
+        new Promise((resolveSock, rejectSock) => {
+          const s = net.connect(tcpPort, "127.0.0.1", () => {
+            s.write(`DSH_SCRCPY_V1 ${token} ${role}\n`);
+            resolveSock(s);
+          });
+          s.on("error", rejectSock);
+          openBridgeSockets.push(s);
+        });
+
+      const videoSock = await connectRole("video");
+      const audioSock = hasAudio ? await connectRole("audio") : null;
+      const controlSock = hasControl ? await connectRole("control") : null;
+
+      if (controlSock) {
+        controlSock.on("data", (d) => receivedControlChunks.push(Buffer.from(d)));
+      }
+
+      // Send 12-byte scrcpy video codec meta (h264 1080x2400) + config packet + keyframe packet
+      const codecMeta = Buffer.alloc(12);
+      codecMeta.write("h264", 0, "ascii");
+      codecMeta.writeUInt32BE(1080, 4);
+      codecMeta.writeUInt32BE(2400, 8);
+
+      const sps = Buffer.from([0, 0, 0, 1, 0x67, 0x42, 0x00, 0x1f]);
+      const cfgHdr = Buffer.alloc(12);
+      cfgHdr.writeBigUInt64BE(1n << 63n, 0);
+      cfgHdr.writeUInt32BE(sps.length, 8);
+
+      const idr = Buffer.from([0, 0, 0, 1, 0x65, 0x88, 0x84, 0x21]);
+      const kfHdr = Buffer.alloc(12);
+      kfHdr.writeBigUInt64BE((1n << 62n) | 1000n, 0);
+      kfHdr.writeUInt32BE(idr.length, 8);
+
+      videoSock.write(Buffer.concat([codecMeta, cfgHdr, sps, kfHdr, idr]));
+
+      if (audioSock) {
+        const aMeta = Buffer.alloc(4);
+        aMeta.writeUInt32BE(0x00726177, 0);
+        const pcm = Buffer.from([1, 2, 3, 4, 5, 6, 7, 8]);
+        const aHdr = Buffer.alloc(12);
+        aHdr.writeBigUInt64BE(2000n, 0);
+        aHdr.writeUInt32BE(pcm.length, 8);
+        audioSock.write(Buffer.concat([aMeta, aHdr, pcm]));
+      }
+    },
+  });
+
+  try {
+    const port = await streamer.startServer();
+    assert.ok(port > 0);
+
+    // Connect raw WebSocket client using Node built-in global WebSocket (Node 22+) or manual upgrade check
+    // First test unauthorized upgrade -> 401
+    const unauthStatus = await new Promise((resolve) => {
+      const s = net.connect(port, "127.0.0.1", () => {
+        s.write(
+          "GET /bridge/v1/screen/ws HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+        );
+      });
+      s.once("data", (d) => {
+        resolve(d.toString("ascii").split("\r\n")[0]);
+        s.destroy();
+      });
+    });
+    assert.ok(unauthStatus.includes("401"), `Expected 401 for unauthenticated WS, got ${unauthStatus}`);
+
+    // Authenticated WebSocket via Node's native WebSocket (with ?token= query param)
+    const ws = new WebSocket(`ws://127.0.0.1:${port}/bridge/v1/screen/ws?token=${encodeURIComponent(issued.clientToken)}`);
+    ws.binaryType = "arraybuffer";
+    const binaryFrames = [];
+    const textMessages = [];
+
+    await new Promise((resolve, reject) => {
+      ws.addEventListener("open", () => {
+        ws.send(JSON.stringify({ type: "start", quality: "high", audioMode: "pc-only", displayId: 0 }));
+      });
+      ws.addEventListener("message", (ev) => {
+        if (typeof ev.data === "string") {
+          textMessages.push(JSON.parse(ev.data));
+        } else {
+          binaryFrames.push(Buffer.from(ev.data));
+          if (binaryFrames.some((b) => b[0] === 1) && binaryFrames.some((b) => b[0] === 2) && binaryFrames.some((b) => b[0] === 5)) {
+            resolve();
+          }
+        }
+      });
+      ws.addEventListener("error", (e) => reject(e));
+      setTimeout(() => reject(new Error("Timed out waiting for direct LAN video+audio frames")), 4000);
+    });
+
+    assert.ok(binaryFrames.some((b) => b[0] === 1), "Must receive scrcpy-config frame (kind=1)");
+    assert.ok(binaryFrames.some((b) => b[0] === 2 && (b[13] & 1) === 1), "Must receive scrcpy keyframe (kind=2, keyframe=1)");
+    assert.ok(binaryFrames.some((b) => b[0] === 5), "Must receive scrcpy-audio PCM frame (kind=5)");
+
+    // Send touch control over WS -> must arrive as exact 32-byte scrcpy INJECT_TOUCH_EVENT on controlTcp!
+    ws.send(
+      JSON.stringify({
+        type: "control",
+        command: { type: "touch-down", pointerId: 1, x: 100, y: 200, width: 1080, height: 2400 },
+      })
+    );
+    await new Promise((r) => setTimeout(r, 80));
+    const ctrlAll = Buffer.concat(receivedControlChunks);
+    assert.equal(
+      ctrlAll.toString("hex"),
+      "0200000000000000000100000064000000c804380960ffff0000000100000001"
+    );
+
+    ws.close();
+    void ScrcpyVideoStreamParser;
+    void ScrcpyAudioStreamParser;
+  } finally {
+    for (const s of openBridgeSockets) {
+      try { s.destroy(); } catch {}
+    }
+    await streamer.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

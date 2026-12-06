@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs";
 import { PhoneAuthStore } from "./auth-store.js";
 import { PhoneBridgeServer } from "./bridge-server.js";
 import { installLoopbackProxyGuardHook } from "./dsh-cookie.js";
+import { PhoneLocalScrcpyStreamer } from "./local-scrcpy-streamer.js";
 import { PhoneMirrorSessionManager } from "./mirror-session.js";
 import { registerDshGoNativeUi } from "./native-ui.js";
 import { PhoneSkillProxy } from "./skill-proxy.js";
@@ -98,6 +99,27 @@ export function apply(ctx, config = {}) {
   });
   bridgeServer.mirrorManager = mirrorManager;
 
+  const preferredScreenPort = Number.isInteger(opts.screenPort)
+    ? opts.screenPort
+    : opts.port === 0
+      ? 0
+      : 3092;
+  const screenStreamer =
+    opts.enableLocalScreenStream === false
+      ? null
+      : new PhoneLocalScrcpyStreamer({
+          authStore,
+          toolProxy,
+          bindHost,
+          preferredPort: preferredScreenPort,
+          getAdbStatus: () => bridgeServer?.lastSelfCheck?.adbStatus ?? null,
+          scrcpyJarPath: opts.scrcpyJarPath,
+          bridgeJarPath: opts.bridgeJarPath,
+          shellRunner: opts.screenShellRunner,
+          launchBridgeOverride: opts.screenLaunchBridgeOverride,
+        });
+  bridgeServer.screenStreamer = screenStreamer;
+
   uiNotifier = registerDshGoNativeUi(ctx, { authStore, bridgeServer, toolProxy });
 
   ctx.on?.("internal/plugin", () => {
@@ -123,5 +145,5 @@ export function apply(ctx, config = {}) {
     void bridgeServer.stop();
   }, "dsh-plugin-go-bridge-phone: lifecycle");
 
-  return { authStore, toolProxy, mirrorManager, bridgeServer, proxyHook, ready: startPromise };
+  return { authStore, toolProxy, mirrorManager, screenStreamer, bridgeServer, proxyHook, ready: startPromise };
 }
