@@ -105,6 +105,7 @@ export function BridgePanel(_props: BridgePanelProps) {
     state,
     registerFrameHandler,
     connect,
+    connectEndpoint,
     disconnect,
     switchActiveDevice,
     reconnect,
@@ -131,6 +132,7 @@ export function BridgePanel(_props: BridgePanelProps) {
   const [addPhoneOpen, setAddPhoneOpen] = useState(false);
   const [addPairAddr, setAddPairAddr] = useState("");
   const [addPairCode, setAddPairCode] = useState("");
+  const [manualEndpoint, setManualEndpoint] = useState("");
   const [audioMenuOpen, setAudioMenuOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   const [landscapeHintDismissed, setLandscapeHintDismissed] = useState(false);
@@ -607,6 +609,38 @@ export function BridgePanel(_props: BridgePanelProps) {
             </>
           )}
 
+          {(supState === "disconnected" || supState === "connecting") && (
+            <form
+              style={{ display: "flex", gap: 4, padding: "4px 6px" }}
+              onSubmit={(e) => {
+                e.preventDefault();
+                if (!manualEndpoint.trim() || busy) return;
+                void runAction(async () => {
+                  await connectEndpoint(manualEndpoint, activeDeviceId ?? undefined);
+                  setManualEndpoint("");
+                  setMenuOpen(false);
+                  showSharedNotice("已按指定端口触发连接");
+                });
+              }}
+            >
+              <input
+                className="dshgb-input"
+                style={{ flex: 1, height: 26, fontSize: 11.5 }}
+                placeholder="新端口或 IP:端口"
+                value={manualEndpoint}
+                onChange={(e) => setManualEndpoint(e.target.value)}
+              />
+              <button
+                type="submit"
+                className="dshgb-btn-outline"
+                style={{ height: 26, padding: "0 8px", fontSize: 11.5 }}
+                disabled={busy || !manualEndpoint.trim()}
+              >
+                直连
+              </button>
+            </form>
+          )}
+
           {supState !== "unpaired" && (
             <button
               type="button"
@@ -761,6 +795,34 @@ export function BridgePanel(_props: BridgePanelProps) {
                 解除配对
               </button>
             </div>
+            <form
+              style={{ display: "flex", gap: 6, marginTop: 10, width: "100%", maxWidth: 250 }}
+              onSubmit={(e) => {
+                e.preventDefault();
+                if (!manualEndpoint.trim() || busy) return;
+                void runAction(async () => {
+                  await connectEndpoint(manualEndpoint, activeDeviceId ?? undefined);
+                  setManualEndpoint("");
+                  showSharedNotice("已按指定端口发起连接…");
+                });
+              }}
+            >
+              <input
+                className="dshgb-input"
+                style={{ flex: 1, height: 28, fontSize: 12 }}
+                placeholder="端口变动？填新端口如 41575"
+                value={manualEndpoint}
+                onChange={(e) => setManualEndpoint(e.target.value)}
+              />
+              <button
+                type="submit"
+                className="dshgb-btn-outline"
+                style={{ height: 28, padding: "0 10px", fontSize: 12 }}
+                disabled={busy || !manualEndpoint.trim()}
+              >
+                直连
+              </button>
+            </form>
           </div>
         ) : displayMode !== "sidebar" ? (
           <div className="dshgb-docked-placeholder">

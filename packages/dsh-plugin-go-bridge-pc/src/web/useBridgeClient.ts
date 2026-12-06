@@ -398,6 +398,15 @@ export function useBridgeClient(options: UseBridgeClientOptions = {}) {
     return next;
   }, []);
 
+  const connectEndpoint = useCallback(async (endpoint: string, deviceId?: string) => {
+    const next = await apiPost<BridgeSnapshotState>("/connect-endpoint", {
+      endpoint: endpoint.trim(),
+      ...(deviceId ? { deviceId } : {}),
+    });
+    setSharedBridgeState(next);
+    return next;
+  }, []);
+
   const unpair = useCallback(async (opts: { revokeOnPhone?: boolean; bridgeInstanceId?: string; deviceId?: string } = {}) => {
     const next = await apiPost<BridgeSnapshotState>("/unpair", {
       revokeOnPhone: opts.revokeOnPhone ?? true,
@@ -474,6 +483,7 @@ export function useBridgeClient(options: UseBridgeClientOptions = {}) {
     registerFrameHandler: registerBridgeFrameHandler,
     refreshState,
     connect,
+    connectEndpoint,
     disconnect,
     switchActiveDevice,
     reconnect,

@@ -29,6 +29,8 @@ function buildPanelView(caps) {
         type: "keyValue",
         items: [
           [zh ? "连接状态" : "Status", { $: "data.bridgeStatusText" }],
+          [zh ? "ADB 状态" : "ADB Status", { $: "data.adbStatusText" }],
+          [zh ? "ADB 端口" : "ADB Port", { $: "data.adbPortDisplay" }],
           [zh ? "监听地址" : "Listen", { $: "data.bridgePort" }],
           [zh ? "Wi-Fi IP" : "LAN IP", { $: "data.lanIp" }],
           [zh ? "备用配对码" : "Fallback Code", { $: "data.pairingCodeDisplay" }],
@@ -40,6 +42,7 @@ function buildPanelView(caps) {
           { label: zh ? "断开连接" : "Disconnect", icon: "link_off", action: "disconnect-all" },
           { label: zh ? "恢复连接" : "Resume", icon: "link", action: "resume-bridge" },
           { label: zh ? "刷新状态" : "Refresh", icon: "refresh", action: "refresh-check" },
+          { label: zh ? "复制 ADB 地址" : "Copy ADB", icon: "copy", action: "copy-adb-endpoint" },
           { label: zh ? "生成备用配对码" : "New Code", icon: "qr", action: "generate-code" },
         ],
       },
@@ -68,6 +71,43 @@ function buildPanelData({ authStore, bridgeServer, toolProxy, locale }) {
   const sc = bridgeServer.lastSelfCheck;
 
   const paused = Boolean(bridgeServer.pausedByPhone);
+  const adb = sc?.adbStatus;
+  const adbStatusText = !adb
+    ? zh
+      ? "检测中…"
+      : "Detecting…"
+    : adb.wirelessEnabled
+      ? adb.kind === "tls"
+        ? zh
+          ? "已开启（无线调试 TLS）"
+          : "Enabled (Wireless TLS)"
+        : zh
+          ? "已开启（网络调试 TCP/IP）"
+          : "Enabled (TCP/IP)"
+      : adb.usbEnabled
+        ? zh
+          ? "已开启（仅 USB 调试）"
+          : "Enabled (USB only)"
+        : zh
+          ? "未开启（请在开发者选项打开无线调试）"
+          : "Disabled (Turn on Wireless Debugging)";
+
+  const adbPortDisplay = !adb
+    ? zh
+      ? "检测中…"
+      : "Detecting…"
+    : adb.endpoint
+      ? adb.endpoint
+      : adb.port
+        ? String(adb.port)
+        : adb.usbEnabled
+          ? zh
+            ? "USB 模式（无网络端口）"
+            : "USB (no TCP port)"
+          : zh
+            ? "未监听"
+            : "Not listening";
+
   return {
     authorizedCount: String(clients.length),
     onlineCount: String(onlineSet.size),
@@ -83,6 +123,8 @@ function buildPanelData({ authStore, bridgeServer, toolProxy, locale }) {
         : zh
           ? "就绪（等待电脑连接）"
           : "Ready",
+    adbStatusText,
+    adbPortDisplay,
     pairingCodeDisplay: pairing ? pairing.code : zh ? "ADB 直连免填" : "Auto via ADB",
     bridgePort: `${bridgeServer.bindHost || "127.0.0.1"}:${bridgeServer.port ?? bridgeServer.preferredPort}`,
     lanIp: sc?.lanIps?.length ? sc.lanIps.join(", ") : zh ? "无 Wi-Fi" : "No Wi-Fi",
@@ -167,9 +209,35 @@ export function registerDshGoNativeUi(ctx, { authStore, bridgeServer, toolProxy 
         },
         "refresh-check": async (_scope, event) => {
           const zh = !String(event?.locale || "zh").startsWith("en");
-          await bridgeServer.refreshSelfCheck();
+          const sc = await bridgeServer.refreshSelfCheck({ allowLoopbackScan: true });
+          bridgeServer.sendBeaconToRegisteredPcs({ force: true });
           notifyAll();
-          return { type: "toast", text: zh ? "状态已刷新" : "Status refreshed" };
+          const adbEp = sc?.adbStatus?.endpoint || (sc?.adbStatus?.port ? String(sc.adbStatus.port) : null);
+          return {
+            type: "toast",
+            text: adbEp
+              ? zh
+                ? `状态已刷新 · ADB ${adbEp}`
+                : `Refreshed · ADB ${adbEp}`
+              : zh
+                ? "状态已刷新 · 未检测到无线 ADB 端口"
+                : "Refreshed · No wireless ADB port detected",
+          };
+        },
+        "copy-adb-endpoint": async (_scope, event) => {
+          const zh = !String(event?.locale || "zh").startsWith("en");
+          const sc = bridgeServer.lastSelfCheck || (await bridgeServer.refreshSelfCheck({ allowLoopbackScan: true }));
+          const adbEp = sc?.adbStatus?.endpoint || (sc?.adbStatus?.port ? String(sc.adbStatus.port) : "");
+          if (!adbEp) {
+            return {
+              type: "toast",
+              text: zh ? "当前未开启无线 ADB 端口，请先打开无线调试并点击刷新" : "Wireless ADB is not active",
+            };
+          }
+          return [
+            { type: "copy", text: adbEp },
+            { type: "toast", text: zh ? `已复制 ADB 地址：${adbEp}` : `Copied ADB address: ${adbEp}` },
+          ];
         },
         "revoke-client": (_scope, event) => {
           const zh = !String(event?.locale || "zh").startsWith("en");

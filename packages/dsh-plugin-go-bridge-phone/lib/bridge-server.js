@@ -1,7 +1,26 @@
-import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
+import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
+import dgram from "node:dgram";
 import http from "node:http";
 import { runDeviceSelfCheck } from "./adb-shizuku-check.js";
 import { resolveDshCookieSecret, signDshSessionCookie } from "./dsh-cookie.js";
+
+function signPhoneBeacon(tokenHash, payload) {
+  const adb = payload.adbStatus ?? { enabled: false, wirelessEnabled: false, usbEnabled: false, port: null, kind: "none", endpoint: null, checkedAt: 0 };
+  const canonical = [
+    String(payload.v ?? 1),
+    String(payload.bridgeInstanceId ?? ""),
+    String(payload.clientId ?? ""),
+    String(payload.ts ?? 0),
+    Array.isArray(payload.lanIps) ? payload.lanIps.join(",") : "",
+    adb.enabled ? "1" : "0",
+    adb.wirelessEnabled ? "1" : "0",
+    adb.port !== null && adb.port !== undefined ? String(adb.port) : "",
+    String(adb.kind ?? "none"),
+    String(adb.endpoint ?? ""),
+    payload.pausedByPhone ? "1" : "0",
+  ].join("|");
+  return createHmac("sha256", tokenHash).update(canonical, "utf8").digest("hex");
+}
 
 const WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 /** Raised from 2MB to 16MB to handle high-resolution screenshots and multimodal tool payloads cleanly. */
@@ -204,6 +223,8 @@ export class PhoneBridgeServer {
     this.proxyTokens = new Map();
     /** When true, the phone user actively disconnected and paused background PC auto-reconnects. */
     this.pausedByPhone = false;
+    this.adbMonitorTimer = null;
+    this.lastBeaconSignatureKey = "";
   }
 
   getOnlineClientIds() {
@@ -225,23 +246,123 @@ export class PhoneBridgeServer {
     }
   }
 
-  async refreshSelfCheck() {
+  async refreshSelfCheck({ allowLoopbackScan = true } = {}) {
     if (this.selfCheckPromise) return this.selfCheckPromise;
     this.selfCheckPromise = (async () => {
+      const prevAdbPort = this.lastSelfCheck?.adbStatus?.port ?? null;
       this.lastSelfCheck = await runDeviceSelfCheck({
         dshPort: this.getDshPort(),
         bridgePort: this.port ?? this.preferredPort,
+        lastKnownAdbPort: prevAdbPort,
+        allowLoopbackScan,
       });
       if (this.lastSelfCheck.deviceModel) {
         this.authStore.setDeviceName(this.lastSelfCheck.deviceModel);
       }
       this.broadcastToAuthorized({ type: "selfcheck_updated", selfCheck: this.lastSelfCheck });
+      this.sendBeaconToRegisteredPcs({ force: false });
       this.onStateChange?.();
       return this.lastSelfCheck;
     })().finally(() => {
       this.selfCheckPromise = null;
     });
     return this.selfCheckPromise;
+  }
+
+  /**
+   * Actively push an HMAC-signed UDP unicast status & ADB port report to every paired PC
+   * that registered a beacon target. Works across Wi-Fi IP changes and mDNS-blocked routers.
+   */
+  sendBeaconToRegisteredPcs({ force = false } = {}) {
+    const targets = this.authStore.listBeaconTargets?.() ?? [];
+    if (targets.length === 0) return 0;
+
+    const sc = this.lastSelfCheck;
+    const lanIps = Array.isArray(sc?.lanIps) ? sc.lanIps : [];
+    const adbStatus = sc?.adbStatus ?? {
+      enabled: false,
+      wirelessEnabled: false,
+      usbEnabled: false,
+      port: null,
+      kind: "none",
+      endpoint: null,
+      checkedAt: Date.now(),
+    };
+    const stateKey = `${lanIps.join(",")}|${adbStatus.enabled}|${adbStatus.port}|${adbStatus.kind}|${this.pausedByPhone}`;
+    if (!force && stateKey === this.lastBeaconSignatureKey && this.getOnlineClientIds().size > 0) {
+      return 0;
+    }
+    this.lastBeaconSignatureKey = stateKey;
+
+    const ts = Date.now();
+    let sent = 0;
+    let sock;
+    try {
+      sock = dgram.createSocket("udp4");
+      sock.unref?.();
+    } catch {
+      return 0;
+    }
+
+    const pending = [];
+    for (const target of targets) {
+      const unsigned = {
+        v: 1,
+        bridgeInstanceId: this.authStore.bridgeInstanceId,
+        clientId: target.clientId,
+        deviceName: this.authStore.state.deviceName,
+        ts,
+        lanIps,
+        adbStatus,
+        pausedByPhone: Boolean(this.pausedByPhone),
+      };
+      const sig = signPhoneBeacon(target.tokenHash, unsigned);
+      const buf = Buffer.from(JSON.stringify({ ...unsigned, sig }), "utf8");
+      for (const host of target.hosts) {
+        sent += 1;
+        pending.push(
+          new Promise((resolve) => {
+            try {
+              sock.send(buf, target.port, host, () => resolve());
+            } catch {
+              resolve();
+            }
+          })
+        );
+      }
+    }
+
+    void Promise.allSettled(pending).finally(() => {
+      try {
+        sock.close();
+      } catch {
+        // Ignore.
+      }
+    });
+    return sent;
+  }
+
+  scheduleAdbMonitor() {
+    if (this.adbMonitorTimer) clearTimeout(this.adbMonitorTimer);
+    if (!this.server) return;
+    const hasOnlinePc = this.getOnlineClientIds().size > 0;
+    const hasBeaconTargets = (this.authStore.listBeaconTargets?.().length ?? 0) > 0;
+    // Poll faster (10s) when waiting for PC reconnect; gentler (30s) when already connected or idle
+    const intervalMs = !hasOnlinePc && hasBeaconTargets ? 10_000 : 30_000;
+    this.adbMonitorTimer = setTimeout(async () => {
+      this.adbMonitorTimer = null;
+      if (!this.server) return;
+      try {
+        await this.refreshSelfCheck({ allowLoopbackScan: true });
+        if (!this.getOnlineClientIds().size && (this.authStore.listBeaconTargets?.().length ?? 0) > 0) {
+          this.sendBeaconToRegisteredPcs({ force: true });
+        }
+      } catch {
+        // Ignore transient monitor errors.
+      }
+      this.scheduleAdbMonitor();
+    }, intervalMs);
+    this.adbMonitorTimer.unref?.();
   }
 
   async ensureFreshSelfCheck(maxAgeMs = 30_000) {
@@ -316,6 +437,7 @@ export class PhoneBridgeServer {
     if (this.clientSockets.size === 0) {
       void this.toolProxy.endPhoneRun?.({ completion: "disconnected" });
     }
+    this.sendBeaconToRegisteredPcs({ force: true });
     this.onStateChange?.();
     return { ok: true, disconnectedClients: targetIds.length, closedSockets, pausedByPhone: this.pausedByPhone };
   }
@@ -326,6 +448,7 @@ export class PhoneBridgeServer {
 
   resumeConnections() {
     this.pausedByPhone = false;
+    this.sendBeaconToRegisteredPcs({ force: true });
     this.onStateChange?.();
     return { ok: true, pausedByPhone: false };
   }
@@ -364,6 +487,7 @@ export class PhoneBridgeServer {
         this.server = srv;
         this.port = typeof addr === "object" && addr ? addr.port : candidate;
         await this.refreshSelfCheck();
+        this.scheduleAdbMonitor();
         return this.port;
       } catch (err) {
         lastErr = err;
@@ -374,6 +498,10 @@ export class PhoneBridgeServer {
   }
 
   async stop() {
+    if (this.adbMonitorTimer) {
+      clearTimeout(this.adbMonitorTimer);
+      this.adbMonitorTimer = null;
+    }
     void this.toolProxy.endPhoneRun?.({ completion: "stopped" });
     for (const socks of this.clientSockets.values()) {
       for (const sock of socks) closeWsWithCode(sock, 1001, "Bridge stopping");
@@ -493,6 +621,20 @@ export class PhoneBridgeServer {
 
       if (path === "/bridge/v1/resume" && req.method === "POST") {
         return sendJson(res, 200, this.resumeConnections());
+      }
+
+      if (path === "/bridge/v1/pc-beacon-target" && req.method === "POST") {
+        const body = await readJsonBody(req);
+        const ok = this.authStore.updateClientBeaconTarget(client.clientId, {
+          hosts: body.hosts,
+          port: Number(body.port),
+        });
+        if (!ok) {
+          return sendError(res, 400, "invalid_beacon_target", "需要提供有效的 PC 局域网 hosts 与 UDP port", { retryable: false });
+        }
+        this.sendBeaconToRegisteredPcs({ force: true });
+        this.scheduleAdbMonitor();
+        return sendJson(res, 200, { ok: true, adbStatus: this.lastSelfCheck?.adbStatus ?? null });
       }
 
       if (

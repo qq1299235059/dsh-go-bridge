@@ -800,3 +800,122 @@ test("PhoneMirrorSessionManager uses sessionController.create with workspace/cwd
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("phone ADB status detection, native UI display, and HMAC UDP beacon push", async () => {
+  const { detectLocalAdbStatus } = await import("../lib/adb-shizuku-check.js");
+  const { registerDshGoNativeUi } = await import("../lib/native-ui.js");
+  const dgram = await import("node:dgram");
+  const net = await import("node:net");
+
+  // 1. Mock local Android wireless debugging STLS server
+  const fakeAdbd = net.createServer((sock) => {
+    sock.once("data", (d) => {
+      if (d.subarray(0, 4).toString("ascii") === "CNXN") {
+        const reply = Buffer.alloc(24);
+        reply.write("STLS", 0, "ascii");
+        reply.writeUInt32LE(1, 4);
+        sock.write(reply);
+      }
+    });
+  });
+  await new Promise((r) => fakeAdbd.listen(0, "127.0.0.1", r));
+  const fakeAdbPort = fakeAdbd.address().port;
+
+  // 2. Mock PC UDP beacon listener
+  const udpRx = dgram.createSocket("udp4");
+  await new Promise((r) => udpRx.bind(0, "127.0.0.1", r));
+  const udpPort = udpRx.address().port;
+  const rxPromise = new Promise((resolve) => {
+    udpRx.once("message", (msg) => resolve(JSON.parse(msg.toString("utf8"))));
+  });
+
+  const dir = mkdtempSync(join(tmpdir(), "dsh-phone-adb-ui-"));
+  let handle = null;
+  try {
+    const adbStatus = await detectLocalAdbStatus(["192.168.0.103"], {
+      lastKnownPort: fakeAdbPort,
+      allowLoopbackScan: false,
+    });
+    assert.equal(adbStatus.enabled, true);
+    assert.equal(adbStatus.wirelessEnabled, true);
+    assert.equal(adbStatus.kind, "tls");
+    assert.equal(adbStatus.port, fakeAdbPort);
+    assert.equal(adbStatus.endpoint, `192.168.0.103:${fakeAdbPort}`);
+
+    let panelSpec = null;
+    const mockCtx = {
+      get: () => undefined,
+      inject(deps, cb) {
+        if (deps.includes("dshGo")) {
+          cb({
+            dshGo: {
+              panel(_id, spec) {
+                panelSpec = spec;
+              },
+              strip() {},
+            },
+          });
+        }
+      },
+      effect() {},
+    };
+    handle = apply(mockCtx, {
+      authStorePath: join(dir, "auth.json"),
+      port: 0,
+      allowLocalPair: true,
+    });
+    const bs = handle.bridgeServer;
+    bs.lastSelfCheck = {
+      checkedAt: Date.now(),
+      lanIps: ["192.168.0.103"],
+      vpnIps: [],
+      dshPort: 3080,
+      bridgePort: 3089,
+      adbStatus,
+    };
+
+    // Pair and register PC UDP beacon target
+    const paired = await dispatchInProcessHttp(bs, "POST", "/bridge/v1/local-pair", {
+      body: { trustConfirmed: true, clientName: "TestPC", platform: "win32" },
+    });
+    assert.equal(paired.status, 200);
+    const authHeaders = { authorization: `Bearer ${paired.data.clientToken}` };
+
+    const regRes = await dispatchInProcessHttp(bs, "POST", "/bridge/v1/pc-beacon-target", {
+      headers: authHeaders,
+      body: { hosts: ["127.0.0.1"], port: udpPort },
+    });
+    assert.equal(regRes.status, 200);
+    assert.equal(regRes.data.ok, true);
+
+    const beacon = await rxPromise;
+    assert.equal(beacon.v, 1);
+    assert.equal(beacon.adbStatus.port, fakeAdbPort);
+    assert.equal(beacon.adbStatus.endpoint, `192.168.0.103:${fakeAdbPort}`);
+    assert.equal(typeof beacon.sig, "string");
+    assert.equal(beacon.sig.length, 64);
+
+    // Verify phone native UI panel renders ADB status & port and supports copy action
+    assert.ok(panelSpec, "dshGo panel must be registered");
+    const view = panelSpec.view(null, { locale: "zh-CN" });
+    const kv = view.children.find((c) => c.type === "keyValue");
+    assert.ok(kv.items.some(([label]) => label === "ADB 状态"));
+    assert.ok(kv.items.some(([label]) => label === "ADB 端口"));
+
+    let emittedData = null;
+    const stopData = panelSpec.data(null, (d) => { emittedData = d; }, { locale: "zh-CN" });
+    stopData?.();
+    assert.ok(emittedData.adbStatusText.includes("无线调试"));
+    assert.equal(emittedData.adbPortDisplay, `192.168.0.103:${fakeAdbPort}`);
+
+    const copyOut = await panelSpec.actions["copy-adb-endpoint"](null, { locale: "zh-CN" });
+    assert.equal(copyOut[0].type, "copy");
+    assert.equal(copyOut[0].text, `192.168.0.103:${fakeAdbPort}`);
+    void registerDshGoNativeUi;
+  } finally {
+    if (handle?.bridgeServer) await handle.bridgeServer.stop();
+    await new Promise((r) => fakeAdbd.close(r));
+    udpRx.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

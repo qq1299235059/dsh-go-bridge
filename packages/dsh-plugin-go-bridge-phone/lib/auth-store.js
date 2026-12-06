@@ -243,6 +243,37 @@ export class PhoneAuthStore {
     return ids.length;
   }
 
+  updateClientBeaconTarget(clientId, { hosts, port }) {
+    const rec = this.state.clients.find((c) => c.clientId === clientId);
+    if (!rec) return false;
+    const cleanHosts = Array.isArray(hosts)
+      ? [...new Set(hosts.map((h) => String(h || "").trim()).filter(Boolean))].slice(0, 8)
+      : [];
+    const cleanPort = Number.isInteger(port) && port > 0 && port <= 65535 ? port : null;
+    if (cleanHosts.length === 0 || !cleanPort) return false;
+    rec.beaconHosts = cleanHosts;
+    rec.beaconPort = cleanPort;
+    rec.beaconUpdatedAt = Date.now();
+    this.persist();
+    return true;
+  }
+
+  listBeaconTargets(now = Date.now()) {
+    const targets = [];
+    for (const c of this.state.clients) {
+      if (c.expiresAt !== null && now >= c.expiresAt) continue;
+      if (typeof c.tokenHash !== "string" || !c.tokenHash) continue;
+      if (!Array.isArray(c.beaconHosts) || c.beaconHosts.length === 0 || !c.beaconPort) continue;
+      targets.push({
+        clientId: c.clientId,
+        tokenHash: c.tokenHash,
+        hosts: c.beaconHosts,
+        port: c.beaconPort,
+      });
+    }
+    return targets;
+  }
+
   listClients(onlineClientIds = new Set()) {
     return this.state.clients.map((c) => ({
       clientId: c.clientId,

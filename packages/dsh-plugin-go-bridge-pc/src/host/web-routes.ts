@@ -215,6 +215,14 @@ export function mountPcBridgeWebRoutes(
         return sendJson(res, 200, state);
       }
 
+      if (path === `${PREFIX}/api/connect-endpoint` && req.method === "POST") {
+        const body = await readJsonBody(req);
+        const endpoint = String(body.endpoint || "").trim();
+        const deviceId = typeof body.deviceId === "string" ? body.deviceId : undefined;
+        const state = await service.connectManualEndpoint(endpoint, deviceId);
+        return sendJson(res, 200, state);
+      }
+
       if (path === `${PREFIX}/api/disconnect` && req.method === "POST") {
         const body = await readJsonBody(req);
         const deviceId = typeof body.deviceId === "string" ? body.deviceId : undefined;

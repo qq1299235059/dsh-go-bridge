@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import dgram from "node:dgram";
 import { EventEmitter } from "node:events";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -14,6 +17,7 @@ import {
   HEARTBEAT_BYTE,
   InputGate,
   MultiDeviceManager,
+  PhoneBeaconReceiver,
   PlainFileCipher,
   ScrcpyEngine,
   align16,
@@ -28,7 +32,11 @@ import {
   parseAdbMdnsServices,
   parseDumpsysDisplays,
   parsePairUri,
+  probeAdbPort,
+  scanHostForAdbPorts,
+  signPhoneBeacon,
   slugifyDeviceName,
+  verifyPhoneBeacon,
 } from "../dist/index.js";
 
 test("pair URI encode/decode supports full connect URI and bare 8-char code", () => {
@@ -848,4 +856,151 @@ test("ScrcpyEngine falls back to video-only immediately when audio capture fails
   assert.equal(engine.getStatus().streaming, true);
   assert.equal(engine.currentAudioState.state, "unsupported");
   await engine.stop();
+});
+
+test("probeAdbPort & scanHostForAdbPorts identify STLS/AUTH listeners and ignore non-ADB ports", async () => {
+  const adbServer = net.createServer((sock) => {
+    sock.once("data", (d) => {
+      if (d.subarray(0, 4).toString("ascii") === "CNXN") {
+        const reply = Buffer.alloc(24);
+        reply.write("STLS", 0, "ascii");
+        reply.writeUInt32LE(1, 4);
+        sock.write(reply);
+      }
+    });
+  });
+  const junkServer = net.createServer((sock) => {
+    sock.once("data", () => {
+      sock.write("HTTP/1.1 400 Bad Request\r\n\r\n");
+      sock.end();
+    });
+  });
+
+  await new Promise((r) => adbServer.listen(0, "127.0.0.1", r));
+  await new Promise((r) => junkServer.listen(0, "127.0.0.1", r));
+  const adbPort = adbServer.address().port;
+  const junkPort = junkServer.address().port;
+
+  try {
+    const good = await probeAdbPort("127.0.0.1", adbPort, 1000);
+    assert.deepEqual(good, {
+      host: "127.0.0.1",
+      port: adbPort,
+      endpoint: `127.0.0.1:${adbPort}`,
+      kind: "tls",
+    });
+
+    const bad = await probeAdbPort("127.0.0.1", junkPort, 1000);
+    assert.equal(bad, null);
+
+    const scanned = await scanHostForAdbPorts("127.0.0.1", {
+      priorityPorts: [junkPort],
+      minPort: Math.min(adbPort, junkPort),
+      maxPort: Math.max(adbPort, junkPort),
+      scanWirelessRange: true,
+    });
+    assert.equal(scanned.length, 1);
+    assert.equal(scanned[0].port, adbPort);
+    assert.equal(scanned[0].kind, "tls");
+  } finally {
+    await new Promise((r) => adbServer.close(r));
+    await new Promise((r) => junkServer.close(r));
+  }
+});
+
+test("PhoneBeaconReceiver & MultiDeviceManager handle signed phone beacons and dynamic port scan fallback", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "dsh-beacon-"));
+  const vault = new AuthVault({ filePath: join(dir, "vault.json"), cipher: new PlainFileCipher() });
+  const token = "dshgb_v1_test_secret_token_for_beacon_123456";
+  const tokenHash = createHash("sha256").update(token, "utf8").digest("hex");
+  vault.set({
+    bridgeInstanceId: "phone-beacon-1",
+    deviceName: "V2338A",
+    clientId: "pc_beacon_1",
+    clientToken: token,
+    createdAt: Date.now(),
+    expiresAt: null,
+    lastUsedAt: Date.now(),
+    lastWlanIp: "192.168.0.103",
+    lastWirelessEndpoint: "192.168.0.103:39999",
+  });
+
+  const connectedEndpoints = [];
+  let dynamicScanCount = 0;
+  const mockAdb = {
+    async listDevices() {
+      return [];
+    },
+    async listMdnsServices() {
+      return [];
+    },
+    async connectEndpoint(ep) {
+      connectedEndpoints.push(ep);
+    },
+    async cleanupAllTunnels() {},
+  };
+
+  const receiver = new PhoneBeaconReceiver({ preferredPort: 0 });
+  const mgr = new MultiDeviceManager({
+    adb: mockAdb,
+    vault,
+    dynamicScanCooldownMs: 0,
+    async scanHostAdb(host) {
+      dynamicScanCount += 1;
+      return [{ host, port: 41575, endpoint: `${host}:41575`, kind: "tls" }];
+    },
+  });
+
+  try {
+    // 1. Dynamic scan fallback triggers when mDNS is empty and connects the discovered port
+    await mgr.probeAndConnectOnce();
+    assert.equal(dynamicScanCount, 1);
+    assert.ok(connectedEndpoints.includes("192.168.0.103:41575"));
+    assert.equal(vault.get("phone-beacon-1")?.lastWirelessEndpoint, "192.168.0.103:41575");
+
+    // 2. Real UDP signed beacon from phone updates IP/port and rejects tampered signatures
+    const port = await receiver.start();
+    const received = new Promise((resolve) => receiver.once("beacon", resolve));
+
+    const unsigned = {
+      v: 1,
+      bridgeInstanceId: "phone-beacon-1",
+      clientId: "pc_beacon_1",
+      deviceName: "V2338A",
+      ts: Date.now(),
+      lanIps: ["192.168.0.188"],
+      adbStatus: {
+        enabled: true,
+        wirelessEnabled: true,
+        usbEnabled: false,
+        port: 43210,
+        kind: "tls",
+        endpoint: "192.168.0.188:43210",
+        checkedAt: Date.now(),
+      },
+      pausedByPhone: false,
+    };
+    const sig = signPhoneBeacon(tokenHash, unsigned);
+    assert.equal(verifyPhoneBeacon(token, { ...unsigned, sig }), true);
+    assert.equal(verifyPhoneBeacon(token, { ...unsigned, sig: "0".repeat(64) }), false);
+
+    const sender = dgram.createSocket("udp4");
+    await new Promise((r) => sender.send(Buffer.from(JSON.stringify({ ...unsigned, sig })), port, "127.0.0.1", r));
+    sender.close();
+
+    const ev = await received;
+    const accepted = await mgr.handlePhoneBeacon(ev.beacon, ev.remoteAddress);
+    assert.equal(accepted, true);
+    assert.equal(vault.get("phone-beacon-1")?.lastWlanIp, "192.168.0.188");
+    assert.equal(vault.get("phone-beacon-1")?.lastWirelessEndpoint, "192.168.0.188:43210");
+    assert.ok(connectedEndpoints.includes("192.168.0.188:43210"));
+
+    // 3. Manual bare port connects using the device's latest LAN IP
+    await mgr.connectManualEndpoint("44111", "phone-beacon-1");
+    assert.ok(connectedEndpoints.includes("192.168.0.188:44111"));
+  } finally {
+    receiver.stop();
+    await mgr.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

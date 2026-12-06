@@ -273,6 +273,15 @@ export class BridgeClient extends EventEmitter {
     });
   }
 
+  /** Register this PC's LAN IPv4 addresses + UDP beacon port so the phone can actively report ADB port/IP changes. */
+  async registerPcBeaconTarget(target: { hosts: string[]; port: number }): Promise<{ ok: boolean }> {
+    return this.requestJson<{ ok: boolean }>("POST", "/bridge/v1/pc-beacon-target", {
+      body: { hosts: target.hosts, port: target.port },
+      auth: true,
+      timeoutMs: 5000,
+    });
+  }
+
   async listMirrorSessions(): Promise<Array<{ pcSessionId: string; phoneSessionId: string; updatedAt: number }>> {
     const res = await this.requestJson<{ sessions?: Array<{ pcSessionId: string; phoneSessionId: string; updatedAt: number }> }>(
       "GET",

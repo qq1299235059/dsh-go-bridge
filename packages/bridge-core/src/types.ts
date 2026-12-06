@@ -128,6 +128,7 @@ export interface ConnectedDeviceSummary {
   syncedSkillsCount: number;
   isActive: boolean;
   manualDisconnected: boolean;
+  phoneAdbStatus?: PhoneAdbStatus | null;
 }
 
 /**
@@ -201,6 +202,28 @@ export interface PairUriPayload {
   name?: string;
 }
 
+export interface PhoneAdbStatus {
+  enabled: boolean;
+  wirelessEnabled: boolean;
+  usbEnabled: boolean;
+  port: number | null;
+  kind: "tls" | "tcpip" | "usb" | "none";
+  endpoint: string | null;
+  checkedAt: number;
+}
+
+export interface PhoneBeaconPayload {
+  v: 1;
+  bridgeInstanceId: string;
+  clientId: string;
+  deviceName?: string;
+  ts: number;
+  lanIps: string[];
+  adbStatus: PhoneAdbStatus;
+  pausedByPhone?: boolean;
+  sig: string;
+}
+
 export interface PhoneDeviceSelfCheck {
   checkedAt: number;
   deviceModel?: string;
@@ -212,6 +235,7 @@ export interface PhoneDeviceSelfCheck {
   dshPort: number | null;
   bridgePort: number;
   phoneNativeControlReady?: boolean;
+  adbStatus?: PhoneAdbStatus;
 }
 
 export interface PhoneHealth {

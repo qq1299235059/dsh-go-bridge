@@ -12,9 +12,11 @@ import {
   AuthVault,
   BridgeClient,
   MultiDeviceManager,
+  PhoneBeaconReceiver,
   SCRCPY_QUALITY_PROFILES,
   ScrcpyEngine,
   detectImageMimeAndSize,
+  getLocalLanIpv4Addresses,
   normalizeAudioOutputMode,
   normalizeQualityPreset,
   slugifyDeviceName,
@@ -33,6 +35,7 @@ import {
   type PhoneToolDefinition,
   type QualityPreset,
   type QualityProfile,
+  type ReceivedBeaconEvent,
   type ScreenControlCommand,
   type ScreenTransportKind,
   type SupervisorState,
@@ -147,6 +150,7 @@ async function downloadFileWithOptionalProxy(urlStr: string, destPath: string, t
 export interface PcBridgeConfig {
   adbPath?: string;
   bridgeRemotePort?: number;
+  beaconPort?: number;
   defaultToolScope?: ToolScopeMode;
   defaultControlMode?: ControlMode;
   defaultQuality?: QualityPreset;
@@ -250,6 +254,7 @@ export class PcBridgeService extends EventEmitter implements BridgeToolHost {
   private scrcpyServerPath: string;
   private readonly prefsPath: string;
   private readonly mirrorBindingsPath: string;
+  private readonly beaconReceiver: PhoneBeaconReceiver;
 
   private scrcpyEngine: ScrcpyEngine | null = null;
   private scrcpyDeviceId: string | null = null;
@@ -322,12 +327,25 @@ export class PcBridgeService extends EventEmitter implements BridgeToolHost {
     );
     this.loadMirrorBindings();
 
+    this.beaconReceiver = new PhoneBeaconReceiver({ preferredPort: config.beaconPort ?? 3091 });
     this.manager = new MultiDeviceManager({
       adb: this.adb,
       vault: this.vault,
       remoteBridgePort: config.bridgeRemotePort ?? 3089,
+      getBeaconTarget: () => {
+        const port = this.beaconReceiver.port;
+        if (!port) return null;
+        const hosts = getLocalLanIpv4Addresses();
+        return hosts.length > 0 ? { hosts, port } : null;
+      },
     });
     this.supervisor = this.manager;
+
+    this.beaconReceiver.on("beacon", ({ beacon, remoteAddress }: ReceivedBeaconEvent) => {
+      void this.manager.handlePhoneBeacon(beacon, remoteAddress).catch(() => {
+        // Ignore transient beacon errors.
+      });
+    });
 
     this.manager.on("snapshot", () => this.emitState());
     this.manager.on(
@@ -456,12 +474,29 @@ export class PcBridgeService extends EventEmitter implements BridgeToolHost {
   }
 
   start(): void {
+    void this.beaconReceiver
+      .start()
+      .then((port) => {
+        const hosts = getLocalLanIpv4Addresses();
+        if (hosts.length > 0 && port > 0) {
+          for (const slot of this.manager.listSlots()) {
+            const client = this.manager.getClient(slot.deviceId);
+            if (client) {
+              void client.registerPcBeaconTarget({ hosts, port }).catch(() => {});
+            }
+          }
+        }
+      })
+      .catch(() => {
+        // Non-fatal if UDP bind is blocked; PC-side dynamic port scan still works.
+      });
     if (this.config.autoConnect !== false) {
       this.manager.start();
     }
   }
 
   async stop(): Promise<void> {
+    this.beaconReceiver.stop();
     await this.stopScrcpy();
     await this.manager.stop();
   }
@@ -549,6 +584,7 @@ export class PcBridgeService extends EventEmitter implements BridgeToolHost {
       syncedSkillsCount: (this.deviceSkills.get(slot.deviceId) ?? []).length,
       isActive: slot.deviceId === snap.activeDeviceId,
       manualDisconnected: slot.manualDisconnected,
+      phoneAdbStatus: slot.phoneAdbStatus,
     }));
   }
 
@@ -778,6 +814,12 @@ export class PcBridgeService extends EventEmitter implements BridgeToolHost {
   async connect(deviceSelector?: string): Promise<BridgeSnapshotState> {
     const id = deviceSelector ? this.resolveDeviceId(deviceSelector) ?? undefined : undefined;
     await this.manager.connect(id);
+    return this.getState();
+  }
+
+  async connectManualEndpoint(endpoint: string, deviceSelector?: string): Promise<BridgeSnapshotState> {
+    const id = deviceSelector ? this.resolveDeviceId(deviceSelector) ?? undefined : undefined;
+    await this.manager.connectManualEndpoint(endpoint, id);
     return this.getState();
   }
 

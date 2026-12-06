@@ -2,6 +2,7 @@ export * from "./types.js";
 export * from "./protocol/pair-uri.js";
 export * from "./adb/display-parser.js";
 export * from "./connection/adb-mdns.js";
+export * from "./connection/adb-port-probe.js";
 export * from "./connection/adb-manager.js";
 export * from "./connection/connection-supervisor.js";
 export * from "./connection/multi-device-manager.js";
