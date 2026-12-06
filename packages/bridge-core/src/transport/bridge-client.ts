@@ -6,8 +6,10 @@ import type {
   AuthorizedClientSummary,
   BridgeStructuredError,
   DshSessionGrant,
+  EnsureWirelessAdbResult,
   MirrorContentBlock,
   MirrorStreamEvent,
+  PhoneAdbStatus,
   PhoneHealth,
   PhoneSkillDocument,
   PhoneSkillResourceDoc,
@@ -73,6 +75,7 @@ export interface BridgeEventMessage {
     | "phone_disconnected"
     | "handoff_requested"
     | "selfcheck_updated"
+    | "adb_status_changed"
     | "pong";
   [key: string]: unknown;
 }
@@ -88,7 +91,7 @@ export interface BridgeClientOptions {
  * idempotent retry on transient tunnel drops, and live event subscriptions.
  */
 export class BridgeClient extends EventEmitter {
-  readonly host: string;
+  private _host: string;
   private _port: number;
   private clientToken: string | null;
   private readonly onTunnelError?: (err: BridgeHttpError) => Promise<number | null>;
@@ -99,10 +102,14 @@ export class BridgeClient extends EventEmitter {
 
   constructor(port: number, clientToken: string | null = null, options: BridgeClientOptions = {}) {
     super();
-    this.host = options.host ?? "127.0.0.1";
+    this._host = options.host ?? "127.0.0.1";
     this._port = port;
     this.clientToken = clientToken;
     this.onTunnelError = options.onTunnelError;
+  }
+
+  get host(): string {
+    return this._host;
   }
 
   get port(): number {
@@ -110,11 +117,16 @@ export class BridgeClient extends EventEmitter {
   }
 
   get baseUrl(): string {
-    return `http://${this.host}:${this._port}`;
+    return `http://${this._host}:${this._port}`;
   }
 
   updatePort(nextPort: number): void {
-    if (nextPort === this._port) return;
+    this.updateEndpoint(this._host, nextPort);
+  }
+
+  updateEndpoint(nextHost: string, nextPort: number): void {
+    if (nextHost === this._host && nextPort === this._port) return;
+    this._host = nextHost;
     this._port = nextPort;
     if (this.ws && !this.closed) {
       this.openEventSocket();
@@ -148,10 +160,15 @@ export class BridgeClient extends EventEmitter {
     return res;
   }
 
-  /** Legacy/fallback 8-character one-time code pairing. */
-  async pair(code: string, clientName: string, platform = process.platform): Promise<PairResponse> {
+  /** One-time 8-character code pairing (used for pure LAN direct pairing or fallback). */
+  async pair(
+    code: string,
+    clientName: string,
+    platform = process.platform,
+    transport: "lan" | "adb" = "adb"
+  ): Promise<PairResponse> {
     const res = await this.requestJson<PairResponse>("POST", "/bridge/v1/pair", {
-      body: { code, clientName, platform, transport: "adb" },
+      body: { code, clientName, platform, transport },
       auth: false,
       timeoutMs: 8000,
     });
@@ -279,6 +296,27 @@ export class BridgeClient extends EventEmitter {
       body: { hosts: target.hosts, port: target.port },
       auth: true,
       timeoutMs: 5000,
+    });
+  }
+
+  /** Query real-time ADB status and active wireless debugging port directly over the control plane. */
+  async getAdbStatus(refresh = false): Promise<{ ok: boolean; adbStatus: PhoneAdbStatus | null; lanIps: string[] }> {
+    return this.requestJson<{ ok: boolean; adbStatus: PhoneAdbStatus | null; lanIps: string[] }>(
+      "GET",
+      `/bridge/v1/adb/status${refresh ? "?refresh=1" : ""}`,
+      { auth: true, timeoutMs: 8000 }
+    );
+  }
+
+  /** Ask the phone control plane to enable/verify wireless ADB on demand and return the active port. */
+  async ensureWirelessAdb(options: { allowUiFallback?: boolean; waitMs?: number } = {}): Promise<EnsureWirelessAdbResult> {
+    return this.requestJson<EnsureWirelessAdbResult>("POST", "/bridge/v1/adb/ensure", {
+      body: {
+        allowUiFallback: options.allowUiFallback !== false,
+        ...(typeof options.waitMs === "number" ? { waitMs: options.waitMs } : {}),
+      },
+      auth: true,
+      timeoutMs: Math.max(10_000, (options.waitMs ?? 5000) + 5000),
     });
   }
 
@@ -475,6 +513,8 @@ export class BridgeClient extends EventEmitter {
           this.emit("skills-changed", msg);
         } else if (msg.type === "handoff_requested") {
           this.emit("handoff", msg);
+        } else if (msg.type === "adb_status_changed") {
+          this.emit("adb-status-changed", msg);
         }
       } catch {
         // Ignore malformed frame.

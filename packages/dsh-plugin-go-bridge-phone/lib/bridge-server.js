@@ -1,7 +1,12 @@
 import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import dgram from "node:dgram";
 import http from "node:http";
-import { runDeviceSelfCheck } from "./adb-shizuku-check.js";
+import {
+  ensureWirelessAdbEnabled,
+  isAllowedLanOrLoopbackAddress,
+  isLoopbackAddress,
+  runDeviceSelfCheck,
+} from "./adb-shizuku-check.js";
 import { resolveDshCookieSecret, signDshSessionCookie } from "./dsh-cookie.js";
 
 function signPhoneBeacon(tokenHash, payload) {
@@ -27,7 +32,14 @@ const WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 export const MAX_BODY_BYTES = 16 * 1024 * 1024;
 
 function isLoopbackAddr(addr) {
-  return addr === "127.0.0.1" || addr === "::1" || addr === "::ffff:127.0.0.1";
+  return isLoopbackAddress(addr);
+}
+
+function isClientAddrAllowed(bindHost, remoteAddress) {
+  if (isLoopbackAddr(bindHost)) {
+    return isLoopbackAddr(remoteAddress);
+  }
+  return isAllowedLanOrLoopbackAddress(remoteAddress);
 }
 
 function sendJson(res, status, data) {
@@ -191,7 +203,7 @@ export class PhoneBridgeServer {
     toolProxy,
     skillProxy,
     proxyHook,
-    bindHost = "127.0.0.1",
+    bindHost = "0.0.0.0",
     pluginVersion = "0.2.0",
     preferredPort = 3089,
     allowProxyFallback = true,
@@ -219,12 +231,15 @@ export class PhoneBridgeServer {
     this.selfCheckPromise = null;
     /** clientId -> Set<net.Socket> */
     this.clientSockets = new Map();
+    /** clientId -> "lan" | "adb-tunnel" */
+    this.clientTransports = new Map();
     /** proxyToken -> { clientId, expiresAt } */
     this.proxyTokens = new Map();
     /** When true, the phone user actively disconnected and paused background PC auto-reconnects. */
     this.pausedByPhone = false;
     this.adbMonitorTimer = null;
     this.lastBeaconSignatureKey = "";
+    this.lastAdbPushKey = "";
   }
 
   getOnlineClientIds() {
@@ -260,6 +275,18 @@ export class PhoneBridgeServer {
         this.authStore.setDeviceName(this.lastSelfCheck.deviceModel);
       }
       this.broadcastToAuthorized({ type: "selfcheck_updated", selfCheck: this.lastSelfCheck });
+      const adb = this.lastSelfCheck.adbStatus;
+      const nextAdbKey = adb
+        ? `${adb.enabled}|${adb.wirelessEnabled}|${adb.port ?? ""}|${adb.kind}|${adb.endpoint ?? ""}|${(this.lastSelfCheck.lanIps || []).join(",")}`
+        : "";
+      if (adb && nextAdbKey !== this.lastAdbPushKey) {
+        this.lastAdbPushKey = nextAdbKey;
+        this.broadcastToAuthorized({
+          type: "adb_status_changed",
+          adbStatus: adb,
+          lanIps: this.lastSelfCheck.lanIps || [],
+        });
+      }
       this.sendBeaconToRegisteredPcs({ force: false });
       this.onStateChange?.();
       return this.lastSelfCheck;
@@ -340,6 +367,36 @@ export class PhoneBridgeServer {
       }
     });
     return sent;
+  }
+
+  async ensureWirelessAdb({ allowUiFallback = true, waitMs = 5000 } = {}) {
+    await this.ensureFreshSelfCheck(15_000);
+    const lanIps = this.lastSelfCheck?.lanIps ?? [];
+    const lastKnownPort = this.lastSelfCheck?.adbStatus?.port ?? null;
+    const result = await ensureWirelessAdbEnabled(lanIps, {
+      lastKnownPort,
+      allowUiFallback,
+      waitMs,
+    });
+    if (result.adbStatus) {
+      if (this.lastSelfCheck) {
+        this.lastSelfCheck = {
+          ...this.lastSelfCheck,
+          checkedAt: Date.now(),
+          adbStatus: result.adbStatus,
+        };
+      }
+      const adb = result.adbStatus;
+      this.lastAdbPushKey = `${adb.enabled}|${adb.wirelessEnabled}|${adb.port ?? ""}|${adb.kind}|${adb.endpoint ?? ""}|${lanIps.join(",")}`;
+      this.broadcastToAuthorized({
+        type: "adb_status_changed",
+        adbStatus: adb,
+        lanIps,
+      });
+      this.sendBeaconToRegisteredPcs({ force: true });
+      this.onStateChange?.();
+    }
+    return result;
   }
 
   scheduleAdbMonitor() {
@@ -528,38 +585,66 @@ export class PhoneBridgeServer {
   }
 
   async handleHttp(req, res) {
-    if (isLoopbackAddr(this.bindHost) && !isLoopbackAddr(req.socket?.remoteAddress)) {
-      return sendError(res, 403, "loopback_only", "Bridge accepts loopback connections only", { retryable: false });
+    const remoteAddr = req.socket?.remoteAddress;
+    if (!isClientAddrAllowed(this.bindHost, remoteAddr)) {
+      return sendError(
+        res,
+        403,
+        isLoopbackAddr(this.bindHost) ? "loopback_only" : "lan_only",
+        isLoopbackAddr(this.bindHost)
+          ? "Bridge accepts loopback connections only"
+          : "Bridge accepts loopback and RFC1918 private LAN connections only",
+        { retryable: false }
+      );
     }
 
     const url = new URL(req.url || "/", `http://127.0.0.1:${this.port || 3089}`);
     const path = url.pathname;
 
     try {
-      // 1. Unauthenticated discovery health
+      // 1. Discovery health (minimal sanitized payload for unauthenticated LAN callers)
       if (path === "/bridge/v1/health" && req.method === "GET") {
         const forceRefresh = url.searchParams.get("refresh") === "1";
         await this.ensureFreshSelfCheck(forceRefresh ? 0 : 30_000);
-        const secret = await resolveDshCookieSecret(this.ctx);
+        const isLoopback = isLoopbackAddr(remoteAddr);
+        const bearerToken = extractBearer(req);
+        const isAuthed = Boolean(bearerToken && this.authStore.verifyToken(bearerToken));
+        const secret = isLoopback || isAuthed ? await resolveDshCookieSecret(this.ctx) : null;
         const authModes = [];
         if (secret) authModes.push("direct-cookie");
         if (this.allowProxyFallback) authModes.push("proxy");
+        const selfCheckOut =
+          isLoopback || isAuthed
+            ? this.lastSelfCheck
+            : this.lastSelfCheck
+              ? {
+                  checkedAt: this.lastSelfCheck.checkedAt,
+                  deviceModel: this.lastSelfCheck.deviceModel,
+                  androidVersion: this.lastSelfCheck.androidVersion,
+                  lanIps: this.lastSelfCheck.lanIps,
+                  vpnIps: [],
+                  dshPort: null,
+                  bridgePort: this.port,
+                  adbStatus: this.lastSelfCheck.adbStatus,
+                }
+              : null;
         return sendJson(res, 200, {
           v: 2,
           ok: true,
           bridgeInstanceId: this.authStore.bridgeInstanceId,
           deviceName: this.authStore.state.deviceName,
           pluginVersion: this.pluginVersion,
-          dshOrigin: this.getDshOrigin?.() ?? null,
-          dshPort: this.getDshPort(),
+          dshOrigin: isLoopback || isAuthed ? (this.getDshOrigin?.() ?? null) : null,
+          dshPort: isLoopback || isAuthed ? this.getDshPort() : null,
           bridgePort: this.port,
           bindHost: this.bindHost,
+          lanDirectEnabled: !isLoopbackAddr(this.bindHost),
           authModes,
           pairingActive: Boolean(this.authStore.getActivePairing()),
           pairedClientsCount: this.authStore.state.clients.length,
           exposedToolsCount: this.toolProxy.listDefinitions().length,
           pausedByPhone: this.pausedByPhone,
-          selfCheck: this.lastSelfCheck,
+          selfCheck: selfCheckOut,
         });
       }
 
@@ -655,6 +740,27 @@ export class PhoneBridgeServer {
       if (path === "/bridge/v1/selfcheck" && req.method === "POST") {
         const selfCheck = await this.refreshSelfCheck();
         return sendJson(res, 200, { ok: true, selfCheck });
+      }
+
+      if (path === "/bridge/v1/adb/status" && req.method === "GET") {
+        const forceRefresh = url.searchParams.get("refresh") === "1";
+        const sc = forceRefresh
+          ? await this.refreshSelfCheck({ allowLoopbackScan: true })
+          : await this.ensureFreshSelfCheck(15_000);
+        return sendJson(res, 200, {
+          ok: true,
+          adbStatus: sc?.adbStatus ?? null,
+          lanIps: sc?.lanIps ?? [],
+        });
+      }
+
+      if (path === "/bridge/v1/adb/ensure" && req.method === "POST") {
+        const body = await readJsonBody(req);
+        const out = await this.ensureWirelessAdb({
+          allowUiFallback: body.allowUiFallback !== false,
+          waitMs: typeof body.waitMs === "number" ? body.waitMs : 5000,
+        });
+        return sendJson(res, 200, out);
       }
 
       if (path === "/bridge/v1/session" && req.method === "POST") {
@@ -809,7 +915,8 @@ export class PhoneBridgeServer {
   }
 
   handleUpgrade(req, socket, head) {
-    if (isLoopbackAddr(this.bindHost) && !isLoopbackAddr(req.socket?.remoteAddress)) {
+    const remoteAddr = req.socket?.remoteAddress;
+    if (!isClientAddrAllowed(this.bindHost, remoteAddr)) {
       socket.end("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
       return;
     }
@@ -844,6 +951,7 @@ export class PhoneBridgeServer {
         this.clientSockets.set(client.clientId, set);
       }
       set.add(socket);
+      this.clientTransports.set(client.clientId, isLoopbackAddr(remoteAddr) ? "adb-tunnel" : "lan");
       this.onStateChange?.();
 
       sendWsText(socket, {
@@ -852,6 +960,8 @@ export class PhoneBridgeServer {
         clientId: client.clientId,
         toolsRev: String(this.toolProxy.rev),
         dshPort: this.getDshPort(),
+        transport: isLoopbackAddr(remoteAddr) ? "adb-tunnel" : "lan",
+        adbStatus: this.lastSelfCheck?.adbStatus ?? null,
       });
 
       const cleanup = () => {

@@ -110,8 +110,11 @@ export function BridgePanel(_props: BridgePanelProps) {
     switchActiveDevice,
     reconnect,
     retryScreen,
+    startScreen,
+    stopScreen,
     pairUsb,
     pairWireless,
+    pairLan,
     unpair,
     sendControl,
     requestKeyframe,
@@ -130,6 +133,8 @@ export function BridgePanel(_props: BridgePanelProps) {
 
   const [menuOpen, setMenuOpen] = useState(false);
   const [addPhoneOpen, setAddPhoneOpen] = useState(false);
+  const [addLanAddr, setAddLanAddr] = useState("");
+  const [addLanCode, setAddLanCode] = useState("");
   const [addPairAddr, setAddPairAddr] = useState("");
   const [addPairCode, setAddPairCode] = useState("");
   const [manualEndpoint, setManualEndpoint] = useState("");
@@ -147,6 +152,8 @@ export function BridgePanel(_props: BridgePanelProps) {
   }, []);
 
   const supState = state?.state ?? "unpaired";
+  const screenState = state?.screenState ?? (state?.screenStarted ? "ready" : "off");
+  const isScreenActive = supState === "ready" && (screenState === "ready" || Boolean(state?.screenStarted));
   const controlMode: ControlMode = state?.controlMode ?? "view-only";
   const toolScope: ToolScopeMode = state?.toolScope ?? "phone-only";
   const qualityPreset: QualityPreset = state?.qualityPreset ?? "balanced";
@@ -234,7 +241,11 @@ export function BridgePanel(_props: BridgePanelProps) {
 
   const statusCapsuleText =
     supState === "ready"
-      ? `${liveFps > 0 ? liveFps : state?.qualityProfile?.maxFps ?? 30}fps${state?.rttMs !== null && state?.rttMs !== undefined ? ` · ${state.rttMs}ms` : ""}`
+      ? isScreenActive
+        ? `${liveFps > 0 ? liveFps : state?.qualityProfile?.maxFps ?? 30}fps${state?.rttMs !== null && state?.rttMs !== undefined ? ` · ${state.rttMs}ms` : ""}`
+        : screenState === "connecting"
+          ? "正在开启投屏…"
+          : "AI 已连 · 未投屏"
       : supState === "connecting"
         ? "自动重连中…"
         : supState === "disconnected"
@@ -356,7 +367,25 @@ export function BridgePanel(_props: BridgePanelProps) {
         </div>
 
         <div style={{ display: "flex", alignItems: "center", gap: 3, flexShrink: 0 }}>
-          {supState === "ready" && (
+          {supState === "ready" && !isScreenActive && (
+            <button
+              type="button"
+              className="dshgb-ghost-btn active"
+              disabled={busy || screenState === "connecting"}
+              title="按需开启无线调试并启动投屏（自动固化 5555 端口）"
+              onClick={() =>
+                void runAction(async () => {
+                  const out = await startScreen(activeDeviceId ?? undefined);
+                  if (out.adbResult?.message) showSharedNotice(out.adbResult.message);
+                })
+              }
+            >
+              <FloatWindowIcon size={13} />
+              <span>{screenState === "connecting" ? "开启中…" : "开启投屏"}</span>
+            </button>
+          )}
+
+          {isScreenActive && (
             <button
               ref={audioTriggerRef}
               type="button"
@@ -375,7 +404,7 @@ export function BridgePanel(_props: BridgePanelProps) {
             </button>
           )}
 
-          {supState === "ready" && (
+          {isScreenActive && (
             <select
               aria-label="画面帧率档位"
               className="dshgb-quality-select"
@@ -394,7 +423,7 @@ export function BridgePanel(_props: BridgePanelProps) {
             </select>
           )}
 
-          {supState === "ready" && (
+          {isScreenActive && (
             <button
               type="button"
               className={`dshgb-ghost-btn ${displayMode !== "sidebar" ? "active" : ""}`}
@@ -409,21 +438,22 @@ export function BridgePanel(_props: BridgePanelProps) {
             </button>
           )}
 
-          <button
-            type="button"
-            className={`dshgb-ghost-btn ${controlMode === "takeover" ? "active" : ""}`}
-            title="接管操作 (Ctrl+Shift+T)"
-            disabled={supState !== "ready"}
-            onClick={() => {
-              const next: ControlMode = controlMode === "takeover" ? "view-only" : "takeover";
-              void switchControlMode(next).catch((err) => {
-                showSharedNotice(err instanceof Error ? err.message : String(err));
-              });
-            }}
-          >
-            <HandCursorIcon size={13} />
-            <span>{controlMode === "takeover" ? "接管中" : "接管"}</span>
-          </button>
+          {isScreenActive && (
+            <button
+              type="button"
+              className={`dshgb-ghost-btn ${controlMode === "takeover" ? "active" : ""}`}
+              title="接管操作 (Ctrl+Shift+T)"
+              onClick={() => {
+                const next: ControlMode = controlMode === "takeover" ? "view-only" : "takeover";
+                void switchControlMode(next).catch((err) => {
+                  showSharedNotice(err instanceof Error ? err.message : String(err));
+                });
+              }}
+            >
+              <HandCursorIcon size={13} />
+              <span>{controlMode === "takeover" ? "接管中" : "接管"}</span>
+            </button>
+          )}
         </div>
       </div>
 
@@ -466,7 +496,7 @@ export function BridgePanel(_props: BridgePanelProps) {
                   dev.state === "ready" ? "#16a34a" : dev.state === "connecting" ? "#d97706" : "#9ca3af";
                 const transportText =
                   dev.state === "ready"
-                    ? `${dev.transport === "usb" ? "USB" : "无线"} · ${dev.syncedToolsCount} 工具`
+                    ? `${dev.transport === "lan" ? "局域网直连" : dev.transport === "usb" ? "USB" : "无线"} · ${dev.syncedToolsCount} 工具`
                     : dev.state === "connecting"
                       ? "连接中…"
                       : "已断开";
@@ -546,7 +576,31 @@ export function BridgePanel(_props: BridgePanelProps) {
 
           <div className="dshgb-menu-divider" />
 
-          {supState === "ready" && displayMode !== "pip" && (
+          {supState === "ready" && (
+            <button
+              type="button"
+              className="dshgb-menu-item"
+              disabled={busy}
+              onClick={() => {
+                setMenuOpen(false);
+                if (isScreenActive) {
+                  void runAction(async () => {
+                    await stopScreen(activeDeviceId ?? undefined);
+                    showSharedNotice("已关闭投屏（AI 控制通道保持在线）");
+                  });
+                } else {
+                  void runAction(async () => {
+                    const out = await startScreen(activeDeviceId ?? undefined);
+                    showSharedNotice(out.adbResult?.message || "正在开启投屏…");
+                  });
+                }
+              }}
+            >
+              <span>{isScreenActive ? "关闭投屏（保持 AI 连接）" : "开启投屏（自动固化 5555）"}</span>
+            </button>
+          )}
+
+          {supState === "ready" && isScreenActive && displayMode !== "pip" && (
             <button
               type="button"
               className="dshgb-menu-item"
@@ -678,9 +732,46 @@ export function BridgePanel(_props: BridgePanelProps) {
           <p style={{ fontSize: 11.5, color: "var(--dsw-alias-label-tertiary, #61666b)", margin: "0 0 8px" }}>
             新手机会与已连接设备并行工作，工具与专属 Subagent 按设备名严格隔离。
           </p>
+          <form
+            style={{ display: "flex", flexDirection: "column", gap: 6, marginBottom: 8 }}
+            onSubmit={(e) => {
+              e.preventDefault();
+              if (!addLanAddr.trim() || !addLanCode.trim() || busy) return;
+              void runAction(async () => {
+                await pairLan(addLanAddr, addLanCode);
+                setAddLanAddr("");
+                setAddLanCode("");
+                setAddPhoneOpen(false);
+                showSharedNotice("新手机已通过局域网免 ADB 配对并上线");
+              });
+            }}
+          >
+            <input
+              className="dshgb-input"
+              placeholder="局域网直连 IP（如 192.168.0.103）"
+              value={addLanAddr}
+              onChange={(e) => setAddLanAddr(e.target.value)}
+            />
+            <div style={{ display: "flex", gap: 6 }}>
+              <input
+                className="dshgb-input"
+                style={{ flex: 1 }}
+                placeholder="8 位局域网配对码"
+                value={addLanCode}
+                onChange={(e) => setAddLanCode(e.target.value)}
+              />
+              <button
+                type="submit"
+                className="dshgb-btn-primary"
+                disabled={busy || !addLanAddr.trim() || !addLanCode.trim()}
+              >
+                免ADB配对
+              </button>
+            </div>
+          </form>
           <button
             type="button"
-            className="dshgb-btn-primary"
+            className="dshgb-btn-outline"
             style={{ width: "100%", marginBottom: 8 }}
             disabled={busy}
             onClick={() => {
@@ -753,6 +844,11 @@ export function BridgePanel(_props: BridgePanelProps) {
                 await pairWireless(pairAddress, pairingCode);
               });
             }}
+            onPairLan={async (lanAddress, pairingCode) => {
+              await runAction(async () => {
+                await pairLan(lanAddress, pairingCode);
+              });
+            }}
             onRefresh={async () => {
               await runAction(async () => {
                 await reconnect();
@@ -823,6 +919,43 @@ export function BridgePanel(_props: BridgePanelProps) {
                 直连
               </button>
             </form>
+          </div>
+        ) : supState === "ready" && !isScreenActive ? (
+          <div className="dshgb-docked-placeholder">
+            <div style={{ fontSize: 14, fontWeight: 600, color: "var(--dsw-alias-label-primary, #0f1115)" }}>
+              手机 AI 控制已就绪（{state?.activeLinkTransport === "lan" ? "局域网直连" : "已连接"}）
+            </div>
+            <div style={{ fontSize: 12, color: "var(--dsw-alias-label-tertiary, #61666b)", maxWidth: 270 }}>
+              「手机直连」「PC控手机」工具、Skills 与 Subagent 均已在线可用；实时投屏按需开启，不受无线调试定时关闭影响。
+            </div>
+            {state?.statusDetail && (
+              <div
+                style={{
+                  fontSize: 11.5,
+                  color: screenState === "adb-required" || screenState === "error"
+                    ? "var(--dsw-alias-state-warning-primary, #d97706)"
+                    : "var(--dsw-alias-label-secondary, #4f5562)",
+                  maxWidth: 270,
+                }}
+              >
+                {state.statusDetail}
+              </div>
+            )}
+            <div style={{ display: "flex", gap: 8, marginTop: 6, flexWrap: "wrap", justifyContent: "center" }}>
+              <button
+                type="button"
+                className="dshgb-btn-primary"
+                disabled={busy || screenState === "connecting"}
+                onClick={() =>
+                  void runAction(async () => {
+                    const out = await startScreen(activeDeviceId ?? undefined);
+                    if (out.adbResult?.message) showSharedNotice(out.adbResult.message);
+                  })
+                }
+              >
+                {screenState === "connecting" ? "正在拉起无线调试并投屏…" : "自动开启无线调试并投屏（固化 5555）"}
+              </button>
+            </div>
           </div>
         ) : displayMode !== "sidebar" ? (
           <div className="dshgb-docked-placeholder">
@@ -957,8 +1090,8 @@ export function BridgePanel(_props: BridgePanelProps) {
         )}
       </div>
 
-      {/* 3. Native Bottom Navigation Bar (only when docked in sidebar) */}
-      {supState === "ready" && displayMode === "sidebar" && renderBottomNavBar()}
+      {/* 3. Native Bottom Navigation Bar (only when docked in sidebar & screen active) */}
+      {isScreenActive && displayMode === "sidebar" && renderBottomNavBar()}
     </div>
   );
 }

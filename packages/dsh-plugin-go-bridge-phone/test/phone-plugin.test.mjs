@@ -217,6 +217,7 @@ test("phone plugin v2: 127.0.0.1 loopback-only, local-pair, 16MB body limit, sch
 
   const handle = apply(ctx, {
     port: 0,
+    bindHost: "127.0.0.1",
     authStorePath: join(dir, "auth.json"),
     deviceName: "Test-Phone-v2",
   });
@@ -916,6 +917,98 @@ test("phone ADB status detection, native UI display, and HMAC UDP beacon push", 
     if (handle?.bridgeServer) await handle.bridgeServer.stop();
     await new Promise((r) => fakeAdbd.close(r));
     udpRx.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("LAN direct security boundary (RFC1918 whitelist, loopback-locked local-pair) & /bridge/v1/adb/ensure tiers", async () => {
+  const { ensureWirelessAdbEnabled, isAllowedLanOrLoopbackAddress } = await import("../lib/adb-shizuku-check.js");
+  assert.equal(isAllowedLanOrLoopbackAddress("127.0.0.1"), true);
+  assert.equal(isAllowedLanOrLoopbackAddress("::ffff:192.168.0.103"), true);
+  assert.equal(isAllowedLanOrLoopbackAddress("10.1.2.3"), true);
+  assert.equal(isAllowedLanOrLoopbackAddress("172.16.5.9"), true);
+  assert.equal(isAllowedLanOrLoopbackAddress("8.8.8.8"), false);
+  assert.equal(isAllowedLanOrLoopbackAddress("203.0.113.10"), false);
+
+  // Tier 1 ensureWirelessAdbEnabled: settings put global adb_wifi_enabled 1 -> discovers new port
+  let settingsCalled = false;
+  let polls = 0;
+  const tier1 = await ensureWirelessAdbEnabled(["192.168.0.103"], {
+    waitMs: 1200,
+    async execCommand(bin, args) {
+      if (bin === "settings" && args.includes("adb_wifi_enabled")) {
+        settingsCalled = true;
+        return { stdout: "", stderr: "" };
+      }
+      throw new Error("unexpected");
+    },
+    async detectFn() {
+      polls += 1;
+      if (polls === 1) {
+        return { enabled: false, wirelessEnabled: false, usbEnabled: false, port: null, kind: "none", endpoint: null, checkedAt: Date.now() };
+      }
+      return { enabled: true, wirelessEnabled: true, usbEnabled: false, port: 42888, kind: "tls", endpoint: "192.168.0.103:42888", checkedAt: Date.now() };
+    },
+  });
+  assert.equal(settingsCalled, true);
+  assert.equal(tier1.ok, true);
+  assert.equal(tier1.method, "settings-global");
+  assert.equal(tier1.adbStatus.port, 42888);
+
+  // Tier 2 fallback when settings put is denied -> opens developer settings or prompts user cleanly
+  const tier2 = await ensureWirelessAdbEnabled(["192.168.0.103"], {
+    allowUiFallback: true,
+    async execCommand(bin) {
+      if (bin === "settings") throw new Error("SecurityException");
+      if (bin === "am") return { stdout: "Starting: Intent", stderr: "" };
+      throw new Error("unexpected");
+    },
+    async detectFn() {
+      return { enabled: false, wirelessEnabled: false, usbEnabled: false, port: null, kind: "none", endpoint: null, checkedAt: Date.now() };
+    },
+  });
+  assert.equal(tier2.ok, false);
+  assert.equal(tier2.needsUserAction, true);
+  assert.equal(tier2.method, "opened-developer-settings");
+
+  // PhoneBridgeServer LAN security enforcement
+  const dir = mkdtempSync(join(tmpdir(), "dsh-phone-lan-sec-"));
+  const handle = apply(
+    { get: () => undefined, inject() {}, effect() {} },
+    { authStorePath: join(dir, "auth.json"), bindHost: "0.0.0.0", port: 0, allowLocalPair: true }
+  );
+  const bs = handle.bridgeServer;
+  try {
+    // 1. Public IP rejected with 403 lan_only
+    const pubRes = await dispatchInProcessHttp(bs, "GET", "/bridge/v1/health", { remoteAddress: "8.8.8.8" });
+    assert.equal(pubRes.status, 403);
+    assert.equal(pubRes.data.error.code, "lan_only");
+
+    // 2. Private LAN IP blocked on passwordless /bridge/v1/local-pair
+    const lanLocalPair = await dispatchInProcessHttp(bs, "POST", "/bridge/v1/local-pair", {
+      remoteAddress: "192.168.0.50",
+      body: { trustConfirmed: true },
+    });
+    assert.equal(lanLocalPair.status, 403);
+    assert.equal(lanLocalPair.data.error.code, "loopback_only");
+
+    // 3. Private LAN IP succeeds via 8-char one-time code /bridge/v1/pair and can query /bridge/v1/adb/status
+    const { code } = handle.authStore.generatePairingCode();
+    const lanPair = await dispatchInProcessHttp(bs, "POST", "/bridge/v1/pair", {
+      remoteAddress: "192.168.0.50",
+      body: { code, clientName: "LanPC", platform: "win32", transport: "lan" },
+    });
+    assert.equal(lanPair.status, 200);
+    assert.ok(lanPair.data.clientToken.startsWith("dshgb_v1_"));
+
+    const adbStat = await dispatchInProcessHttp(bs, "GET", "/bridge/v1/adb/status", {
+      remoteAddress: "192.168.0.50",
+      headers: { authorization: `Bearer ${lanPair.data.clientToken}` },
+    });
+    assert.equal(adbStat.status, 200);
+    assert.equal(adbStat.data.ok, true);
+  } finally {
+    await bs.stop();
     rmSync(dir, { recursive: true, force: true });
   }
 });

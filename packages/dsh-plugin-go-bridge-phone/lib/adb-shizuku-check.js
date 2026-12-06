@@ -28,6 +28,24 @@ function isPrivateLanIp(ip) {
   );
 }
 
+export function normalizeRemoteIp(addr) {
+  const raw = String(addr || "").trim();
+  if (!raw) return "";
+  return raw.startsWith("::ffff:") ? raw.slice(7) : raw;
+}
+
+export function isLoopbackAddress(addr) {
+  const ip = normalizeRemoteIp(addr);
+  return ip === "127.0.0.1" || ip === "::1";
+}
+
+export function isAllowedLanOrLoopbackAddress(addr) {
+  const ip = normalizeRemoteIp(addr);
+  if (!ip) return false;
+  if (ip === "127.0.0.1" || ip === "::1") return true;
+  return isPrivateLanIp(ip);
+}
+
 function isVpnInterface(ifaceName, ip) {
   return (
     /^(tun|tap|wg|tailscale|zt|utun)/i.test(ifaceName) ||
@@ -276,6 +294,92 @@ export async function detectLocalAdbStatus(
     kind,
     endpoint,
     checkedAt: Date.now(),
+  };
+}
+
+/**
+ * Tiered on-demand wireless ADB activation orchestrated from the phone control plane:
+ * - Tier 0: Return immediately if a wireless/tcpip ADB port is already listening.
+ * - Tier 1: Try `settings put global adb_wifi_enabled 1` (succeeds silently if granted WRITE_SECURE_SETTINGS / shell).
+ * - Tier 2: Optionally open Android Developer Options so the user can toggle Wireless Debugging in 1 tap.
+ */
+export async function ensureWirelessAdbEnabled(
+  lanIps = [],
+  {
+    lastKnownPort = null,
+    allowUiFallback = true,
+    waitMs = 5000,
+    detectFn = detectLocalAdbStatus,
+    execCommand = execFileAsync,
+  } = {}
+) {
+  const current = await detectFn(lanIps, { lastKnownPort, allowLoopbackScan: true });
+  if (current.wirelessEnabled && current.port) {
+    return {
+      ok: true,
+      alreadyEnabled: true,
+      needsUserAction: false,
+      method: "already-enabled",
+      message: `无线 ADB 已就绪 (${current.endpoint || current.port})`,
+      adbStatus: current,
+    };
+  }
+
+  // Tier 1: Try toggling global adb_wifi_enabled directly (zero UI interruption when permitted)
+  let settingsSucceeded = false;
+  try {
+    await execCommand("settings", ["put", "global", "adb_wifi_enabled", "1"], {
+      encoding: "utf8",
+      timeout: 2500,
+    });
+    settingsSucceeded = true;
+  } catch {
+    settingsSucceeded = false;
+  }
+
+  if (settingsSucceeded) {
+    const deadline = Date.now() + Math.max(800, waitMs);
+    while (Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 450));
+      const polled = await detectFn(lanIps, { lastKnownPort, allowLoopbackScan: true });
+      if (polled.wirelessEnabled && polled.port) {
+        return {
+          ok: true,
+          alreadyEnabled: false,
+          needsUserAction: false,
+          method: "settings-global",
+          message: `已自动开启无线调试 (${polled.endpoint || polled.port})`,
+          adbStatus: polled,
+        };
+      }
+    }
+  }
+
+  // Tier 2: Graceful fallback — open Developer Options screen on phone so user can flip Wireless Debugging
+  let openedSettings = false;
+  if (allowUiFallback) {
+    try {
+      await execCommand(
+        "am",
+        ["start", "-a", "android.settings.APPLICATION_DEVELOPMENT_SETTINGS"],
+        { encoding: "utf8", timeout: 2500 }
+      );
+      openedSettings = true;
+    } catch {
+      openedSettings = false;
+    }
+  }
+
+  const latest = await detectFn(lanIps, { lastKnownPort, allowLoopbackScan: false });
+  return {
+    ok: false,
+    alreadyEnabled: false,
+    needsUserAction: true,
+    method: openedSettings ? "opened-developer-settings" : "manual-prompt",
+    message: openedSettings
+      ? "已在手机打开开发者选项，请开启「无线调试」开关，电脑会自动连接并固化 5555 端口"
+      : "未获得自动开启无线调试权限，请在手机「设置 → 开发者选项 → 无线调试」中开启，开启后电脑将自动连接并固化 5555 端口",
+    adbStatus: latest,
   };
 }
 

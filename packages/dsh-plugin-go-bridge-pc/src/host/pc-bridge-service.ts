@@ -25,9 +25,12 @@ import {
   type AudioStreamState,
   type ConnectedDeviceSummary,
   type ControlMode,
+  type ControlTransportKind,
   type DisplayInfo,
+  type EnsureAdbReadyResult,
   type MirrorContentBlock,
   type MirrorStreamEvent,
+  type PhoneAdbStatus,
   type PhoneHealth,
   type PhoneSkillDocument,
   type PhoneSkillResourceDoc,
@@ -37,6 +40,7 @@ import {
   type QualityProfile,
   type ReceivedBeaconEvent,
   type ScreenControlCommand,
+  type ScreenLinkState,
   type ScreenTransportKind,
   type SupervisorState,
   type ToolScopeMode,
@@ -199,12 +203,14 @@ export interface DeviceSkillBucket {
 
 export interface BridgeSnapshotState {
   state: SupervisorState;
+  controlState: SupervisorState;
+  screenState: ScreenLinkState;
   activeDeviceId: string | null;
   connectedDevices: ConnectedDeviceSummary[];
   errorMessage: string | null;
   statusDetail: string | null;
   activeSerial: string | null;
-  activeLinkTransport: "usb" | "wireless" | "remote" | null;
+  activeLinkTransport: ControlTransportKind | null;
   activeScreenTransport: ScreenTransportKind | null;
   localBridgePort: number | null;
   devices: AdbDeviceInfo[];
@@ -276,6 +282,7 @@ export class PcBridgeService extends EventEmitter implements BridgeToolHost {
   private readonly deviceActiveDisplayId = new Map<string, number>();
   private readonly deviceHandoffAlerts = new Map<string, { reason: string; at: number }>();
   private readonly mirrorBindings = new Map<string, MirrorSessionBinding>();
+  private readonly screenWantedDevices = new Set<string>();
 
   private toolScope: ToolScopeMode;
   private controlMode: ControlMode;
@@ -357,11 +364,27 @@ export class PcBridgeService extends EventEmitter implements BridgeToolHost {
         client,
       }: {
         deviceId: string;
-        serial: string;
-        transport: "usb" | "wireless" | "remote";
+        serial: string | null;
+        transport: ControlTransportKind;
         client: BridgeClient;
       }) => {
         void this.onDeviceReady(deviceId, serial, transport, client);
+      }
+    );
+    this.manager.on(
+      "adb-status-changed",
+      ({ deviceId, adbStatus }: { deviceId: string; adbStatus: PhoneAdbStatus }) => {
+        if (
+          deviceId === this.manager.getActiveDeviceId() &&
+          adbStatus?.wirelessEnabled &&
+          adbStatus.port &&
+          !this.screenStarted
+        ) {
+          const slot = this.manager.getSlot(deviceId);
+          if (this.screenWantedDevices.has(deviceId) || slot?.screenState === "adb-required") {
+            void this.startScreen(deviceId, { allowUiFallback: false }).catch(() => {});
+          }
+        }
       }
     );
     this.manager.on("disconnected", ({ deviceId }: { deviceId: string }) => {
@@ -573,6 +596,11 @@ export class PcBridgeService extends EventEmitter implements BridgeToolHost {
       deviceName: slot.deviceName,
       deviceSlug: slugMap.get(slot.deviceId) || slugifyDeviceName(slot.deviceName, slot.deviceId),
       state: slot.state,
+      controlState: slot.controlState,
+      screenState:
+        slot.deviceId === this.scrcpyDeviceId && this.screenStarted
+          ? "ready"
+          : slot.screenState,
       serial: slot.serial,
       transport: slot.transport,
       localBridgePort: slot.localBridgePort,
@@ -758,10 +786,74 @@ export class PcBridgeService extends EventEmitter implements BridgeToolHost {
   async retryScreenStream(): Promise<BridgeSnapshotState> {
     const activeId = this.manager.getActiveDeviceId();
     const slot = activeId ? this.manager.getSlot(activeId) : null;
-    if (!activeId || !slot?.serial) {
+    if (!activeId) {
       return this.triggerReconnect();
     }
+    if (!slot?.serial) {
+      const out = await this.startScreen(activeId);
+      return out.state;
+    }
     await this.startScrcpy(activeId, slot.serial);
+    return this.getState();
+  }
+
+  /** Pure LAN direct first-time pairing (ZERO ADB required). */
+  async pairLanDirect(hostOrHostPort: string, pairingCode: string): Promise<BridgeSnapshotState> {
+    const prevActive = this.manager.getActiveDeviceId();
+    await this.manager.pairLanDirect(hostOrHostPort, pairingCode);
+    const nextActive = this.manager.getActiveDeviceId();
+    if (nextActive && nextActive !== prevActive) {
+      await this.onActiveDeviceSwitched(nextActive);
+    }
+    return this.getState();
+  }
+
+  /**
+   * On-demand media plane startup: orchestrates wireless ADB activation over the live control plane,
+   * auto-pins random wireless ports to `:5555`, and starts scrcpy without disturbing AI tools.
+   */
+  async startScreen(
+    deviceSelector?: string,
+    options: { allowUiFallback?: boolean; pinPort?: number | false } = {}
+  ): Promise<{ state: BridgeSnapshotState; adbResult: EnsureAdbReadyResult }> {
+    const targetId = this.resolveDeviceId(deviceSelector) ?? this.manager.getActiveDeviceId();
+    if (!targetId) {
+      return {
+        state: this.getState(),
+        adbResult: { ok: false, serial: null, message: "当前没有已配对设备" },
+      };
+    }
+
+    this.screenWantedDevices.add(targetId);
+    this.screenError = null;
+    this.manager.setSlotScreenState(targetId, "connecting", "正在拉起无线调试并准备投屏…");
+    const adbResult = await this.manager.ensureAdbReadyForDevice(targetId, options);
+    if (!adbResult.ok || !adbResult.serial) {
+      this.screenError = adbResult.message ?? "未能建立 ADB 投屏通道";
+      this.emitState();
+      return { state: this.getState(), adbResult };
+    }
+
+    await this.refreshDisplays(targetId);
+    await this.startScrcpy(targetId, adbResult.serial);
+    this.manager.setSlotScreenState(
+      targetId,
+      this.screenStarted ? "ready" : "error",
+      adbResult.pinnedEndpoint ? `投屏已就绪（已固化至 ${adbResult.pinnedEndpoint}）` : null
+    );
+    return { state: this.getState(), adbResult };
+  }
+
+  /** Stop only the scrcpy media plane while keeping the LAN/ADB AI control plane alive. */
+  async stopScreen(deviceSelector?: string): Promise<BridgeSnapshotState> {
+    const targetId = this.resolveDeviceId(deviceSelector) ?? this.manager.getActiveDeviceId();
+    if (targetId) {
+      this.screenWantedDevices.delete(targetId);
+      this.manager.setSlotScreenState(targetId, "off", null);
+    }
+    await this.stopScrcpy();
+    this.screenError = null;
+    this.emitState();
     return this.getState();
   }
 
@@ -1044,8 +1136,21 @@ export class PcBridgeService extends EventEmitter implements BridgeToolHost {
         ? "adb-snapshot"
         : null;
 
+    const activeScreenState: ScreenLinkState =
+      snap.state !== "ready"
+        ? "off"
+        : this.screenStarted
+          ? "ready"
+          : activeSlot?.screenState === "connecting" || activeSlot?.screenState === "adb-required"
+            ? activeSlot.screenState
+            : this.screenError
+              ? "error"
+              : "off";
+
     return sanitizeLosslessJson<BridgeSnapshotState>({
       state: snap.state,
+      controlState: snap.controlState,
+      screenState: activeScreenState,
       activeDeviceId: activeId,
       connectedDevices,
       errorMessage: snap.errorMessage,
@@ -1121,13 +1226,12 @@ export class PcBridgeService extends EventEmitter implements BridgeToolHost {
 
   private async onDeviceReady(
     deviceId: string,
-    serial: string,
-    transport: "usb" | "wireless" | "remote",
+    serial: string | null,
+    transport: ControlTransportKind,
     client: BridgeClient
   ): Promise<void> {
     await this.syncDeviceTools(deviceId, client);
     await this.syncDeviceSkills(deviceId, client);
-    await this.refreshDisplays(deviceId);
 
     if (!this.deviceActiveDisplayId.has(deviceId)) {
       this.deviceActiveDisplayId.set(deviceId, 0);
@@ -1137,17 +1241,33 @@ export class PcBridgeService extends EventEmitter implements BridgeToolHost {
       this.qualityPreset = transport === "usb" ? "high" : "balanced";
     }
 
-    if (this.manager.getActiveDeviceId() === deviceId) {
-      await this.startScrcpy(deviceId, serial);
+    if (serial) {
+      await this.refreshDisplays(deviceId);
+      if (this.manager.getActiveDeviceId() === deviceId) {
+        await this.startScrcpy(deviceId, serial);
+      }
+    } else if (this.manager.getActiveDeviceId() === deviceId && this.screenWantedDevices.has(deviceId)) {
+      void this.startScreen(deviceId, { allowUiFallback: false }).catch(() => {});
     }
+
     this.emit("device-ready", { deviceId, serial, transport });
     this.emitState();
   }
 
   private async onActiveDeviceSwitched(deviceId: string): Promise<void> {
     const slot = this.manager.getSlot(deviceId);
-    if (!slot || slot.state !== "ready" || !slot.serial) {
+    if (!slot || slot.state !== "ready") {
       await this.stopScrcpy();
+      this.emit("tools-updated", this.getPhoneTools());
+      this.emit("skills-updated", this.getPhoneSkills());
+      this.emitState();
+      return;
+    }
+    if (!slot.serial) {
+      await this.stopScrcpy();
+      if (this.screenWantedDevices.has(deviceId)) {
+        void this.startScreen(deviceId, { allowUiFallback: false }).catch(() => {});
+      }
       this.emit("tools-updated", this.getPhoneTools());
       this.emit("skills-updated", this.getPhoneSkills());
       this.emitState();

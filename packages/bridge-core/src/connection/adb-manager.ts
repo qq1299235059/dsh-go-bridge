@@ -457,6 +457,39 @@ export class AdbManager extends EventEmitter {
     return { wlanIp, endpoint, output };
   }
 
+  /**
+   * Pin an existing wireless/USB ADB connection onto a stable TCP/IP port (default 5555)
+   * so scrcpy survives Android's automatic Wireless Debugging timeout until device reboot.
+   */
+  async pinWirelessTcpipPort(
+    serial: string,
+    knownWlanIp?: string,
+    port = 5555
+  ): Promise<{ wlanIp: string; endpoint: string; pinned: boolean }> {
+    await this.ensureServer();
+    let wlanIp = knownWlanIp?.trim() || "";
+    if (!wlanIp) {
+      const m = /^(\d+\.\d+\.\d+\.\d+):\d+$/.exec(serial.trim());
+      if (m) wlanIp = m[1];
+    }
+    if (!wlanIp) {
+      const ipOut = await this.execAdb(["-s", serial, "shell", "ip -f inet addr show wlan0"], 5000);
+      const match = ipOut.match(/inet\s+(\d+\.\d+\.\d+\.\d+)\//);
+      if (match) wlanIp = match[1];
+    }
+    if (!wlanIp) {
+      throw new Error("无法获取手机 Wi-Fi IP，跳过 5555 端口固化");
+    }
+    const targetEndpoint = `${wlanIp}:${port}`;
+    if (serial.trim() === targetEndpoint) {
+      return { wlanIp, endpoint: targetEndpoint, pinned: true };
+    }
+    await this.execAdb(["-s", serial, "tcpip", String(port)], 10_000);
+    await new Promise((r) => setTimeout(r, 1200));
+    await this.connectEndpoint(targetEndpoint);
+    return { wlanIp, endpoint: targetEndpoint, pinned: true };
+  }
+
   /** List all active `adb forward` mappings currently held by the ADB server. */
   async listForwards(serial?: string): Promise<ForwardMapping[]> {
     await this.ensureServer();

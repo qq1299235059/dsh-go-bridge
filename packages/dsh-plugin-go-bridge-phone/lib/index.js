@@ -70,8 +70,9 @@ export function apply(ctx, config = {}) {
     return opts.dshOrigin || null;
   };
 
-  // Strictly loopback by default in v2 (PC reaches phone via `adb forward`)
-  const bindHost = typeof opts.bindHost === "string" && opts.bindHost.trim() ? opts.bindHost.trim() : "127.0.0.1";
+  // Default to 0.0.0.0 so the control plane works directly over RFC1918 private LAN without ADB,
+  // while strictly rejecting public IPs and locking passwordless /local-pair to 127.0.0.1.
+  const bindHost = typeof opts.bindHost === "string" && opts.bindHost.trim() ? opts.bindHost.trim() : "0.0.0.0";
 
   let mirrorManager = null;
 

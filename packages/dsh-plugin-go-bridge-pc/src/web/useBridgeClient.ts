@@ -5,11 +5,13 @@ import type {
   AudioStreamState,
   ConnectedDeviceSummary,
   ControlMode,
+  ControlTransportKind,
   DisplayInfo,
   PhoneHealth,
   QualityPreset,
   QualityProfile,
   ScreenControlCommand,
+  ScreenLinkState,
   ScreenTransportKind,
   SupervisorState,
   ToolScopeMode,
@@ -53,12 +55,14 @@ export interface PhoneLlmModelSummary {
 
 export interface BridgeSnapshotState {
   state: SupervisorState;
+  controlState?: SupervisorState;
+  screenState?: ScreenLinkState;
   activeDeviceId?: string | null;
   connectedDevices?: ConnectedDeviceSummary[];
   errorMessage: string | null;
   statusDetail: string | null;
   activeSerial: string | null;
-  activeLinkTransport: "usb" | "wireless" | "remote" | null;
+  activeLinkTransport: ControlTransportKind | null;
   activeScreenTransport: ScreenTransportKind | null;
   localBridgePort: number | null;
   devices: AdbDeviceInfo[];
@@ -376,6 +380,22 @@ export function useBridgeClient(options: UseBridgeClientOptions = {}) {
     return next;
   }, []);
 
+  const startScreen = useCallback(async (deviceId?: string) => {
+    const next = await apiPost<BridgeSnapshotState & { adbResult?: { ok?: boolean; message?: string } }>("/screen/start", {
+      ...(deviceId ? { deviceId } : {}),
+    });
+    setSharedBridgeState(next);
+    return next;
+  }, []);
+
+  const stopScreen = useCallback(async (deviceId?: string) => {
+    const next = await apiPost<BridgeSnapshotState>("/screen/stop", {
+      ...(deviceId ? { deviceId } : {}),
+    });
+    setSharedBridgeState(next);
+    return next;
+  }, []);
+
   const endPhoneRun = useCallback(async (completion = "other") => {
     return apiPost<{ ok: boolean; ended?: boolean; reason?: string }>("/phone-run-end", { completion });
   }, []);
@@ -392,6 +412,15 @@ export function useBridgeClient(options: UseBridgeClientOptions = {}) {
   const pairWireless = useCallback(async (pairAddress: string, pairingCode: string) => {
     const next = await apiPost<BridgeSnapshotState>("/pair/wireless", {
       pairAddress: pairAddress.trim(),
+      pairingCode: pairingCode.trim(),
+    });
+    setSharedBridgeState(next);
+    return next;
+  }, []);
+
+  const pairLan = useCallback(async (host: string, pairingCode: string) => {
+    const next = await apiPost<BridgeSnapshotState>("/pair/lan", {
+      host: host.trim(),
       pairingCode: pairingCode.trim(),
     });
     setSharedBridgeState(next);
@@ -488,9 +517,12 @@ export function useBridgeClient(options: UseBridgeClientOptions = {}) {
     switchActiveDevice,
     reconnect,
     retryScreen,
+    startScreen,
+    stopScreen,
     endPhoneRun,
     pairUsb,
     pairWireless,
+    pairLan,
     unpair,
     sendControl,
     requestKeyframe,

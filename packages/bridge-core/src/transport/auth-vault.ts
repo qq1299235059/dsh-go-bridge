@@ -23,7 +23,9 @@ interface DiskVaultEntry {
   lastSerial?: string;
   lastWlanIp?: string;
   lastWirelessEndpoint?: string;
+  lastBridgeHost?: string;
   lastBridgePort?: number;
+  pinTcpipPort?: number;
   // Legacy v1 compatibility fields (read-only migration)
   lastHost?: string;
   lastAdbEndpoint?: string;
@@ -162,8 +164,12 @@ export class AuthVault {
               ...(typeof rec.lastSerial === "string" && rec.lastSerial ? { lastSerial: rec.lastSerial } : {}),
               ...(typeof lastWlanIp === "string" && lastWlanIp ? { lastWlanIp } : {}),
               ...(typeof lastWirelessEndpoint === "string" && lastWirelessEndpoint ? { lastWirelessEndpoint } : {}),
+              ...(typeof rec.lastBridgeHost === "string" && rec.lastBridgeHost ? { lastBridgeHost: rec.lastBridgeHost } : {}),
               ...(typeof rec.lastBridgePort === "number" && Number.isFinite(rec.lastBridgePort) && rec.lastBridgePort > 0
                 ? { lastBridgePort: rec.lastBridgePort }
+                : {}),
+              ...(typeof rec.pinTcpipPort === "number" && Number.isFinite(rec.pinTcpipPort) && rec.pinTcpipPort > 0
+                ? { pinTcpipPort: rec.pinTcpipPort }
                 : {}),
             });
           } catch {
@@ -197,8 +203,12 @@ export class AuthVault {
         ...(item.lastSerial ? { lastSerial: item.lastSerial } : {}),
         ...(item.lastWlanIp ? { lastWlanIp: item.lastWlanIp } : {}),
         ...(item.lastWirelessEndpoint ? { lastWirelessEndpoint: item.lastWirelessEndpoint } : {}),
+        ...(item.lastBridgeHost ? { lastBridgeHost: item.lastBridgeHost } : {}),
         ...(typeof item.lastBridgePort === "number" && item.lastBridgePort > 0
           ? { lastBridgePort: item.lastBridgePort }
+          : {}),
+        ...(typeof item.pinTcpipPort === "number" && item.pinTcpipPort > 0
+          ? { pinTcpipPort: item.pinTcpipPort }
           : {}),
       };
     }
@@ -268,7 +278,15 @@ export class AuthVault {
     patch: Partial<
       Pick<
         StoredVaultEntry,
-        "deviceName" | "androidId" | "roSerial" | "lastSerial" | "lastWlanIp" | "lastWirelessEndpoint" | "lastBridgePort"
+        | "deviceName"
+        | "androidId"
+        | "roSerial"
+        | "lastSerial"
+        | "lastWlanIp"
+        | "lastWirelessEndpoint"
+        | "lastBridgeHost"
+        | "lastBridgePort"
+        | "pinTcpipPort"
       >
     >,
     now = Date.now()
@@ -282,8 +300,12 @@ export class AuthVault {
     if (patch.lastSerial) entry.lastSerial = patch.lastSerial;
     if (patch.lastWlanIp) entry.lastWlanIp = patch.lastWlanIp;
     if (patch.lastWirelessEndpoint) entry.lastWirelessEndpoint = patch.lastWirelessEndpoint;
+    if (patch.lastBridgeHost) entry.lastBridgeHost = patch.lastBridgeHost;
     if (typeof patch.lastBridgePort === "number" && Number.isFinite(patch.lastBridgePort) && patch.lastBridgePort > 0) {
       entry.lastBridgePort = patch.lastBridgePort;
+    }
+    if (typeof patch.pinTcpipPort === "number" && Number.isFinite(patch.pinTcpipPort) && patch.pinTcpipPort > 0) {
+      entry.pinTcpipPort = patch.pinTcpipPort;
     }
     this.save();
   }

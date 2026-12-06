@@ -29,8 +29,13 @@ export type ToolScopeMode = "phone-only" | "collaborate";
 /** Unified v2 screen transport: scrcpy-server over ADB, or explicit visible ADB snapshot fallback when scrcpy is unavailable. */
 export type ScreenTransportKind = "adb-scrcpy" | "adb-snapshot";
 
-/** Exactly 4 user-visible connection states. */
+/** Exactly 4 user-visible connection states (control plane). */
 export type SupervisorState = "unpaired" | "disconnected" | "connecting" | "ready" | "revoked";
+
+/** Independent on-demand media/screen (ADB + scrcpy) state. */
+export type ScreenLinkState = "off" | "connecting" | "ready" | "adb-required" | "error";
+
+export type ControlTransportKind = "lan" | "usb" | "wireless" | "remote";
 
 export interface BridgeStructuredError {
   code: string;
@@ -117,8 +122,10 @@ export interface ConnectedDeviceSummary {
   deviceName: string;
   deviceSlug: string;
   state: SupervisorState;
+  controlState?: SupervisorState;
+  screenState?: ScreenLinkState;
   serial: string | null;
-  transport: "usb" | "wireless" | "remote" | null;
+  transport: ControlTransportKind | null;
   localBridgePort: number | null;
   health: PhoneHealth | null;
   rttMs: number | null;
@@ -238,6 +245,15 @@ export interface PhoneDeviceSelfCheck {
   adbStatus?: PhoneAdbStatus;
 }
 
+export interface EnsureWirelessAdbResult {
+  ok: boolean;
+  alreadyEnabled: boolean;
+  needsUserAction: boolean;
+  method: string;
+  message: string;
+  adbStatus: PhoneAdbStatus | null;
+}
+
 export interface PhoneHealth {
   v: number;
   ok: boolean;
@@ -248,6 +264,7 @@ export interface PhoneHealth {
   dshPort: number | null;
   bridgePort: number;
   bindHost?: string;
+  lanDirectEnabled?: boolean;
   authModes: string[];
   pairingActive: boolean;
   pairedClientsCount: number;
@@ -287,7 +304,9 @@ export interface StoredVaultEntry {
   lastSerial?: string;
   lastWlanIp?: string;
   lastWirelessEndpoint?: string;
+  lastBridgeHost?: string;
   lastBridgePort?: number;
+  pinTcpipPort?: number;
 }
 
 export interface PhoneToolDefinition {

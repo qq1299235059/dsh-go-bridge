@@ -22,28 +22,29 @@ function buildPanelView(caps) {
       },
       {
         type: "text",
-        text: zh ? "本机桥接状态（通过 ADB 隧道自动安全接入）" : "Local Bridge Status (secured via ADB tunnel)",
+        text: zh ? "本机桥接状态（优先私有局域网直连，ADB 隧道自动回退）" : "Local Bridge Status (LAN direct + ADB tunnel fallback)",
         tone: "muted",
       },
       {
         type: "keyValue",
         items: [
           [zh ? "连接状态" : "Status", { $: "data.bridgeStatusText" }],
+          [zh ? "接入方式" : "Access Mode", { $: "data.accessModeText" }],
           [zh ? "ADB 状态" : "ADB Status", { $: "data.adbStatusText" }],
           [zh ? "ADB 端口" : "ADB Port", { $: "data.adbPortDisplay" }],
-          [zh ? "监听地址" : "Listen", { $: "data.bridgePort" }],
-          [zh ? "Wi-Fi IP" : "LAN IP", { $: "data.lanIp" }],
-          [zh ? "备用配对码" : "Fallback Code", { $: "data.pairingCodeDisplay" }],
+          [zh ? "局域网直连地址" : "LAN Direct", { $: "data.lanDirectDisplay" }],
+          [zh ? "局域网配对码" : "LAN Pair Code", { $: "data.pairingCodeDisplay" }],
         ],
       },
       {
         type: "actions",
         items: [
-          { label: zh ? "断开连接" : "Disconnect", icon: "link_off", action: "disconnect-all" },
-          { label: zh ? "恢复连接" : "Resume", icon: "link", action: "resume-bridge" },
+          { label: zh ? "一键开启无线调试" : "Enable Wireless ADB", icon: "wifi", action: "enable-wireless-adb" },
+          { label: zh ? "生成局域网配对码" : "LAN Pair Code", icon: "qr", action: "generate-code" },
           { label: zh ? "刷新状态" : "Refresh", icon: "refresh", action: "refresh-check" },
           { label: zh ? "复制 ADB 地址" : "Copy ADB", icon: "copy", action: "copy-adb-endpoint" },
-          { label: zh ? "生成备用配对码" : "New Code", icon: "qr", action: "generate-code" },
+          { label: zh ? "断开连接" : "Disconnect", icon: "link_off", action: "disconnect-all" },
+          { label: zh ? "恢复连接" : "Resume", icon: "link", action: "resume-bridge" },
         ],
       },
       {
@@ -108,6 +109,32 @@ function buildPanelData({ authStore, bridgeServer, toolProxy, locale }) {
             ? "未监听"
             : "Not listening";
 
+  const bindHost = bridgeServer.bindHost || "0.0.0.0";
+  const listenPort = bridgeServer.port ?? bridgeServer.preferredPort;
+  const lanDirectOn = bindHost !== "127.0.0.1" && bindHost !== "::1";
+  const activeTransports = [...(bridgeServer.clientTransports?.values?.() ?? [])];
+  const accessModeText = !lanDirectOn
+    ? zh
+      ? `仅 ADB 隧道 (${bindHost}:${listenPort})`
+      : `ADB Tunnel Only (${bindHost}:${listenPort})`
+    : activeTransports.includes("lan")
+      ? zh
+        ? "局域网直连已接入（私有网段白名单）"
+        : "LAN Direct Connected (RFC1918 only)"
+      : activeTransports.includes("adb-tunnel")
+        ? zh
+          ? "ADB 隧道已接入（支持局域网直连）"
+          : "ADB Tunnel Connected (LAN Direct Ready)"
+        : zh
+          ? "局域网直连已开启（私有网段白名单）"
+          : "LAN Direct Ready (RFC1918 only)";
+
+  const lanDirectDisplay = sc?.lanIps?.length
+    ? sc.lanIps.map((ip) => `${ip}:${listenPort}`).join(", ")
+    : zh
+      ? "无 Wi-Fi"
+      : "No Wi-Fi";
+
   return {
     authorizedCount: String(clients.length),
     onlineCount: String(onlineSet.size),
@@ -123,10 +150,12 @@ function buildPanelData({ authStore, bridgeServer, toolProxy, locale }) {
         : zh
           ? "就绪（等待电脑连接）"
           : "Ready",
+    accessModeText,
     adbStatusText,
     adbPortDisplay,
-    pairingCodeDisplay: pairing ? pairing.code : zh ? "ADB 直连免填" : "Auto via ADB",
-    bridgePort: `${bridgeServer.bindHost || "127.0.0.1"}:${bridgeServer.port ?? bridgeServer.preferredPort}`,
+    lanDirectDisplay,
+    pairingCodeDisplay: pairing ? pairing.code : zh ? "点击下方生成（免 ADB 配对）" : "Tap below to generate",
+    bridgePort: `${bindHost}:${listenPort}`,
     lanIp: sc?.lanIps?.length ? sc.lanIps.join(", ") : zh ? "无 Wi-Fi" : "No Wi-Fi",
     clients: clients.map((c) => ({
       title: `${c.clientName} (${c.platform})`,
@@ -198,13 +227,33 @@ export function registerDshGoNativeUi(ctx, { authStore, bridgeServer, toolProxy 
             text: zh ? "已断开该电脑连接（配对已保留）" : "PC disconnected (pairing kept)",
           };
         },
+        "enable-wireless-adb": async (_scope, event) => {
+          const zh = !String(event?.locale || "zh").startsWith("en");
+          const res = await bridgeServer.ensureWirelessAdb({ allowUiFallback: true });
+          notifyAll();
+          return {
+            type: "toast",
+            text: res.message || (res.ok ? (zh ? "无线调试已开启" : "Wireless ADB enabled") : zh ? "请在手机开启无线调试" : "Please enable Wireless Debugging"),
+          };
+        },
         "generate-code": (_scope, event) => {
           const zh = !String(event?.locale || "zh").startsWith("en");
           const created = authStore.generatePairingCode();
+          const lanIp = bridgeServer.lastSelfCheck?.lanIps?.[0];
+          const listenPort = bridgeServer.port ?? bridgeServer.preferredPort;
           notifyAll();
           return [
             { type: "copy", text: created.code },
-            { type: "toast", text: zh ? `备用配对码已生成并复制：${created.code}` : `Code generated & copied: ${created.code}` },
+            {
+              type: "toast",
+              text: lanIp
+                ? zh
+                  ? `配对码已复制：${created.code}（PC 局域网直连填 ${lanIp}:${listenPort}）`
+                  : `Code copied: ${created.code} (LAN ${lanIp}:${listenPort})`
+                : zh
+                  ? `配对码已生成并复制：${created.code}`
+                  : `Code generated & copied: ${created.code}`,
+            },
           ];
         },
         "refresh-check": async (_scope, event) => {

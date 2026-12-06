@@ -4,7 +4,7 @@
       config:
         role: auto
         port: 3089
-        bindHost: '127.0.0.1'
+        bindHost: '0.0.0.0'
         defaultControlMode: 'view-only'
         defaultQuality: 'balanced'
         defaultToolScope: 'phone-only'

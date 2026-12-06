@@ -208,6 +208,29 @@ export function mountPcBridgeWebRoutes(
         return sendJson(res, 200, state);
       }
 
+      if (path === `${PREFIX}/api/pair/lan` && req.method === "POST") {
+        const body = await readJsonBody(req);
+        const host = String(body.host || body.lanAddress || "").trim();
+        const pairingCode = String(body.pairingCode || body.code || "").trim();
+        const state = await service.pairLanDirect(host, pairingCode);
+        return sendJson(res, 200, state);
+      }
+
+      if (path === `${PREFIX}/api/screen/start` && req.method === "POST") {
+        const body = await readJsonBody(req);
+        const deviceId = typeof body.deviceId === "string" ? body.deviceId : undefined;
+        const allowUiFallback = body.allowUiFallback !== false;
+        const result = await service.startScreen(deviceId, { allowUiFallback });
+        return sendJson(res, 200, { ...result.state, adbResult: result.adbResult });
+      }
+
+      if (path === `${PREFIX}/api/screen/stop` && req.method === "POST") {
+        const body = await readJsonBody(req);
+        const deviceId = typeof body.deviceId === "string" ? body.deviceId : undefined;
+        const state = await service.stopScreen(deviceId);
+        return sendJson(res, 200, state);
+      }
+
       if (path === `${PREFIX}/api/connect` && req.method === "POST") {
         const body = await readJsonBody(req);
         const deviceId = typeof body.deviceId === "string" ? body.deviceId : undefined;

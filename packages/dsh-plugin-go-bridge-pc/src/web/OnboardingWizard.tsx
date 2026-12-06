@@ -10,6 +10,7 @@ export interface OnboardingWizardProps {
   busy: boolean;
   onPairUsb: (serial?: string, enableWireless?: boolean) => Promise<void>;
   onPairWireless: (pairAddress: string, pairingCode: string) => Promise<void>;
+  onPairLan?: (lanAddress: string, pairingCode: string) => Promise<void>;
   onRefresh: () => Promise<void>;
 }
 
@@ -19,10 +20,12 @@ export interface OnboardingWizardProps {
  * Hides all low-level jargon (`rish`, `Shizuku`, `3089`, `Token`) inside a collapsible diagnostics accordion.
  */
 export function OnboardingWizard(props: OnboardingWizardProps) {
-  const { state, devices, errorMessage, statusDetail, scrcpyAvailable, busy, onPairUsb, onPairWireless, onRefresh } =
+  const { state, devices, errorMessage, statusDetail, scrcpyAvailable, busy, onPairUsb, onPairWireless, onPairLan, onRefresh } =
     props;
 
   const [enableWirelessAfterUsb, setEnableWirelessAfterUsb] = useState(true);
+  const [lanAddress, setLanAddress] = useState("");
+  const [lanCode, setLanCode] = useState("");
   const [pairAddress, setPairAddress] = useState("");
   const [pairingCode, setPairingCode] = useState("");
   const [showDiag, setShowDiag] = useState(false);
@@ -42,6 +45,50 @@ export function OnboardingWizard(props: OnboardingWizardProps) {
       </div>
 
       {errorMessage && <div className="dshgb-error-banner">{errorMessage}</div>}
+
+      {/* Card 0: Pure LAN direct pairing (Zero ADB required!) */}
+      {onPairLan && (
+        <div className="dshgb-card">
+          <div className="dshgb-card-head">
+            <span className="dshgb-card-title">局域网直连配对（免 ADB）</span>
+            <span className="dshgb-badge-rec">最稳定</span>
+          </div>
+          <p className="dshgb-card-desc">
+            无需插线也不需开无线调试。在手机 dsh-Go「PC 桥接」面板点「生成局域网配对码」，填入下方两项即可连接 AI 控制（投屏按需开启）：
+          </p>
+          <form
+            style={{ display: "flex", flexDirection: "column", gap: 8 }}
+            onSubmit={(e) => {
+              e.preventDefault();
+              if (!lanAddress.trim() || !lanCode.trim() || busy) return;
+              void onPairLan(lanAddress, lanCode);
+            }}
+          >
+            <div style={{ display: "flex", gap: 6 }}>
+              <input
+                className="dshgb-input"
+                placeholder="手机局域网 IP（如 192.168.0.103）"
+                value={lanAddress}
+                onChange={(e) => setLanAddress(e.target.value)}
+              />
+              <input
+                className="dshgb-input"
+                style={{ maxWidth: 118 }}
+                placeholder="8 位配对码"
+                value={lanCode}
+                onChange={(e) => setLanCode(e.target.value)}
+              />
+            </div>
+            <button
+              type="submit"
+              className="dshgb-btn-primary"
+              disabled={busy || !lanAddress.trim() || !lanCode.trim()}
+            >
+              局域网直连配对
+            </button>
+          </form>
+        </div>
+      )}
 
       {/* Card 1: USB 1-click pairing -> auto wireless */}
       <div className="dshgb-card">

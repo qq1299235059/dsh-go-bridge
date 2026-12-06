@@ -1004,3 +1004,131 @@ test("PhoneBeaconReceiver & MultiDeviceManager handle signed phone beacons and d
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("MultiDeviceManager dual-channel decoupling: pure LAN pair (zero ADB) -> on-demand ensureWirelessAdb -> auto tcpip 5555 pin", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "dsh-dual-chan-"));
+  const vault = new AuthVault({ filePath: join(dir, "vault.json"), cipher: new PlainFileCipher() });
+  const onlineAdbDevices = [];
+  const pinCalls = [];
+  const connectCalls = [];
+  let ensureWirelessCalled = 0;
+
+  const mockAdb = {
+    async listDevices() {
+      return [...onlineAdbDevices];
+    },
+    async listMdnsServices() {
+      return [];
+    },
+    async connectEndpoint(ep) {
+      connectCalls.push(ep);
+      if (ep === "192.168.0.103:41575" && !onlineAdbDevices.some((d) => d.serial === ep)) {
+        onlineAdbDevices.push({ serial: ep, state: "device", transport: "wireless", wlanIp: "192.168.0.103", model: "V2338A" });
+      }
+    },
+    async pinWirelessTcpipPort(serial, wlanIp, port = 5555) {
+      pinCalls.push({ serial, wlanIp, port });
+      const ep = `${wlanIp}:${port}`;
+      onlineAdbDevices.push({ serial: ep, state: "device", transport: "wireless", wlanIp, model: "V2338A" });
+      return { wlanIp, endpoint: ep, pinned: true };
+    },
+    async removeForward() {},
+    async cleanupAllTunnels() {},
+  };
+
+  const mockClients = [];
+  const mgr = new MultiDeviceManager({
+    adb: mockAdb,
+    vault,
+    autoPinTcpipPort: 5555,
+    enableDynamicPortScan: false,
+    createClient(port, token, _onErr, host = "127.0.0.1") {
+      const c = new EventEmitter();
+      c.host = host;
+      c.port = port;
+      let tok = token;
+      c.setToken = (t) => { tok = t; };
+      c.getToken = () => tok;
+      c.pingWithHealth = async () => ({
+        rttMs: 8,
+        health: {
+          v: 2,
+          ok: true,
+          bridgeInstanceId: "lan-dev-1",
+          deviceName: "V2338A",
+          pluginVersion: "0.2.0",
+          dshOrigin: null,
+          dshPort: 3080,
+          bridgePort: port,
+          lanDirectEnabled: true,
+          authModes: ["proxy"],
+          pairingActive: true,
+          pairedClientsCount: 1,
+          exposedToolsCount: 12,
+          selfCheck: { checkedAt: Date.now(), lanIps: ["192.168.0.103"], vpnIps: [], dshPort: 3080, bridgePort: port },
+        },
+      });
+      c.getHealth = async () => (await c.pingWithHealth()).health;
+      c.pair = async (code) => {
+        assert.equal(code, "ABCD-1234");
+        tok = "dshgb_v1_lan_direct_token";
+        return {
+          bridgeInstanceId: "lan-dev-1",
+          deviceName: "V2338A",
+          clientId: "pc_lan_1",
+          clientToken: tok,
+          createdAt: Date.now(),
+          expiresAt: null,
+        };
+      };
+      c.listTools = async () => ({ rev: "1", tools: [] });
+      c.ensureWirelessAdb = async () => {
+        ensureWirelessCalled += 1;
+        return {
+          ok: true,
+          alreadyEnabled: false,
+          needsUserAction: false,
+          method: "settings-global",
+          message: "ok",
+          adbStatus: {
+            enabled: true,
+            wirelessEnabled: true,
+            usbEnabled: false,
+            port: 41575,
+            kind: "tls",
+            endpoint: "192.168.0.103:41575",
+            checkedAt: Date.now(),
+          },
+        };
+      };
+      c.registerPcBeaconTarget = async () => ({ ok: true });
+      c.connectEvents = () => {};
+      c.close = () => {};
+      mockClients.push(c);
+      return c;
+    },
+  });
+
+  try {
+    // 1. Pure LAN pairing succeeds with ZERO ADB devices online
+    const snap = await mgr.pairLanDirect("192.168.0.103:3089", "ABCD-1234");
+    assert.equal(snap.controlState, "ready");
+    assert.equal(snap.activeTransport, "lan");
+    assert.equal(snap.activeSerial, null);
+    assert.equal(snap.screenState, "off");
+
+    // 2. On-demand media plane asks phone over LAN -> connects 41575 -> auto-pins to :5555
+    const adbRes = await mgr.ensureAdbReadyForDevice("lan-dev-1");
+    assert.equal(ensureWirelessCalled, 1);
+    assert.equal(adbRes.ok, true);
+    assert.equal(adbRes.serial, "192.168.0.103:5555");
+    assert.equal(adbRes.pinnedEndpoint, "192.168.0.103:5555");
+    assert.equal(pinCalls.length, 1);
+    assert.equal(pinCalls[0].serial, "192.168.0.103:41575");
+    assert.equal(vault.get("lan-dev-1")?.lastWirelessEndpoint, "192.168.0.103:5555");
+    assert.ok(connectCalls.includes("192.168.0.103:41575"));
+  } finally {
+    await mgr.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
