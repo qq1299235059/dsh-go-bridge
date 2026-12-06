@@ -1,7 +1,7 @@
 {
   "name": "dsh-plugin-go-bridge-pc",
-  "version": "0.1.0",
-  "description": "PC-side DSH / dsh web bridge plugin for dsh-Go: native DSH Go preset, PhoneLlmAdapter, Shizuku/scrcpy screen streaming, zero-flicker View-Only/Takeover modes, and Gemini-Web-style panel.",
+  "version": "0.2.0",
+  "description": "PC-side DSH / dsh web bridge plugin for dsh-Go: dual presets (PC control & direct mirror), per-device subagent, 60fps scrcpy v3.3.3 streaming with 4-mode audio, LAN-first + ADB fallback, and multi-device isolation.",
   "type": "module",
   "main": "lib/index.js",
   "engines": {
@@ -29,7 +29,9 @@
     "lib",
     "resources",
     "cordis.patch.yml",
-    "README.md"
+    "README.md",
+    "LICENSE",
+    "THIRD_PARTY_NOTICES.md"
   ],
   "scripts": {
     "build:host": "esbuild src/host/index.ts --bundle --format=esm --platform=node --target=node22 --external:@yume-chan/* --external:ws --outfile=lib/index.js && esbuild src/host/preset-tools.ts --bundle --format=esm --platform=node --target=node22 --external:@yume-chan/* --external:ws --outfile=lib/preset-tools.js && esbuild src/host/preset-mirror.ts --bundle --format=esm --platform=node --target=node22 --external:@yume-chan/* --external:ws --outfile=lib/preset-mirror.js",

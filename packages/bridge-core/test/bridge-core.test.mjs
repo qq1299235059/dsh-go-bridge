@@ -504,8 +504,8 @@ test("AdbManager.forwardPort deduplicates stale duplicate adb forwards for the s
   const removed = [];
   const added = [];
   let forwardTable = [
-    { serial: "192.168.0.103:5555", localSpec: "tcp:56815", remoteSpec: "tcp:3089" },
-    { serial: "192.168.0.103:5555", localSpec: "tcp:50487", remoteSpec: "tcp:3089" },
+    { serial: "192.168.1.100:5555", localSpec: "tcp:51001", remoteSpec: "tcp:3089" },
+    { serial: "192.168.1.100:5555", localSpec: "tcp:50487", remoteSpec: "tcp:3089" },
     { serial: "OTHER-DEV", localSpec: "tcp:40001", remoteSpec: "tcp:3089" },
   ];
 
@@ -533,22 +533,22 @@ test("AdbManager.forwardPort deduplicates stale duplicate adb forwards for the s
     return "";
   };
 
-  // First call: had 2 stale entries (56815, 50487) -> reuses 56815 and removes duplicate 50487
-  const t1 = await adb.forwardPort("192.168.0.103:5555", 3089);
-  assert.equal(t1.localPort, 56815);
-  assert.deepEqual(removed, [{ serial: "192.168.0.103:5555", localSpec: "tcp:50487" }]);
+  // First call: had 2 stale entries (51001, 50487) -> reuses 51001 and removes duplicate 50487
+  const t1 = await adb.forwardPort("192.168.1.100:5555", 3089);
+  assert.equal(t1.localPort, 51001);
+  assert.deepEqual(removed, [{ serial: "192.168.1.100:5555", localSpec: "tcp:50487" }]);
   assert.equal(
-    forwardTable.filter((f) => f.serial === "192.168.0.103:5555" && f.remoteSpec === "tcp:3089").length,
+    forwardTable.filter((f) => f.serial === "192.168.1.100:5555" && f.remoteSpec === "tcp:3089").length,
     1
   );
   // Unrelated device forward untouched
   assert.equal(forwardTable.filter((f) => f.serial === "OTHER-DEV").length, 1);
 
   // Second call: keeps single forward without duplicating
-  const t2 = await adb.forwardPort("192.168.0.103:5555", 3089);
-  assert.equal(t2.localPort, 56815);
+  const t2 = await adb.forwardPort("192.168.1.100:5555", 3089);
+  assert.equal(t2.localPort, 51001);
   assert.equal(
-    forwardTable.filter((f) => f.serial === "192.168.0.103:5555" && f.remoteSpec === "tcp:3089").length,
+    forwardTable.filter((f) => f.serial === "192.168.1.100:5555" && f.remoteSpec === "tcp:3089").length,
     1
   );
 });
@@ -658,8 +658,8 @@ test("ScrcpyEngine 4-mode audio routing: phone-only / pc-only / both / mute-all 
 
 test("slugifyDeviceName & MultiDeviceManager: concurrent devices, isolation, and active switching", async () => {
   const usedSlugs = new Set();
-  assert.equal(slugifyDeviceName("vivo V2338A", "id-1", usedSlugs), "vivo_v2338a");
-  assert.equal(slugifyDeviceName("vivo V2338A", "id-1b", usedSlugs), "vivo_v2338a_2");
+  assert.equal(slugifyDeviceName("Demo Phone", "id-1", usedSlugs), "demo_phone");
+  assert.equal(slugifyDeviceName("Demo Phone", "id-1b", usedSlugs), "demo_phone_2");
   assert.equal(slugifyDeviceName("小米 15 Ultra!", "id-2"), "15_ultra");
   assert.equal(slugifyDeviceName("测试设备", "abc12345"), "phone_abc123");
 
@@ -915,14 +915,14 @@ test("PhoneBeaconReceiver & MultiDeviceManager handle signed phone beacons and d
   const tokenHash = createHash("sha256").update(token, "utf8").digest("hex");
   vault.set({
     bridgeInstanceId: "phone-beacon-1",
-    deviceName: "V2338A",
+    deviceName: "DemoPhone",
     clientId: "pc_beacon_1",
     clientToken: token,
     createdAt: Date.now(),
     expiresAt: null,
     lastUsedAt: Date.now(),
-    lastWlanIp: "192.168.0.103",
-    lastWirelessEndpoint: "192.168.0.103:39999",
+    lastWlanIp: "192.168.1.100",
+    lastWirelessEndpoint: "192.168.1.100:39999",
   });
 
   const connectedEndpoints = [];
@@ -947,7 +947,7 @@ test("PhoneBeaconReceiver & MultiDeviceManager handle signed phone beacons and d
     dynamicScanCooldownMs: 0,
     async scanHostAdb(host) {
       dynamicScanCount += 1;
-      return [{ host, port: 41575, endpoint: `${host}:41575`, kind: "tls" }];
+      return [{ host, port: 37891, endpoint: `${host}:37891`, kind: "tls" }];
     },
   });
 
@@ -955,8 +955,8 @@ test("PhoneBeaconReceiver & MultiDeviceManager handle signed phone beacons and d
     // 1. Dynamic scan fallback triggers when mDNS is empty and connects the discovered port
     await mgr.probeAndConnectOnce();
     assert.equal(dynamicScanCount, 1);
-    assert.ok(connectedEndpoints.includes("192.168.0.103:41575"));
-    assert.equal(vault.get("phone-beacon-1")?.lastWirelessEndpoint, "192.168.0.103:41575");
+    assert.ok(connectedEndpoints.includes("192.168.1.100:37891"));
+    assert.equal(vault.get("phone-beacon-1")?.lastWirelessEndpoint, "192.168.1.100:37891");
 
     // 2. Real UDP signed beacon from phone updates IP/port and rejects tampered signatures
     const port = await receiver.start();
@@ -966,7 +966,7 @@ test("PhoneBeaconReceiver & MultiDeviceManager handle signed phone beacons and d
       v: 1,
       bridgeInstanceId: "phone-beacon-1",
       clientId: "pc_beacon_1",
-      deviceName: "V2338A",
+      deviceName: "DemoPhone",
       ts: Date.now(),
       lanIps: ["192.168.0.188"],
       adbStatus: {
@@ -1022,14 +1022,14 @@ test("MultiDeviceManager dual-channel decoupling: pure LAN pair (zero ADB) -> on
     },
     async connectEndpoint(ep) {
       connectCalls.push(ep);
-      if (ep === "192.168.0.103:41575" && !onlineAdbDevices.some((d) => d.serial === ep)) {
-        onlineAdbDevices.push({ serial: ep, state: "device", transport: "wireless", wlanIp: "192.168.0.103", model: "V2338A" });
+      if (ep === "192.168.1.100:37891" && !onlineAdbDevices.some((d) => d.serial === ep)) {
+        onlineAdbDevices.push({ serial: ep, state: "device", transport: "wireless", wlanIp: "192.168.1.100", model: "DemoPhone" });
       }
     },
     async pinWirelessTcpipPort(serial, wlanIp, port = 5555) {
       pinCalls.push({ serial, wlanIp, port });
       const ep = `${wlanIp}:${port}`;
-      onlineAdbDevices.push({ serial: ep, state: "device", transport: "wireless", wlanIp, model: "V2338A" });
+      onlineAdbDevices.push({ serial: ep, state: "device", transport: "wireless", wlanIp, model: "DemoPhone" });
       return { wlanIp, endpoint: ep, pinned: true };
     },
     async removeForward() {},
@@ -1055,7 +1055,7 @@ test("MultiDeviceManager dual-channel decoupling: pure LAN pair (zero ADB) -> on
           v: 2,
           ok: true,
           bridgeInstanceId: "lan-dev-1",
-          deviceName: "V2338A",
+          deviceName: "DemoPhone",
           pluginVersion: "0.2.0",
           dshOrigin: null,
           dshPort: 3080,
@@ -1065,7 +1065,7 @@ test("MultiDeviceManager dual-channel decoupling: pure LAN pair (zero ADB) -> on
           pairingActive: true,
           pairedClientsCount: 1,
           exposedToolsCount: 12,
-          selfCheck: { checkedAt: Date.now(), lanIps: ["192.168.0.103"], vpnIps: [], dshPort: 3080, bridgePort: port },
+          selfCheck: { checkedAt: Date.now(), lanIps: ["192.168.1.100"], vpnIps: [], dshPort: 3080, bridgePort: port },
         },
       });
       c.getHealth = async () => (await c.pingWithHealth()).health;
@@ -1074,7 +1074,7 @@ test("MultiDeviceManager dual-channel decoupling: pure LAN pair (zero ADB) -> on
         tok = "dshgb_v1_lan_direct_token";
         return {
           bridgeInstanceId: "lan-dev-1",
-          deviceName: "V2338A",
+          deviceName: "DemoPhone",
           clientId: "pc_lan_1",
           clientToken: tok,
           createdAt: Date.now(),
@@ -1094,9 +1094,9 @@ test("MultiDeviceManager dual-channel decoupling: pure LAN pair (zero ADB) -> on
             enabled: true,
             wirelessEnabled: true,
             usbEnabled: false,
-            port: 41575,
+            port: 37891,
             kind: "tls",
-            endpoint: "192.168.0.103:41575",
+            endpoint: "192.168.1.100:37891",
             checkedAt: Date.now(),
           },
         };
@@ -1111,22 +1111,22 @@ test("MultiDeviceManager dual-channel decoupling: pure LAN pair (zero ADB) -> on
 
   try {
     // 1. Pure LAN pairing succeeds with ZERO ADB devices online
-    const snap = await mgr.pairLanDirect("192.168.0.103:3089", "ABCD-1234");
+    const snap = await mgr.pairLanDirect("192.168.1.100:3089", "ABCD-1234");
     assert.equal(snap.controlState, "ready");
     assert.equal(snap.activeTransport, "lan");
     assert.equal(snap.activeSerial, null);
     assert.equal(snap.screenState, "off");
 
-    // 2. On-demand media plane asks phone over LAN -> connects 41575 -> auto-pins to :5555
+    // 2. On-demand media plane asks phone over LAN -> connects 37891 -> auto-pins to :5555
     const adbRes = await mgr.ensureAdbReadyForDevice("lan-dev-1");
     assert.equal(ensureWirelessCalled, 1);
     assert.equal(adbRes.ok, true);
-    assert.equal(adbRes.serial, "192.168.0.103:5555");
-    assert.equal(adbRes.pinnedEndpoint, "192.168.0.103:5555");
+    assert.equal(adbRes.serial, "192.168.1.100:5555");
+    assert.equal(adbRes.pinnedEndpoint, "192.168.1.100:5555");
     assert.equal(pinCalls.length, 1);
-    assert.equal(pinCalls[0].serial, "192.168.0.103:41575");
-    assert.equal(vault.get("lan-dev-1")?.lastWirelessEndpoint, "192.168.0.103:5555");
-    assert.ok(connectCalls.includes("192.168.0.103:41575"));
+    assert.equal(pinCalls[0].serial, "192.168.1.100:37891");
+    assert.equal(vault.get("lan-dev-1")?.lastWirelessEndpoint, "192.168.1.100:5555");
+    assert.ok(connectCalls.includes("192.168.1.100:37891"));
   } finally {
     await mgr.stop();
     rmSync(dir, { recursive: true, force: true });
@@ -1158,7 +1158,7 @@ test("AdbManager.connectEndpoint fails fast on unreachable TCP port without invo
   assert.equal(execCalled, false, "Must never invoke adb connect when TCP pre-check fails");
   assert.ok(Date.now() - t0 < 1500, "Pre-check rejection must be fast");
 
-  // 2. MultiDeviceManager prefers slot.bridgeHost (192.168.0.103) over cellular 10.162.26.182 and deduplicates concurrent calls
+  // 2. MultiDeviceManager prefers slot.bridgeHost (192.168.1.100) over cellular 10.20.30.40 and deduplicates concurrent calls
   const dir = mkdtempSync(join(tmpdir(), "dsh-cellular-guard-"));
   const vault = new AuthVault({ filePath: join(dir, "vault.json"), cipher: new PlainFileCipher() });
   const connectAttempts = [];
@@ -1174,13 +1174,13 @@ test("AdbManager.connectEndpoint fails fast on unreachable TCP port without invo
     },
     async connectEndpoint(ep) {
       connectAttempts.push(ep);
-      if (ep === "192.168.0.103:41127") {
+      if (ep === "192.168.1.100:38123") {
         onlineDevices.push({
           serial: ep,
           state: "device",
           transport: "wireless",
-          wlanIp: "192.168.0.103",
-          model: "V2338A",
+          wlanIp: "192.168.1.100",
+          model: "DemoPhone",
         });
         return `connected to ${ep}`;
       }
@@ -1209,7 +1209,7 @@ test("AdbManager.connectEndpoint fails fast on unreachable TCP port without invo
           v: 2,
           ok: true,
           bridgeInstanceId: "cell-phone-1",
-          deviceName: "V2338A",
+          deviceName: "DemoPhone",
           pluginVersion: "0.2.0",
           dshOrigin: null,
           dshPort: 3080,
@@ -1222,7 +1222,7 @@ test("AdbManager.connectEndpoint fails fast on unreachable TCP port without invo
           selfCheck: {
             checkedAt: Date.now(),
             // Simulate an older phone plugin reporting cellular IP first!
-            lanIps: ["10.162.26.182", "192.168.0.103"],
+            lanIps: ["10.20.30.40", "192.168.1.100"],
             vpnIps: [],
             dshPort: 3080,
             bridgePort: port,
@@ -1230,9 +1230,9 @@ test("AdbManager.connectEndpoint fails fast on unreachable TCP port without invo
               enabled: true,
               wirelessEnabled: true,
               usbEnabled: false,
-              port: 41127,
+              port: 38123,
               kind: "tls",
-              endpoint: "10.162.26.182:41127",
+              endpoint: "10.20.30.40:38123",
               checkedAt: Date.now(),
             },
           },
@@ -1241,7 +1241,7 @@ test("AdbManager.connectEndpoint fails fast on unreachable TCP port without invo
       c.getHealth = async () => (await c.pingWithHealth()).health;
       c.pair = async () => ({
         bridgeInstanceId: "cell-phone-1",
-        deviceName: "V2338A",
+        deviceName: "DemoPhone",
         clientId: "pc_c1",
         clientToken: "dshgb_v1_cell_tok",
         createdAt: Date.now(),
@@ -1260,9 +1260,9 @@ test("AdbManager.connectEndpoint fails fast on unreachable TCP port without invo
             enabled: true,
             wirelessEnabled: true,
             usbEnabled: false,
-            port: 41127,
+            port: 38123,
             kind: "tls",
-            endpoint: "10.162.26.182:41127",
+            endpoint: "10.20.30.40:38123",
             checkedAt: Date.now(),
           },
         };
@@ -1275,19 +1275,19 @@ test("AdbManager.connectEndpoint fails fast on unreachable TCP port without invo
   });
 
   try {
-    await mgr.pairLanDirect("192.168.0.103:3089", "WXYZ-5678");
+    await mgr.pairLanDirect("192.168.1.100:3089", "WXYZ-5678");
     const [r1, r2] = await Promise.all([
       mgr.ensureAdbReadyForDevice("cell-phone-1"),
       mgr.ensureAdbReadyForDevice("cell-phone-1"),
     ]);
     assert.equal(r1.ok, true);
     assert.equal(r2.ok, true);
-    assert.equal(r1.serial, "192.168.0.103:5555");
-    assert.ok(connectAttempts.includes("192.168.0.103:41127"), "Must connect via reachable bridgeHost 192.168.0.103:41127");
+    assert.equal(r1.serial, "192.168.1.100:5555");
+    assert.ok(connectAttempts.includes("192.168.1.100:38123"), "Must connect via reachable bridgeHost 192.168.1.100:38123");
     assert.equal(
-      connectAttempts.includes("10.162.26.182:41127"),
+      connectAttempts.includes("10.20.30.40:38123"),
       false,
-      "Must NEVER attempt unreachable cellular 10.162.26.182:41127 when bridgeHost is 192.168.0.103"
+      "Must NEVER attempt unreachable cellular 10.20.30.40:38123 when bridgeHost is 192.168.1.100"
     );
     assert.equal(ensureCalls, 0, "Should already connect via normalized slot.phoneAdbStatus on bridgeHost");
   } finally {

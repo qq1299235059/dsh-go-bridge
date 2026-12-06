@@ -67,7 +67,7 @@ export function OnboardingWizard(props: OnboardingWizardProps) {
             <div style={{ display: "flex", gap: 6 }}>
               <input
                 className="dshgb-input"
-                placeholder="手机局域网 IP（如 192.168.0.103）"
+                placeholder="手机局域网 IP（如 192.168.1.100）"
                 value={lanAddress}
                 onChange={(e) => setLanAddress(e.target.value)}
               />

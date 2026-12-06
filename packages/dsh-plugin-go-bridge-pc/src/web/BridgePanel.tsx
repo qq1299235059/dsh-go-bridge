@@ -748,7 +748,7 @@ export function BridgePanel(_props: BridgePanelProps) {
           >
             <input
               className="dshgb-input"
-              placeholder="局域网直连 IP（如 192.168.0.103）"
+              placeholder="局域网直连 IP（如 192.168.1.100）"
               value={addLanAddr}
               onChange={(e) => setAddLanAddr(e.target.value)}
             />
@@ -906,7 +906,7 @@ export function BridgePanel(_props: BridgePanelProps) {
               <input
                 className="dshgb-input"
                 style={{ flex: 1, height: 28, fontSize: 12 }}
-                placeholder="端口变动？填新端口如 41575"
+                placeholder="端口变动？填新端口如 37891"
                 value={manualEndpoint}
                 onChange={(e) => setManualEndpoint(e.target.value)}
               />

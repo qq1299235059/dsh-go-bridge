@@ -1,7 +1,7 @@
 {
   "name": "dsh-go-bridge",
   "version": "0.2.0",
-  "description": "dsh-go-bridge v2: unified ADB + mDNS auto-reconnect, rock-solid 60fps scrcpy streaming, ReliableToolBus with native DSH ctx.attachments, and minimalist onboarding UI.",
+  "description": "dsh-go-bridge v0.2: LAN-direct + ADB dual-channel bridge, 60fps scrcpy v3.3.3 streaming with 4-mode audio, dual presets (PC control & direct mirror), per-device subagent, and multi-device isolation.",
   "license": "MIT",
   "repository": {
     "type": "git",
@@ -34,7 +34,10 @@
     "lib",
     "resources",
     "cordis.patch.yml",
-    "README.md"
+    "README.md",
+    "CHANGELOG.md",
+    "LICENSE",
+    "THIRD_PARTY_NOTICES.md"
   ],
   "scripts": {
     "build": "pnpm --filter @dsh-go-bridge/core build && pnpm --filter dsh-plugin-go-bridge-pc build && node scripts/build-root-bundle.mjs",

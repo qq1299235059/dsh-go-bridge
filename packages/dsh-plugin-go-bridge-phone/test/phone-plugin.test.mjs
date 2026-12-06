@@ -833,7 +833,7 @@ test("phone ADB status detection, native UI display, and HMAC UDP beacon push", 
   const dir = mkdtempSync(join(tmpdir(), "dsh-phone-adb-ui-"));
   let handle = null;
   try {
-    const adbStatus = await detectLocalAdbStatus(["192.168.0.103"], {
+    const adbStatus = await detectLocalAdbStatus(["192.168.1.100"], {
       lastKnownPort: fakeAdbPort,
       allowLoopbackScan: false,
     });
@@ -841,7 +841,7 @@ test("phone ADB status detection, native UI display, and HMAC UDP beacon push", 
     assert.equal(adbStatus.wirelessEnabled, true);
     assert.equal(adbStatus.kind, "tls");
     assert.equal(adbStatus.port, fakeAdbPort);
-    assert.equal(adbStatus.endpoint, `192.168.0.103:${fakeAdbPort}`);
+    assert.equal(adbStatus.endpoint, `192.168.1.100:${fakeAdbPort}`);
 
     let panelSpec = null;
     const mockCtx = {
@@ -868,7 +868,7 @@ test("phone ADB status detection, native UI display, and HMAC UDP beacon push", 
     const bs = handle.bridgeServer;
     bs.lastSelfCheck = {
       checkedAt: Date.now(),
-      lanIps: ["192.168.0.103"],
+      lanIps: ["192.168.1.100"],
       vpnIps: [],
       dshPort: 3080,
       bridgePort: 3089,
@@ -892,7 +892,7 @@ test("phone ADB status detection, native UI display, and HMAC UDP beacon push", 
     const beacon = await rxPromise;
     assert.equal(beacon.v, 1);
     assert.equal(beacon.adbStatus.port, fakeAdbPort);
-    assert.equal(beacon.adbStatus.endpoint, `192.168.0.103:${fakeAdbPort}`);
+    assert.equal(beacon.adbStatus.endpoint, `192.168.1.100:${fakeAdbPort}`);
     assert.equal(typeof beacon.sig, "string");
     assert.equal(beacon.sig.length, 64);
 
@@ -907,11 +907,11 @@ test("phone ADB status detection, native UI display, and HMAC UDP beacon push", 
     const stopData = panelSpec.data(null, (d) => { emittedData = d; }, { locale: "zh-CN" });
     stopData?.();
     assert.ok(emittedData.adbStatusText.includes("无线调试"));
-    assert.equal(emittedData.adbPortDisplay, `192.168.0.103:${fakeAdbPort}`);
+    assert.equal(emittedData.adbPortDisplay, `192.168.1.100:${fakeAdbPort}`);
 
     const copyOut = await panelSpec.actions["copy-adb-endpoint"](null, { locale: "zh-CN" });
     assert.equal(copyOut[0].type, "copy");
-    assert.equal(copyOut[0].text, `192.168.0.103:${fakeAdbPort}`);
+    assert.equal(copyOut[0].text, `192.168.1.100:${fakeAdbPort}`);
     void registerDshGoNativeUi;
   } finally {
     if (handle?.bridgeServer) await handle.bridgeServer.stop();
@@ -924,7 +924,7 @@ test("phone ADB status detection, native UI display, and HMAC UDP beacon push", 
 test("LAN direct security boundary (RFC1918 whitelist, loopback-locked local-pair) & /bridge/v1/adb/ensure tiers", async () => {
   const { ensureWirelessAdbEnabled, isAllowedLanOrLoopbackAddress } = await import("../lib/adb-shizuku-check.js");
   assert.equal(isAllowedLanOrLoopbackAddress("127.0.0.1"), true);
-  assert.equal(isAllowedLanOrLoopbackAddress("::ffff:192.168.0.103"), true);
+  assert.equal(isAllowedLanOrLoopbackAddress("::ffff:192.168.1.100"), true);
   assert.equal(isAllowedLanOrLoopbackAddress("10.1.2.3"), true);
   assert.equal(isAllowedLanOrLoopbackAddress("172.16.5.9"), true);
   assert.equal(isAllowedLanOrLoopbackAddress("8.8.8.8"), false);
@@ -933,7 +933,7 @@ test("LAN direct security boundary (RFC1918 whitelist, loopback-locked local-pai
   // Tier 1 ensureWirelessAdbEnabled: settings put global adb_wifi_enabled 1 -> discovers new port
   let settingsCalled = false;
   let polls = 0;
-  const tier1 = await ensureWirelessAdbEnabled(["192.168.0.103"], {
+  const tier1 = await ensureWirelessAdbEnabled(["192.168.1.100"], {
     waitMs: 1200,
     async execCommand(bin, args) {
       if (bin === "settings" && args.includes("adb_wifi_enabled")) {
@@ -947,7 +947,7 @@ test("LAN direct security boundary (RFC1918 whitelist, loopback-locked local-pai
       if (polls === 1) {
         return { enabled: false, wirelessEnabled: false, usbEnabled: false, port: null, kind: "none", endpoint: null, checkedAt: Date.now() };
       }
-      return { enabled: true, wirelessEnabled: true, usbEnabled: false, port: 42888, kind: "tls", endpoint: "192.168.0.103:42888", checkedAt: Date.now() };
+      return { enabled: true, wirelessEnabled: true, usbEnabled: false, port: 42888, kind: "tls", endpoint: "192.168.1.100:42888", checkedAt: Date.now() };
     },
   });
   assert.equal(settingsCalled, true);
@@ -956,7 +956,7 @@ test("LAN direct security boundary (RFC1918 whitelist, loopback-locked local-pai
   assert.equal(tier1.adbStatus.port, 42888);
 
   // Tier 2 fallback when settings put is denied -> opens developer settings or prompts user cleanly
-  const tier2 = await ensureWirelessAdbEnabled(["192.168.0.103"], {
+  const tier2 = await ensureWirelessAdbEnabled(["192.168.1.100"], {
     allowUiFallback: true,
     async execCommand(bin) {
       if (bin === "settings") throw new Error("SecurityException");
@@ -1017,14 +1017,14 @@ test("filterAndSortLanAddresses excludes Android cellular rmnet/ccmni/clat inter
   const { filterAndSortLanAddresses } = await import("../lib/adb-shizuku-check.js");
   const { lanIps, vpnIps } = filterAndSortLanAddresses({
     lo: [{ address: "127.0.0.1", family: "IPv4", internal: true }],
-    rmnet_data0: [{ address: "10.162.26.182", family: "IPv4", internal: false }],
+    rmnet_data0: [{ address: "10.20.30.40", family: "IPv4", internal: false }],
     "v4-rmnet_data1": [{ address: "10.99.1.5", family: "IPv4", internal: false }],
     ccmni0: [{ address: "10.12.34.56", family: "IPv4", internal: false }],
     clat4: [{ address: "192.0.0.4", family: "IPv4", internal: false }],
     dummy0: [{ address: "10.0.0.1", family: "IPv4", internal: false }],
     tun0: [{ address: "100.64.0.9", family: "IPv4", internal: false }],
-    wlan0: [{ address: "192.168.0.103", family: "IPv4", internal: false }],
+    wlan0: [{ address: "192.168.1.100", family: "IPv4", internal: false }],
   });
-  assert.deepEqual(lanIps, ["192.168.0.103"]);
+  assert.deepEqual(lanIps, ["192.168.1.100"]);
   assert.deepEqual(vpnIps, ["100.64.0.9"]);
 });

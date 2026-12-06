@@ -407,7 +407,7 @@ test("mountPhoneSubagents: registers per-device Subagent & tool, enforces anti-m
   const registeredProviders = new Map();
   const registeredTools = new Map();
   let connected = [
-    { deviceId: "d1", deviceName: "vivo V2338A", deviceSlug: "vivo-v2338a", state: "ready", transport: "adb-usb" },
+    { deviceId: "d1", deviceName: "Demo Phone", deviceSlug: "demo-phone", state: "ready", transport: "adb-usb" },
     { deviceId: "d2", deviceName: "Pixel 9", deviceSlug: "pixel-9", state: "ready", transport: "adb-wireless" },
   ];
 
@@ -454,15 +454,15 @@ test("mountPhoneSubagents: registers per-device Subagent & tool, enforces anti-m
 
   const handle = mountPhoneSubagents(ctx, controller);
   try {
-    const prov1 = buildPhoneSubagentProviderName("vivo-v2338a");
+    const prov1 = buildPhoneSubagentProviderName("demo-phone");
     const prov2 = buildPhoneSubagentProviderName("pixel-9");
-    const tool1 = buildPhoneSubagentToolName("vivo-v2338a");
+    const tool1 = buildPhoneSubagentToolName("demo-phone");
     const tool2 = buildPhoneSubagentToolName("pixel-9");
 
     assert.ok(registeredProviders.has(prov1) && registeredProviders.has(prov2));
     assert.ok(registeredTools.has(tool1) && registeredTools.has(tool2));
     assert.ok(registeredTools.get(tool1).description.includes("绝对不要用于纯 PC 端任务"));
-    assert.ok(registeredTools.get(tool1).description.includes("vivo V2338A"));
+    assert.ok(registeredTools.get(tool1).description.includes("Demo Phone"));
 
     const out = await registeredTools.get(tool2).execute({ description: "查日历", prompt: "查一下手机日历" }, {});
     assert.equal(out.phoneSessionId, "ps-d2");
@@ -752,7 +752,7 @@ test("Regressions (P0 missing jar diagnostics, P1 lossless JSON status, P3 live 
     getToolOptions: () => ({ prefix: "dshgo__" }),
     getStateSummary: () => ({
       state: supState,
-      deviceName: supState === "ready" ? "vivo V2338A" : null,
+      deviceName: supState === "ready" ? "Demo Phone" : null,
       transientUndefinedField: undefined,
       badFloat: Number.NaN,
     }),
@@ -807,7 +807,7 @@ test("Regressions (P0 missing jar diagnostics, P1 lossless JSON status, P3 live 
     mockHost.emit("state");
     await handle.syncNow();
     assert.equal(latestPrompt.includes("尚未配对"), false, "Ready prompt must never say unpaired");
-    assert.ok(latestPrompt.includes("vivo V2338A"));
+    assert.ok(latestPrompt.includes("Demo Phone"));
     assert.ok(latestPrompt.includes("已同步 1 个手机"));
 
     // P1: dshgo_bridge_status output is strict lossless JSON
@@ -906,7 +906,7 @@ test("Scoped phone skills & companion docs: mounted strictly inside preset-dsh-g
       truncated: false,
     }),
     getToolOptions: () => ({ prefix: "dshgo__" }),
-    getStateSummary: () => ({ state: "ready", deviceName: "vivo V2338A" }),
+    getStateSummary: () => ({ state: "ready", deviceName: "Demo Phone" }),
     getToolScope: () => "phone-only",
     getControlMode: () => "view-only",
     waitUntilReady: async () => ({}),

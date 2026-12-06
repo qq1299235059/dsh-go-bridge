@@ -1,7 +1,7 @@
 {
   "name": "@dsh-go-bridge/core",
-  "version": "0.1.0",
-  "description": "Shared ADB, token vault, adaptive scrcpy/snapshot streaming, and zero-flicker InputGate core for DSH Go Bridge.",
+  "version": "0.2.0",
+  "description": "Shared dual-channel (LAN-direct + ADB) connection supervisor, dynamic ADB port probe, HMAC UDP beacon receiver, scrcpy v3.3.3 audio/video engine, and InputGate core for DSH Go Bridge.",
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",

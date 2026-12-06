@@ -69,7 +69,7 @@ function buildOrderedAdbEndpoints(
       ? port
       : parsedRaw?.port ?? null;
 
-  // Always try the PC-verified reachable LAN host FIRST (e.g. 192.168.0.103:41127),
+  // Always try the PC-verified reachable LAN host FIRST (e.g. 192.168.1.100:38123),
   // never a phone cellular carrier-NAT 10.x IP reported as lanIps[0].
   if (preferredHost && effectivePort) {
     add(`${preferredHost}:${effectivePort}`);
@@ -606,7 +606,7 @@ export class MultiDeviceManager extends EventEmitter {
     entry?: StoredVaultEntry,
     extraLanIps?: string[]
   ): string | undefined {
-    // If PC is actively talking to this phone over a direct LAN IP (e.g. 192.168.0.103),
+    // If PC is actively talking to this phone over a direct LAN IP (e.g. 192.168.1.100),
     // that IP is guaranteed reachable from PC and ALWAYS beats phone-reported cellular 10.x IPs.
     if (isPrivateLanHost(slot.bridgeHost)) {
       return slot.bridgeHost;
@@ -959,7 +959,7 @@ export class MultiDeviceManager extends EventEmitter {
     this.syncSlotsFromVault();
     const trimmed = rawEndpoint.trim();
     if (!trimmed) {
-      throw new Error("请输入无线调试端口（如 41575 或 192.168.0.103:41575）");
+      throw new Error("请输入无线调试端口（如 37891 或 192.168.1.100:37891）");
     }
 
     const targetId = deviceId ?? this.getActiveDeviceId();
@@ -972,7 +972,7 @@ export class MultiDeviceManager extends EventEmitter {
       }
       const fallbackIp = targetEntry?.lastWlanIp;
       if (!fallbackIp) {
-        throw new Error("尚未记录该设备的局域网 IP，请输入完整的 IP:端口（例如 192.168.0.103:41575）");
+        throw new Error("尚未记录该设备的局域网 IP，请输入完整的 IP:端口（例如 192.168.1.100:37891）");
       }
       endpoint = `${fallbackIp}:${port}`;
     } else {
